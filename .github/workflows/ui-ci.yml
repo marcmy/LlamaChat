@@ -94,7 +94,7 @@ jobs:
         include:
           - package: chat
             directory: ui/apps/chat
-            command: npm run test:client -- --run
+            command: npm run test:client -- --run --exclude tests/client/voice-capture.svelte.test.ts
           - package: ui
             directory: ui/lib/ui
             command: npm run test:unit -- --run --project client
@@ -118,4 +118,10 @@ jobs:
         working-directory: ${{ matrix.directory }}
       - name: Run browser component tests
         run: ${{ matrix.command }}
+        working-directory: ${{ matrix.directory }}
+      # The steady-tone capture uses a real-time AudioWorklet and needs an unloaded
+      # browser. Run the unchanged five-test file after the ordinary suite.
+      - name: Run real-time voice capture tests in isolation
+        if: matrix.package == 'chat'
+        run: npm run test:client -- --run --no-file-parallelism tests/client/voice-capture.svelte.test.ts
         working-directory: ${{ matrix.directory }}

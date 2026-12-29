@@ -107,8 +107,8 @@ export function installAudioTap({
 }
 
 /** Starts recording the page's sound; call it before the page loads. */
-export function prepareAudio(page: Page): Promise<void> {
-  return page.addInitScript(installAudioTap, {
+export async function prepareAudio(page: Page): Promise<void> {
+  await page.addInitScript(installAudioTap, {
     chunkMs: AUDIO_CHUNK_MS,
     mimeType: AUDIO_MIME_TYPE,
   });
