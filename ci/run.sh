@@ -621,6 +621,11 @@ export LLAMA_ARG_LOG_PREFIX=1
 export LLAMA_ARG_LOG_TIMESTAMPS=1
 
 if [ -z ${GG_BUILD_LOW_PERF} ]; then
+    if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
+        echo "Error: Python 3.11 or newer is required for model conversion tests."
+        exit 1
+    fi
+
     # Create symlink: ./llama.cpp/models-mnt -> $MNT/models
     rm -rf ${SRC}/models-mnt
     mnt_models=${MNT}/models
@@ -634,8 +639,11 @@ if [ -z ${GG_BUILD_LOW_PERF} ]; then
     fi
     source "$OUT/venv/bin/activate"
 
-    pip install -r ${SRC}/requirements.txt --disable-pip-version-check
-    pip install --editable gguf-py --disable-pip-version-check
+    if ! python3 -m pip install -r "${SRC}/requirements.txt" --disable-pip-version-check ||
+       ! python3 -m pip install --editable gguf-py --disable-pip-version-check; then
+        echo "Error: Python tooling dependency installation failed."
+        exit 1
+    fi
 fi
 
 ret=0

@@ -7,6 +7,8 @@ See [convert_hf_to_gguf.py](https://github.com/ggml-org/llama.cpp/blob/master/co
 as an example for its usage.
 
 ## Installation
+
+This source checkout requires Python 3.11 or newer.
 ```sh
 pip install gguf
 ```

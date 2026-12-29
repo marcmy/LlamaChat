@@ -111,19 +111,28 @@ COPY --from=build /app/full /app
 
 WORKDIR /app
 
+# The MUSA 22.04 runtime's system Python is 3.10. Keep it separate and
+# use a managed Python 3.11 for the full image's conversion tooling.
 RUN apt-get update \
     && apt-get install -y \
     git \
     python3 \
     python3-pip \
-    && pip install --upgrade pip setuptools wheel \
-    && pip install -r requirements.txt \
+    python3-venv \
+    && python3 -m venv /opt/uv-bootstrap \
+    && /opt/uv-bootstrap/bin/python -m pip install --no-cache-dir uv==0.13.15 \
+    && UV_PYTHON_INSTALL_DIR=/opt/uv-python /opt/uv-bootstrap/bin/uv venv --managed-python --python 3.11 --seed --no-project /opt/venv \
+    && /opt/venv/bin/python -m pip install --no-cache-dir --upgrade pip setuptools wheel \
+    && /opt/venv/bin/python -m pip install --no-cache-dir -r requirements.txt \
+    && rm -rf /opt/uv-bootstrap \
     && apt autoremove -y \
     && apt clean -y \
     && rm -rf /tmp/* /var/tmp/* \
     && find /var/cache/apt/archives /var/lib/apt/lists -not -name lock -type f -delete \
     && find /var/cache -type f -delete
 
+
+ENV PATH="/opt/venv/bin:$PATH"
 
 ENTRYPOINT ["/app/tools.sh"]
 
