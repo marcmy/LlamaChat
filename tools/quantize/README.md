@@ -38,7 +38,7 @@ python convert_hf_to_gguf.py --outfile gemma-4-E2B-it-bf16.gguf --outtype bf16 -
 Notes:
 - In the usual case where the model is distributed in 16-bit format, `--outtype auto` (or omitting `--outtype` entirely) also works well.
 - If you have previously downloaded the model locally, specify the directory and remove the `--remote` flag.
-- The requirements pin Transformers 5.25.0 for consistent conversion behavior and security fixes. Use the pinned requirements rather than downgrading Transformers.
+- The requirements pin Transformers 5.27.1 for consistent conversion behavior and security fixes. Use the pinned requirements rather than downgrading Transformers.
 
 ## Quantize the GGUF
 

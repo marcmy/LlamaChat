@@ -1,6 +1,6 @@
 -r ../../requirements/requirements-convert_legacy_llama.txt
 --extra-index-url https://download.pytorch.org/whl/cpu
-pillow~=12.3.0
+pillow~=13.0.0
 
 # Keep this pair in sync with the converter; vision 0.29 has a stable ABI for torch >=2.14.
 torch==2.16.0 # check_requirements: ignore "=="
