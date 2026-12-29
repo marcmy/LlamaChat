@@ -2,7 +2,7 @@
 
 LlamaChat is an independent, Windows-oriented development project derived from [llama.cpp](https://github.com/ggml-org/llama.cpp). It combines a customized inference engine and chat UI with local agent-service and MCP integration. The engine and UI sources are at the repository root; the Windows installation and service sources are under `installation/`.
 
-Python conversion and development tooling in this source checkout requires Python 3.11 or newer and uses Transformers 5.25.0. Model conversion and MTMD tooling use PyTorch 2.16.0 and TorchVision 0.29.2. Official wheels for this PyTorch release require macOS 14 or later on Apple Silicon; free-threaded CPython 3.13 (3.13t) wheels are no longer published, so use standard CPython or a supported free-threaded 3.14/3.15 build instead. TorchVision does not support Python 3.14.1 or s390x; s390x PyTorch wheels are available for standard CPython 3.11–3.14. The native inference engine itself does not require Python at runtime.
+Python conversion and development tooling in this source checkout requires Python 3.11 or newer and uses Transformers 5.27.1. Model conversion and MTMD tooling use PyTorch 2.16.0 and TorchVision 0.29.2. Official wheels for this PyTorch release require macOS 14 or later on Apple Silicon; free-threaded CPython 3.13 (3.13t) wheels are no longer published, so use standard CPython or a supported free-threaded 3.14/3.15 build instead. TorchVision does not support Python 3.14.1 or s390x; s390x PyTorch wheels are available for standard CPython 3.11–3.14. The native inference engine itself does not require Python at runtime.
 
 ## Source provenance
 
