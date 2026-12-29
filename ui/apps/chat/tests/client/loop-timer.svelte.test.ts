@@ -76,7 +76,7 @@ describe('loop timer', () => {
 	afterEach(() => setCallStarts({}));
 
 	it('ticks on a single running call', async () => {
-		const { container } = render(ChatMessageAgentTrace, {
+		const { container } = await render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: true,
 			message: reply(1)
@@ -89,7 +89,7 @@ describe('loop timer', () => {
 	});
 
 	it('ticks once on a running group, not on the calls inside it', async () => {
-		const { container } = render(ChatMessageAgentTrace, {
+		const { container } = await render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: true,
 			message: reply(2)
@@ -102,7 +102,7 @@ describe('loop timer', () => {
 	});
 
 	it('shows the time a finished group took, from its first call to its last', async () => {
-		const { container } = render(ChatMessageAgentTrace, {
+		const { container } = await render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: false,
 			message: reply(
@@ -121,7 +121,7 @@ describe('loop timer', () => {
 	});
 
 	it('times a group that opens with the reasoning before its first call', async () => {
-		const { container } = render(ChatMessageAgentTrace, {
+		const { container } = await render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: false,
 			message: reply(
@@ -141,7 +141,7 @@ describe('loop timer', () => {
 	});
 
 	it('shows nothing on a finished reply without call times', async () => {
-		const { container } = render(ChatMessageAgentTrace, {
+		const { container } = await render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: false,
 			message: reply(2)

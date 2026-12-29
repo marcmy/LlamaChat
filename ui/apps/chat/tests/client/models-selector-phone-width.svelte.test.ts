@@ -43,7 +43,7 @@ describe('model selector width on a phone', () => {
 	});
 
 	it('caps the trigger at the viewport width, so it cannot push the send button off screen', async () => {
-		const screen = render(ModelsSelector);
+		const screen = await render(ModelsSelector);
 		const trigger = screen.getByRole('button').first();
 
 		await expect.element(trigger).toBeVisible();

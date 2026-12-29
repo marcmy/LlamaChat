@@ -57,8 +57,8 @@ async function hold(row: HTMLElement) {
 	row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
 }
 
-function renderSheet() {
-	return render(ModelsSelectorSheetWrapper, {
+async function renderSheet() {
+	return await render(ModelsSelectorSheetWrapper, {
 		activeId: DEAF,
 		open: true,
 		quickItems: [item(DEAF), item(HEARS)]
@@ -75,7 +75,7 @@ it('offers a model that hears for dictation, picks it, and loads it', async () =
 		loaded.push(model);
 	});
 
-	const screen = renderSheet();
+	const screen = await renderSheet();
 	const row = screen.getByRole('button', { name: /Voxtral/ });
 
 	await expect.element(row).toBeVisible();
@@ -105,7 +105,7 @@ it('asks before unlinking a loaded dictation model, and unloads it', async () =>
 		unloaded.push(model);
 	});
 
-	const screen = renderSheet();
+	const screen = await renderSheet();
 	const row = screen.getByRole('button', { name: /Voxtral/ });
 
 	await expect.element(row).toBeVisible();
@@ -126,7 +126,7 @@ it('asks before unlinking a loaded dictation model, and unloads it', async () =>
 });
 
 it('does not offer a model that cannot hear', async () => {
-	const screen = renderSheet();
+	const screen = await renderSheet();
 	const row = screen.getByRole('button', { name: /Qwen3/ });
 
 	await expect.element(row).toBeVisible();
@@ -145,7 +145,7 @@ it('hands the chosen model back to Automatic', async () => {
 	};
 	vi.spyOn(voiceStore, 'isDictationModel').mockImplementation((model) => model === HEARS);
 
-	const screen = renderSheet();
+	const screen = await renderSheet();
 	const row = screen.getByRole('button', { name: /Voxtral/ });
 
 	await expect.element(row).toBeVisible();
@@ -160,7 +160,7 @@ it('hands the chosen model back to Automatic', async () => {
 it('keeps the model Automatic picked', async () => {
 	vi.spyOn(voiceStore, 'isDictationModel').mockImplementation((model) => model === HEARS);
 
-	const screen = renderSheet();
+	const screen = await renderSheet();
 	const row = screen.getByRole('button', { name: /Voxtral/ });
 
 	await expect.element(row).toBeVisible();

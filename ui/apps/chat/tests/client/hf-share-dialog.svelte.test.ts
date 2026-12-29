@@ -11,8 +11,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
-function renderDialog(account: FakeAccount) {
-	render(HfShareDialogStoryHost, { account });
+async function renderDialog(account: FakeAccount) {
+	await render(HfShareDialogStoryHost, { account });
 }
 
 const tile = (name: string) => page.getByRole('button', { name: new RegExp(`^${name}\\b`) });
@@ -21,7 +21,7 @@ describe('HfShareDialog datasets', () => {
 	afterEach(() => vi.restoreAllMocks());
 
 	it('offers the datasets as tiles, with the first picked, and a tile for a new one', async () => {
-		renderDialog(fakeAccountWith('alpha', 'beta'));
+		await renderDialog(fakeAccountWith('alpha', 'beta'));
 
 		await expect.element(tile('alpha')).toHaveAttribute('aria-pressed', 'true');
 		await expect.element(tile('beta')).toHaveAttribute('aria-pressed', 'false');
@@ -29,7 +29,7 @@ describe('HfShareDialog datasets', () => {
 	});
 
 	it('goes straight to naming a new dataset when there is none to add to', async () => {
-		renderDialog(fakeAccountWith());
+		await renderDialog(fakeAccountWith());
 
 		await expect
 			.element(page.getByLabelText('New dataset name'))
@@ -38,7 +38,7 @@ describe('HfShareDialog datasets', () => {
 	});
 
 	it('shows a few tiles and the rest behind "Show more"', async () => {
-		renderDialog(fakeAccountWith('a', 'b', 'c', 'd', 'e'));
+		await renderDialog(fakeAccountWith('a', 'b', 'c', 'd', 'e'));
 
 		await expect.element(tile('c')).toBeVisible();
 		expect(page.getByRole('button', { name: /^d\b/ }).elements()).toHaveLength(0);
@@ -51,7 +51,7 @@ describe('HfShareDialog datasets', () => {
 		const account = fakeAccountWith('alpha', 'beta');
 
 		account.refused.add(`${FAKE_OWNER}/alpha`);
-		renderDialog(account);
+		await renderDialog(account);
 
 		await userEvent.click(page.getByRole('button', { exact: true, name: 'Share' }));
 		await expect.element(page.getByText('cannot add traces to me/alpha')).toBeVisible();
@@ -68,7 +68,7 @@ describe('HfShareDialog datasets', () => {
 	it('picks again for the next account when the signed-in one changes', async () => {
 		const account = fakeAccountWith('alpha');
 
-		renderDialog(account);
+		await renderDialog(account);
 		await expect.element(tile('alpha')).toHaveAttribute('aria-pressed', 'true');
 
 		// another account signs in, with a dataset of its own, while the dialog is open
