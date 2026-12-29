@@ -3,7 +3,7 @@
 	import StateGalleryItem from '../helpers/StateGalleryItem.svelte';
 	import { VoiceRecordingBar, VoiceRecordingBarStatus } from '@ggml-org/llama-ui/voice';
 	import { Square } from '@lucide/svelte';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, fn } from 'storybook/test';
 
 	// the row while recording: cancel, the waveform and time, the app's stop button, send; text and warnings under it

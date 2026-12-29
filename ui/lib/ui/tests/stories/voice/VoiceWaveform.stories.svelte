@@ -3,7 +3,7 @@
 	import StateGalleryItem from '../helpers/StateGalleryItem.svelte';
 	import { demoClip } from './fixtures';
 	import { VoiceWaveform, VoiceWaveformSize } from '@ggml-org/llama-ui/voice';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect } from 'storybook/test';
 
 	// a recorded voice clip: play, seek along the waveform, the time beside it; the surface is the caller's
