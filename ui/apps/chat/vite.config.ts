@@ -39,6 +39,8 @@ const LLAMA_HUGGINGFACE_DISABLED_ENTRY = resolve(
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const browserBaseConfig: any = {
 	enabled: true,
+	// Vitest 4 used partial, case-insensitive locator matching. Preserve existing test semantics.
+	locators: { exact: false },
 	instances: [{ browser: 'chromium' }],
 	// CI runs the bundled Chromium without its sandbox, which the runners can't start;
 	// locally, the installed (auto-updated) Chrome with its sandbox on, see playwright.config.ts
@@ -181,6 +183,9 @@ export default defineConfig(({ mode }) => {
 		},
 
 		test: {
+			// Preserve Vitest 4 mock history and per-project Vite plugin instances.
+			clearMocks: false,
+			sharedViteServer: false,
 			projects: [
 				{
 					extends: './vite.config.ts',

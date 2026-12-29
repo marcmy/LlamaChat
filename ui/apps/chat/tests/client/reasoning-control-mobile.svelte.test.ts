@@ -22,7 +22,7 @@ describe('reasoning control on a phone', () => {
 	});
 
 	it('offers the effort levels in a drawer', async () => {
-		const screen = render(ChatFormActionReasoning);
+		const screen = await render(ChatFormActionReasoning);
 
 		await screen.getByRole('button', { name: 'Reasoning effort' }).click();
 
@@ -31,7 +31,7 @@ describe('reasoning control on a phone', () => {
 	});
 
 	it('closes the drawer once a level is picked', async () => {
-		const screen = render(ChatFormActionReasoning);
+		const screen = await render(ChatFormActionReasoning);
 
 		await screen.getByRole('button', { name: 'Reasoning effort' }).click();
 		await screen.getByRole('button', { name: 'Low' }).click();

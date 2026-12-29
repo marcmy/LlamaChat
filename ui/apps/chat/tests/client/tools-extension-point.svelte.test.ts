@@ -69,7 +69,7 @@ afterAll(async () => {
 
 describe('tools settings', () => {
 	it('draws an MCP server group with its icon while the MCP extension is on', async () => {
-		render(SettingsChatToolsTab);
+		await render(SettingsChatToolsTab);
 		await tick();
 
 		expect(document.body.textContent).toContain('Docs');
