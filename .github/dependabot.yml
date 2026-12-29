@@ -47,6 +47,13 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    # Ignore only redundant local-version wheels for the already pinned releases.
+    # Keep real future releases and security alerts eligible.
+    ignore:
+      - dependency-name: "torch"
+        versions: ["===2.16.0+cpu"]
+      - dependency-name: "torchvision"
+        versions: ["===0.29.2+cpu"]
 
   - package-ecosystem: "pip"
     directory: "/requirements"
@@ -54,6 +61,13 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    # Ignore only redundant local-version wheels for the already pinned releases.
+    # Keep real future releases and security alerts eligible.
+    ignore:
+      - dependency-name: "torch"
+        versions: ["===2.16.0+cpu"]
+      - dependency-name: "torchvision"
+        versions: ["===0.29.2+cpu"]
 
   - package-ecosystem: "pip"
     directory: "/tools/mtmd"
@@ -61,6 +75,13 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    # Ignore only redundant local-version wheels for the already pinned releases.
+    # Keep real future releases and security alerts eligible.
+    ignore:
+      - dependency-name: "torch"
+        versions: ["===2.16.0+cpu"]
+      - dependency-name: "torchvision"
+        versions: ["===0.29.2+cpu"]
 
   - package-ecosystem: "pip"
     directory: "/tools/server/bench"
@@ -80,6 +101,13 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    # Ignore only redundant local-version wheels for the already pinned releases.
+    # Keep real future releases and security alerts eligible.
+    ignore:
+      - dependency-name: "torch"
+        versions: ["===2.16.0+cpu"]
+      - dependency-name: "torchvision"
+        versions: ["===0.29.2+cpu"]
     groups:
       minor-and-patch:
         update-types: ["minor", "patch"]
