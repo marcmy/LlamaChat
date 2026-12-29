@@ -44,10 +44,10 @@ describe("a field's Revert", () => {
 		delete settingsStore.config[TEXT_KEY];
 	});
 
-	function renderText() {
+	async function renderText() {
 		settingsStore.updateConfig(TEXT_KEY, 'before');
 
-		const rendered = render(SettingsChatFields, {
+		const rendered = await render(SettingsChatFields, {
 			fields: [textField],
 			localConfig: settingsStore.config,
 			onConfigChange: change
@@ -65,7 +65,7 @@ describe("a field's Revert", () => {
 	}
 
 	it('appears the moment a text field commits, and puts the value back', async () => {
-		const { input, rendered } = renderText();
+		const { input, rendered } = await renderText();
 
 		await commit(input, 'after');
 
@@ -81,7 +81,7 @@ describe("a field's Revert", () => {
 	});
 
 	it("goes back before the window's first commit, not to the middle of it", async () => {
-		const { input, rendered } = renderText();
+		const { input, rendered } = await renderText();
 
 		await commit(input, 'one');
 		await commit(input, 'two');
@@ -96,7 +96,7 @@ describe("a field's Revert", () => {
 	});
 
 	it('is not on a switch: flipping it back is enough', async () => {
-		const rendered = render(SettingsChatFields, {
+		const rendered = await render(SettingsChatFields, {
 			fields: [field],
 			localConfig: settingsStore.config,
 			onConfigChange: change
@@ -115,7 +115,7 @@ describe("a text field's commit", () => {
 	});
 
 	it('reaches the config when the field is removed while focused, as closing the dialog does', async () => {
-		const rendered = render(SettingsChatFields, {
+		const rendered = await render(SettingsChatFields, {
 			fields: [textField],
 			localConfig: settingsStore.config,
 			onConfigChange: change
@@ -127,7 +127,7 @@ describe("a text field's commit", () => {
 		input.focus();
 		input.value = 'typed text';
 
-		rendered.unmount();
+		await rendered.unmount();
 
 		// removal fires blur, not change; the commit travels with the blur
 		await vi.waitFor(() => {

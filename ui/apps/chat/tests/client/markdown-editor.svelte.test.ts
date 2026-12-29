@@ -38,7 +38,7 @@ function mouse(type: string, target: Element, x: number, y: number) {
 describe('MarkdownEditor', () => {
 	it('reports every edit but the syncs from value', async () => {
 		const onChange = vi.fn();
-		const screen = render(MarkdownEditor, { onChange, value: 'a' });
+		const screen = await render(MarkdownEditor, { onChange, value: 'a' });
 		const editor = editorIn(screen.container);
 
 		await screen.rerender({ value: 'ab' });
@@ -55,7 +55,7 @@ describe('MarkdownEditor', () => {
 
 	it('undoes a replaced text in one step', async () => {
 		const onChange = vi.fn();
-		const screen = render(MarkdownEditor, { onChange, value: 'see @no' });
+		const screen = await render(MarkdownEditor, { onChange, value: 'see @no' });
 		const editor = editorIn(screen.container);
 
 		screen.component.replaceText('see [notes.md](file:///notes.md) ', 33);
@@ -70,7 +70,7 @@ describe('MarkdownEditor', () => {
 
 	it('closes a code block as its opening fence is typed', async () => {
 		const onChange = vi.fn();
-		const screen = render(MarkdownEditor, { onChange, value: 'note\n' });
+		const screen = await render(MarkdownEditor, { onChange, value: 'note\n' });
 		const editor = editorIn(screen.container);
 
 		editor.focus();
@@ -86,7 +86,7 @@ describe('MarkdownEditor', () => {
 	});
 
 	it('undoes a typed code block in one step', async () => {
-		const screen = render(MarkdownEditor, { value: '' });
+		const screen = await render(MarkdownEditor, { value: '' });
 		const editor = editorIn(screen.container);
 
 		editor.focus();
@@ -101,7 +101,7 @@ describe('MarkdownEditor', () => {
 	});
 
 	it('keeps a fence that closes an open code block as text', async () => {
-		const screen = render(MarkdownEditor, { value: '```\n\n' });
+		const screen = await render(MarkdownEditor, { value: '```\n\n' });
 		const editor = editorIn(screen.container);
 
 		editor.focus();
@@ -114,7 +114,7 @@ describe('MarkdownEditor', () => {
 	});
 
 	it('keeps backticks after text on their line as they are', async () => {
-		const screen = render(MarkdownEditor, { value: 'note' });
+		const screen = await render(MarkdownEditor, { value: 'note' });
 		const editor = editorIn(screen.container);
 
 		editor.focus();
@@ -127,7 +127,7 @@ describe('MarkdownEditor', () => {
 	});
 
 	it('follows placeholder and label changes after mount', async () => {
-		const screen = render(MarkdownEditor, { placeholder: 'First', value: '' });
+		const screen = await render(MarkdownEditor, { placeholder: 'First', value: '' });
 		const editor = editorIn(screen.container);
 
 		await screen.rerender({ placeholder: 'Second' });
@@ -144,7 +144,7 @@ describe('MarkdownEditor', () => {
 				if (update.transactions.some((tr) => tr.reconfigured)) reconfigured();
 			})
 		];
-		const screen = render(MarkdownEditor, { extensions, placeholder: 'First', value: '' });
+		const screen = await render(MarkdownEditor, { extensions, placeholder: 'First', value: '' });
 
 		await settle();
 
@@ -162,7 +162,7 @@ describe('MarkdownEditor', () => {
 	});
 
 	it('keeps the block being edited raw when the render key changes', async () => {
-		const screen = render(MarkdownEditor, { renderKey: 'short', value: 'one\n\ntwo' });
+		const screen = await render(MarkdownEditor, { renderKey: 'short', value: 'one\n\ntwo' });
 		const editor = editorIn(screen.container);
 		const blocks = () => [...screen.container.querySelectorAll<HTMLElement>('.cm-md-block')];
 
@@ -180,7 +180,7 @@ describe('MarkdownEditor', () => {
 	});
 
 	it('leaves the other rendered blocks untouched while a block is typed in', async () => {
-		const screen = render(MarkdownEditor, { value: '# One\n\ntwo\n\n- three\n\nfour' });
+		const screen = await render(MarkdownEditor, { value: '# One\n\ntwo\n\n- three\n\nfour' });
 		const editor = editorIn(screen.container);
 		const blocks = () => [...screen.container.querySelectorAll<HTMLElement>('.cm-md-block')];
 
@@ -224,7 +224,7 @@ describe('MarkdownEditor', () => {
 	});
 
 	it('keeps a link reference definition raw', async () => {
-		const screen = render(MarkdownEditor, { value: 'see [docs][d]\n\n[d]: https://example.com' });
+		const screen = await render(MarkdownEditor, { value: 'see [docs][d]\n\n[d]: https://example.com' });
 
 		await vi.waitFor(() => {
 			expect(screen.container.querySelectorAll('.cm-md-block')).toHaveLength(1);
@@ -235,7 +235,7 @@ describe('MarkdownEditor', () => {
 	});
 
 	it('keeps a setext heading raw, so its underline never disappears', async () => {
-		const screen = render(MarkdownEditor, { value: 'test\n---\nafter' });
+		const screen = await render(MarkdownEditor, { value: 'test\n---\nafter' });
 
 		await vi.waitFor(() => {
 			expect(
@@ -249,7 +249,7 @@ describe('MarkdownEditor', () => {
 	});
 
 	it('renders a $$ math block with a blank line as one block', async () => {
-		const screen = render(MarkdownEditor, { value: '$$\na\n\nb\n$$' });
+		const screen = await render(MarkdownEditor, { value: '$$\na\n\nb\n$$' });
 
 		await vi.waitFor(() => {
 			const blocks = screen.container.querySelectorAll('.cm-md-block');
@@ -261,7 +261,7 @@ describe('MarkdownEditor', () => {
 
 	it('draws an svg block like a chat message', async () => {
 		const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect/></svg>';
-		const screen = render(MarkdownEditor, { value: `\`\`\`svg\n${svg}\n\`\`\`` });
+		const screen = await render(MarkdownEditor, { value: `\`\`\`svg\n${svg}\n\`\`\`` });
 
 		await vi.waitFor(
 			() => {
@@ -274,7 +274,7 @@ describe('MarkdownEditor', () => {
 	});
 
 	it('lets the blank lines after a raw block be the gap to the next one', async () => {
-		const screen = render(MarkdownEditor, { value: 'first\n\nsecond' });
+		const screen = await render(MarkdownEditor, { value: 'first\n\nsecond' });
 		const editor = editorIn(screen.container);
 		const second = () => screen.container.querySelector<HTMLElement>('.cm-md-block');
 
@@ -291,7 +291,7 @@ describe('MarkdownEditor', () => {
 	});
 
 	it('estimates a rendered block by its measured height', async () => {
-		const screen = render(MarkdownEditor, { value: 'A paragraph\nover two lines' });
+		const screen = await render(MarkdownEditor, { value: 'A paragraph\nover two lines' });
 		const editor = editorIn(screen.container);
 		const widget = () => {
 			for (const source of editor.state.facet(EditorView.decorations)) {
@@ -312,7 +312,7 @@ describe('MarkdownEditor', () => {
 	});
 
 	it('copies a selection across rendered blocks', async () => {
-		const screen = render(MarkdownEditor, { value: '# Plan\n\n- one\n- two' });
+		const screen = await render(MarkdownEditor, { value: '# Plan\n\n- one\n- two' });
 		const blocks = () => screen.container.querySelectorAll('.cm-md-block');
 
 		await vi.waitFor(() => expect(blocks()[1]?.querySelectorAll('li')).toHaveLength(2));
@@ -335,7 +335,7 @@ describe('MarkdownEditor', () => {
 	});
 
 	it('selects text in a rendered block on a drag and opens it on a click', async () => {
-		const screen = render(MarkdownEditor, { value: 'Some rendered text' });
+		const screen = await render(MarkdownEditor, { value: 'Some rendered text' });
 		const editor = editorIn(screen.container);
 		const paragraph = () => screen.container.querySelector('.cm-md-block p');
 

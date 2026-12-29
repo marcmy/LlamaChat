@@ -40,21 +40,21 @@ beforeEach(() => {
 });
 
 describe('hidden models in the selector', () => {
-	it('lists what is not hidden', () => {
-		const screen = render(ModelsSelectorHookHarness);
+	it('lists what is not hidden', async () => {
+		const screen = await render(ModelsSelectorHookHarness);
 
 		expect(screen.component.listedIds()).toEqual([VISIBLE.id]);
 	});
 
-	it('keeps a hidden favorite and a hidden loaded model out of the sections', () => {
-		const screen = render(ModelsSelectorHookHarness);
+	it('keeps a hidden favorite and a hidden loaded model out of the sections', async () => {
+		const screen = await render(ModelsSelectorHookHarness);
 		const listed = screen.component.listedIds();
 
 		expect(listed).not.toContain(HIDDEN_FAVORITE.id);
 		expect(listed).not.toContain(HIDDEN_LOADED.id);
 	});
 
-	it('reports an empty list when everything is hidden', () => {
+	it('reports an empty list when everything is hidden', async () => {
 		modelsStore.hiddenModelIds = new Set([
 			VISIBLE.id,
 			HIDDEN.id,
@@ -62,13 +62,13 @@ describe('hidden models in the selector', () => {
 			HIDDEN_FAVORITE.id
 		]);
 
-		const screen = render(ModelsSelectorHookHarness);
+		const screen = await render(ModelsSelectorHookHarness);
 
 		expect(screen.component.isEmpty()).toBe(true);
 	});
 
-	it('still resolves the model the conversation uses when it is hidden', () => {
-		const screen = render(ModelsSelectorHookHarness, {
+	it('still resolves the model the conversation uses when it is hidden', async () => {
+		const screen = await render(ModelsSelectorHookHarness, {
 			currentModel: () => HIDDEN.model
 		});
 

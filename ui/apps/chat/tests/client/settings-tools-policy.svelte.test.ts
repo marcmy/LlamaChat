@@ -43,7 +43,7 @@ describe('SettingsChatToolsTab', () => {
 		conversationsStore.activeConversation = conversation;
 		conversationsStore.conversations = [conversation];
 		setServerTools([TOOL]);
-		const screen = render(SettingsChatToolsTab);
+		const screen = await render(SettingsChatToolsTab);
 		const trigger = screen.container.querySelector<HTMLElement>(
 			'[data-slot="collapsible-trigger"]'
 		);

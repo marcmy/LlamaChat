@@ -39,7 +39,7 @@ beforeEach(() => {
 
 /** Renders the manager and waits for the test models to show. */
 async function renderWithModels(rows: ModelOption[] = modelsWithoutContext) {
-	const screen = render(ModelsManagerWrapper);
+	const screen = await render(ModelsManagerWrapper);
 
 	modelsStore.models = rows;
 
@@ -142,7 +142,7 @@ it('sorts by the meta context of a listing without the router field', async () =
 		entry('org/gamma-8b:Q4_K_M', { meta: { n_ctx: 32768 } })
 	]);
 
-	const screen = render(ModelsManagerWrapper);
+	const screen = await render(ModelsManagerWrapper);
 
 	await modelsStore.fetch(true);
 
@@ -201,7 +201,7 @@ it('sorts by the usable context the router lists and shows an unconfigured one a
 		})
 	]);
 
-	const screen = render(ModelsManagerWrapper);
+	const screen = await render(ModelsManagerWrapper);
 
 	await modelsStore.fetch(true);
 

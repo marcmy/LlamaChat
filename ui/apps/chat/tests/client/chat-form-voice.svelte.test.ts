@@ -49,7 +49,7 @@ function seed(
 async function renderForm({ isLoading = false } = {}) {
 	const recorder = new FakeVoiceRecorder();
 	const state = $state({ files: [] as ChatUploadedFile[], sent: 0, stopped: 0, value: '' });
-	const screen = render(ChatFormVoiceTestWrapper, { isLoading, state, voiceRecorder: recorder });
+	const screen = await render(ChatFormVoiceTestWrapper, { isLoading, state, voiceRecorder: recorder });
 
 	await tick();
 
@@ -327,7 +327,7 @@ describe('recording', () => {
 		await raw.screen.getByRole('button', { name: VOICE_MODE_MESSAGE.dictate }).last().click();
 		await expect.poll(() => raw.recorder.status).toBe(VoiceRecorderStatus.RECORDING);
 		expect(raw.recorder.options?.capture).not.toHaveProperty('constraints');
-		raw.screen.unmount();
+		await raw.screen.unmount();
 		restore?.();
 
 		seed(true, VoiceInputMode.DICTATION, {
@@ -353,7 +353,7 @@ describe('recording', () => {
 		await boosted.screen.getByRole('button', { name: VOICE_MODE_MESSAGE.dictate }).last().click();
 		await expect.poll(() => boosted.recorder.status).toBe(VoiceRecorderStatus.RECORDING);
 		expect(boosted.recorder.options?.capture).toMatchObject({ boost: true });
-		boosted.screen.unmount();
+		await boosted.screen.unmount();
 		restore?.();
 
 		seed(true, VoiceInputMode.DICTATION, { [SETTINGS_KEYS.VOICE_BOOST]: false });

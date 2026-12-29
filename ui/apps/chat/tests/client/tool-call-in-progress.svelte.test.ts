@@ -85,7 +85,7 @@ describe('Show work in progress', () => {
 	it('expands a call that is still executing when the setting is on', async () => {
 		setSettings({ inProgress: true });
 
-		const { container } = render(ChatMessageAgentTrace, {
+		const { container } = await render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: true,
 			message: assistantMessage(),
@@ -98,7 +98,7 @@ describe('Show work in progress', () => {
 	});
 
 	it('keeps the call collapsed while executing when the setting is off', async () => {
-		const { container } = render(ChatMessageAgentTrace, {
+		const { container } = await render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: true,
 			message: assistantMessage(),
@@ -115,7 +115,7 @@ describe('Show work in progress', () => {
 	it('folds the call back when its result arrives', async () => {
 		setSettings({ inProgress: true });
 
-		const screen = render(ChatMessageAgentTrace, {
+		const screen = await render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: true,
 			message: assistantMessage(),
@@ -128,7 +128,7 @@ describe('Show work in progress', () => {
 		expect(textOf(screen.container)).toContain(PENDING_BODY);
 
 		// Same block, now finished: it must close on its own, no toggle given.
-		screen.rerender({
+		await screen.rerender({
 			isLastAssistantMessage: true,
 			isStreaming: true,
 			message: assistantMessage(),
@@ -144,7 +144,7 @@ describe('Show work in progress', () => {
 	it('keeps the manual choice once the result arrives', async () => {
 		setSettings({ inProgress: true });
 
-		const screen = render(ChatMessageAgentTrace, {
+		const screen = await render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: true,
 			message: assistantMessage(),
@@ -156,7 +156,7 @@ describe('Show work in progress', () => {
 		// Collapsed by hand while running, so the result must not reopen it.
 		await toggleBlock(screen);
 
-		screen.rerender({
+		await screen.rerender({
 			isLastAssistantMessage: true,
 			isStreaming: true,
 			message: assistantMessage(),
@@ -169,7 +169,7 @@ describe('Show work in progress', () => {
 	});
 
 	it('opens a finished call when its trigger is pointed at', async () => {
-		const screen = render(ChatMessageAgentTrace, {
+		const screen = await render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: true,
 			message: assistantMessage(),
@@ -189,7 +189,7 @@ describe('Show work in progress', () => {
 	it('lets a manual collapse win over the in-progress default', async () => {
 		setSettings({ inProgress: true });
 
-		const screen = render(ChatMessageAgentTrace, {
+		const screen = await render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: true,
 			message: assistantMessage(),
@@ -207,7 +207,7 @@ describe('Show work in progress', () => {
 	});
 
 	it('lets a manual expand win over the collapsed default', async () => {
-		const screen = render(ChatMessageAgentTrace, {
+		const screen = await render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: true,
 			message: assistantMessage(),

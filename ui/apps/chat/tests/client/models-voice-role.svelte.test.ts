@@ -69,10 +69,10 @@ function useTranscriptionModel(model: string) {
 	};
 }
 
-function renderList(currentModel: string, onSelect?: (modelId: string) => void) {
+async function renderList(currentModel: string, onSelect?: (modelId: string) => void) {
 	const items = [CHAT, OMNI, ASR].map((entry) => ({ option: entry }));
 
-	return render(ModelsSelectorListWrapper, {
+	return await render(ModelsSelectorListWrapper, {
 		currentModel,
 		groups: { available: [{ items, orgName: null }] },
 		loaded: [{ option: CHAT }, { option: ASR }],
@@ -127,10 +127,10 @@ function dictating(container: HTMLElement): string[] {
 }
 
 describe('voice roles in the model picker', () => {
-	it('leaves a model that hears to its microphone, with no badge for its role', () => {
+	it('leaves a model that hears to its microphone, with no badge for its role', async () => {
 		useTranscriptionModel(OMNI.model);
 
-		const screen = renderList(CHAT.model);
+		const screen = await renderList(CHAT.model);
 
 		expect(roles(screen.container)).toEqual({
 			[ASR.model]: null,
@@ -139,10 +139,10 @@ describe('voice roles in the model picker', () => {
 		});
 	});
 
-	it('lights the microphone of the dictation model, and offers it on the others that hear', () => {
+	it('lights the microphone of the dictation model, and offers it on the others that hear', async () => {
 		useTranscriptionModel(OMNI.model);
 
-		const screen = renderList(CHAT.model);
+		const screen = await renderList(CHAT.model);
 
 		expect(dictating(screen.container)).toEqual([OMNI.model]);
 		expect(microphone(screen.container, ASR.model)).not.toBeNull();
@@ -159,7 +159,7 @@ describe('voice roles in the model picker', () => {
 			unloaded.push(model);
 		});
 
-		const screen = renderList(CHAT.model);
+		const screen = await renderList(CHAT.model);
 		const click = (model: string) =>
 			microphone(screen.container, model)!.querySelector('button')!.click();
 
@@ -189,7 +189,7 @@ describe('voice roles in the model picker', () => {
 		});
 		vi.spyOn(modelsStore, 'isModelLoaded').mockReturnValue(false);
 
-		const screen = renderList(CHAT.model);
+		const screen = await renderList(CHAT.model);
 
 		microphone(screen.container, ASR.model)!.querySelector('button')!.click();
 
@@ -197,10 +197,10 @@ describe('voice roles in the model picker', () => {
 		expect(loaded).toEqual([ASR.model]);
 	});
 
-	it('shows the crossed microphone only under the row’s pointer', () => {
+	it('shows the crossed microphone only under the row’s pointer', async () => {
 		useTranscriptionModel(ASR.model);
 
-		const screen = renderList(CHAT.model);
+		const screen = await renderList(CHAT.model);
 		const mics = [
 			...(branch(screen.container)?.querySelectorAll<HTMLSpanElement>(
 				'[data-slot="model-dictation-action"][data-dictates] > span'
@@ -216,10 +216,10 @@ describe('voice roles in the model picker', () => {
 		expect(mics[1].className).toContain('group-hover:flex');
 	});
 
-	it('hangs a model kept only for dictation under the conversation\u2019s model', () => {
+	it('hangs a model kept only for dictation under the conversation\u2019s model', async () => {
 		useTranscriptionModel(ASR.model);
 
-		const screen = renderList(CHAT.model);
+		const screen = await renderList(CHAT.model);
 		const branchEl = branch(screen.container);
 
 		expect(branchEl?.textContent).toContain('Qwen3-ASR');
@@ -238,7 +238,7 @@ describe('voice roles in the model picker', () => {
 		useTranscriptionModel(ASR.model);
 
 		const selected: string[] = [];
-		const screen = renderList(CHAT.model, (modelId) => selected.push(modelId));
+		const screen = await renderList(CHAT.model, (modelId) => selected.push(modelId));
 
 		branch(screen.container)?.querySelector<HTMLElement>('[role="option"]')?.click();
 
@@ -257,7 +257,7 @@ describe('voice roles in the model picker', () => {
 		useTranscriptionModel(ASR.model);
 
 		const selected: string[] = [];
-		const screen = renderList(CHAT.model, (modelId) => selected.push(modelId));
+		const screen = await renderList(CHAT.model, (modelId) => selected.push(modelId));
 
 		branch(screen.container)?.querySelector<HTMLElement>('[role="option"]')?.click();
 
@@ -267,18 +267,18 @@ describe('voice roles in the model picker', () => {
 		expect(settingsStore.config[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL]).toBe(ASR.model);
 	});
 
-	it('keeps the conversation model with the chat models, even when it dictates', () => {
+	it('keeps the conversation model with the chat models, even when it dictates', async () => {
 		useTranscriptionModel(ASR.model);
 
-		const screen = renderList(ASR.model);
+		const screen = await renderList(ASR.model);
 
 		expect(branch(screen.container)).toBeNull();
 	});
 
-	it('on Automatic, gives dictation to the loaded model that hears', () => {
+	it('on Automatic, gives dictation to the loaded model that hears', async () => {
 		useTranscriptionModel(VOICE_TRANSCRIPTION_MODEL_AUTO);
 
-		const screen = renderList(CHAT.model);
+		const screen = await renderList(CHAT.model);
 
 		expect(dictating(screen.container)).toEqual([ASR.model]);
 	});

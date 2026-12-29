@@ -59,7 +59,7 @@ afterEach(() => {
 
 describe('ChatForm model availability', () => {
 	it('shows the error state while the only model is the conversation one that is gone', async () => {
-		const { container } = render(ChatFormTestWrapper, { initialValue: 'Hi' });
+		const { container } = await render(ChatFormTestWrapper, { initialValue: 'Hi' });
 
 		await tick();
 
@@ -70,7 +70,7 @@ describe('ChatForm model availability', () => {
 	});
 
 	it('clears the error state once an available model is selected in the form', async () => {
-		const { container } = render(ChatFormTestWrapper, { initialValue: 'Hi' });
+		const { container } = await render(ChatFormTestWrapper, { initialValue: 'Hi' });
 
 		await tick();
 		await modelsStore.selectModelById(AVAILABLE.id);
@@ -85,7 +85,7 @@ describe('ChatForm model availability', () => {
 	it('selects the model of a chat that opened before the model list arrived', async () => {
 		modelsStore.models = [];
 		conversationsStore.activeMessages = [assistantMessage(AVAILABLE.model)];
-		render(ChatFormTestWrapper, { initialValue: 'Hi' });
+		await render(ChatFormTestWrapper, { initialValue: 'Hi' });
 
 		await tick();
 		expect(modelsStore.selectedModelName).toBeNull();
