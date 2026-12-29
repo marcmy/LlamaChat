@@ -22,9 +22,9 @@
     (please see ./scripts/tool_bench.sh for a more complete example)
 '''
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = [
-#     "pytest",
+#     "pytest~=9.2.0",
 #     "pandas",
 #     "matplotlib",
 #     "seaborn",
