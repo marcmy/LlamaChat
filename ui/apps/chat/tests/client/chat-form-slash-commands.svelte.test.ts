@@ -25,7 +25,7 @@ beforeAll(async () => {
 
 describe('slash command dispatch', () => {
 	it('does not dispatch or clear the buffer when a space follows the name', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -41,7 +41,7 @@ describe('slash command dispatch', () => {
 	});
 
 	it('dispatches /model on explicit selection and consumes the token', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -62,7 +62,7 @@ describe('slash command dispatch', () => {
 	});
 
 	it('opens the system message editor on /system-message and consumes the token', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -83,7 +83,7 @@ describe('slash command dispatch', () => {
 	});
 
 	it('seeds the prompt picker search from the token args on selection', async () => {
-		const screen = render(ChatFormPickersHarness, {
+		const screen = await render(ChatFormPickersHarness, {
 			commands: registry.contributions('composerCommands')
 		});
 
@@ -109,7 +109,7 @@ describe('slash command dispatch', () => {
 	});
 
 	it('normalizes a partial /cwd token on selection and keeps it in the buffer', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -133,7 +133,7 @@ describe('slash command dispatch', () => {
 	});
 
 	it('syncs the /cwd token into the picker search while the picker is open', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -155,7 +155,7 @@ describe('slash command dispatch', () => {
 	});
 
 	it('abandons the /cwd picker when the token is edited away from /cwd', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -177,7 +177,7 @@ describe('slash command dispatch', () => {
 
 describe('commands anywhere in the message', () => {
 	it('opens the command picker for a command typed after other words', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -191,7 +191,7 @@ describe('commands anywhere in the message', () => {
 	});
 
 	it('takes only the command out of the message on selection', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -213,7 +213,7 @@ describe('commands anywhere in the message', () => {
 	});
 
 	it('leaves a path in the message alone', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -227,7 +227,7 @@ describe('commands anywhere in the message', () => {
 describe('/cwd command in the chat input', () => {
 	// typing `/cwd` and picking it opens the picker on the command, which is its search field
 	async function openTypedCwd(
-		screen: ReturnType<typeof render<typeof ChatFormPickersHarness>>,
+		screen: Awaited<ReturnType<typeof render<typeof ChatFormPickersHarness>>>,
 		text: string
 	) {
 		screen.component.typeAt(text);
@@ -245,7 +245,7 @@ describe('/cwd command in the chat input', () => {
 	}
 
 	it('opened from the chip, searches the current directory in its own field', async () => {
-		const screen = render(ChatFormPickersHarness, {
+		const screen = await render(ChatFormPickersHarness, {
 			cwd: '/home/me/projects/app',
 			serverHome: '/home/me'
 		});
@@ -266,7 +266,7 @@ describe('/cwd command in the chat input', () => {
 	});
 
 	it('searches the path after /cwd, not the words around it', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -287,7 +287,7 @@ describe('/cwd command in the chat input', () => {
 	});
 
 	it('gives the message back when the picker closes', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -301,7 +301,7 @@ describe('/cwd command in the chat input', () => {
 	});
 
 	it('closes when its command is deleted, whatever else the message says', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -318,7 +318,7 @@ describe('/cwd command in the chat input', () => {
 	});
 
 	it('completes a typed /cw command where it is, on selection', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -338,7 +338,7 @@ describe('/cwd command in the chat input', () => {
 	});
 
 	it('tells the /cwd command from the message around it by the caret', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 
@@ -351,7 +351,7 @@ describe('/cwd command in the chat input', () => {
 	});
 
 	it('searches an absolute path, though it starts like a command', async () => {
-		const screen = render(ChatFormPickersHarness);
+		const screen = await render(ChatFormPickersHarness);
 
 		await tick();
 

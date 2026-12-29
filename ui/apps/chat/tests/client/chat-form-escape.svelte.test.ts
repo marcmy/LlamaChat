@@ -22,7 +22,7 @@ const MENTION_PICKER_TEXT = 'File search is unavailable';
 
 async function renderForm({ isLoading = true, systemMode = false } = {}) {
 	const onStop = vi.fn();
-	const { container } = render(ChatFormTestWrapper, { isLoading, onStop, systemMode });
+	const { container } = await render(ChatFormTestWrapper, { isLoading, onStop, systemMode });
 
 	await tick();
 

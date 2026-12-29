@@ -21,14 +21,14 @@ describe('turning MCP off', () => {
 		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, false);
 	});
 
-	function renderSection() {
-		const screen = render(SettingsChat, { initialSection: SETTINGS_SECTION_SLUGS.EXTENSIONS });
+	async function renderSection() {
+		const screen = await render(SettingsChat, { initialSection: SETTINGS_SECTION_SLUGS.EXTENSIONS });
 
 		return screen.getByRole('switch', { name: SWITCH_LABEL });
 	}
 
 	it('asks first, and keeps MCP on when the answer is no', async () => {
-		const toggle = renderSection();
+		const toggle = await renderSection();
 
 		await userEvent.click(toggle);
 
@@ -43,7 +43,7 @@ describe('turning MCP off', () => {
 	});
 
 	it('keeps MCP on when Enter presses the focused Cancel', async () => {
-		const toggle = renderSection();
+		const toggle = await renderSection();
 
 		await userEvent.click(toggle);
 
@@ -57,7 +57,7 @@ describe('turning MCP off', () => {
 	});
 
 	it('turns MCP off on a yes', async () => {
-		const toggle = renderSection();
+		const toggle = await renderSection();
 
 		await userEvent.click(toggle);
 		await userEvent.click(page.getByRole('button', { name: MCP_TURN_OFF_TEXT.CONFIRM }));
@@ -69,7 +69,7 @@ describe('turning MCP off', () => {
 	it('asks nothing to turn MCP on', async () => {
 		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, false);
 
-		const toggle = renderSection();
+		const toggle = await renderSection();
 
 		await userEvent.click(toggle);
 

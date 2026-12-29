@@ -56,8 +56,8 @@ afterEach(() => {
 	settingsStore.config = previousConfig;
 });
 
-function renderList() {
-	return render(ModelsSelectorListWrapper, {
+async function renderList() {
+	return await render(ModelsSelectorListWrapper, {
 		currentModel: LOADED.model,
 		groups: {
 			available: [{ items: [{ option: LOADED }, { option: OFF_DISK }], orgName: null }]
@@ -91,7 +91,7 @@ function menuLabels(): string[] {
 
 describe('the model row menu', () => {
 	it('offers the loaded model its unload, a favourite and the details', async () => {
-		const screen = renderList();
+		const screen = await renderList();
 
 		rightClick(rowFor(screen.container, LOADED.model));
 
@@ -107,7 +107,7 @@ describe('the model row menu', () => {
 	});
 
 	it('offers a model that is not loaded the load, and the dictation it could take', async () => {
-		const screen = renderList();
+		const screen = await renderList();
 
 		rightClick(rowFor(screen.container, OFF_DISK.model));
 
@@ -126,7 +126,7 @@ describe('the model row menu', () => {
 			[SETTINGS_KEYS.VOICE_TRANSCRIPTION_MODEL]: OFF_DISK.model
 		};
 
-		const screen = renderList();
+		const screen = await renderList();
 
 		rightClick(rowFor(screen.container, OFF_DISK.model));
 

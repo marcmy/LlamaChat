@@ -55,7 +55,7 @@ describe('model picker drawer on a phone', () => {
 	});
 
 	it("opens on the short view with the chat's model, even with no other in reach", async () => {
-		const screen = render(ModelsSelector);
+		const screen = await render(ModelsSelector);
 
 		// the button wears the chat model's quant, as the setting keeps it
 		await expect.element(screen.getByRole('button', { name: /Q4_K_M/ })).toBeVisible();
@@ -75,7 +75,7 @@ describe('model picker drawer on a phone', () => {
 	it("lists the chat's model and a recent one, and all of them on their page", async () => {
 		modelsStore.recentModelIds = [other.id];
 
-		const screen = render(ModelsSelector);
+		const screen = await render(ModelsSelector);
 
 		await screen.getByRole('button').click();
 
@@ -92,7 +92,7 @@ describe('model picker drawer on a phone', () => {
 	});
 
 	it('keeps reasoning beside the model button and opens the picker after dismissal', async () => {
-		const screen = render(ModelsSelector, { showReasoning: true });
+		const screen = await render(ModelsSelector, { showReasoning: true });
 
 		await expect.element(screen.getByRole('button', { name: /Q4_K_M/ })).toBeVisible();
 		await expect.element(screen.getByRole('button', { name: 'Reasoning effort' })).toBeVisible();
@@ -116,7 +116,7 @@ describe('model picker drawer on a phone', () => {
 	});
 
 	it('closes reasoning when the model picker is opened programmatically', async () => {
-		const screen = render(ModelsSelector, { showReasoning: true });
+		const screen = await render(ModelsSelector, { showReasoning: true });
 		const trigger = screen.getByRole('button', { name: /Q4_K_M/ });
 
 		await expect.element(trigger).toBeVisible();

@@ -14,7 +14,7 @@ import { render } from 'vitest-browser-svelte';
 
 async function renderForm({ expanded = false } = {}) {
 	const onSubmit = vi.fn();
-	const { container } = render(ChatFormTestWrapper, { expandable: true, onSubmit });
+	const { container } = await render(ChatFormTestWrapper, { expandable: true, onSubmit });
 
 	await tick();
 

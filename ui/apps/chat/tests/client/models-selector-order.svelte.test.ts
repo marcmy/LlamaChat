@@ -41,8 +41,8 @@ afterEach(() => {
 });
 
 // the selector hands the list its loaded models and favorites apart from the rest, as its hook does
-function renderList(currentModel: string | null = null) {
-	return render(ModelsSelectorListWrapper, {
+async function renderList(currentModel: string | null = null) {
+	return await render(ModelsSelectorListWrapper, {
 		currentModel,
 		favorites: [{ option: FAVORITE }],
 		groups: { available: [{ items: [{ option: REST }, { option: CURRENT }], orgName: null }] },
@@ -52,7 +52,7 @@ function renderList(currentModel: string | null = null) {
 
 describe('model selector order', () => {
 	it('lists the models without section headings', async () => {
-		const screen = renderList();
+		const screen = await renderList();
 
 		await expect.element(screen.getByRole('option').first()).toBeVisible();
 
@@ -62,7 +62,7 @@ describe('model selector order', () => {
 	});
 
 	it('puts the conversation’s model first, then the loaded ones, the favorites and the rest', async () => {
-		const screen = renderList(CURRENT.model);
+		const screen = await renderList(CURRENT.model);
 
 		await expect.element(screen.getByRole('option').first()).toBeVisible();
 
@@ -78,19 +78,19 @@ describe('model selector order', () => {
 	});
 
 	it('wears the parameters and the quant, and the tags only when all badges are asked for', async () => {
-		const screen = renderList();
+		const screen = await renderList();
 		const row = screen.getByRole('option').first();
 
-		await expect.element(row).toHaveTextContent('8B');
-		await expect.element(row).toHaveTextContent('Q4_K_M');
-		await expect.element(row).not.toHaveTextContent('chat');
+		await expect.element(row).toMatchTextContent('8B');
+		await expect.element(row).toMatchTextContent('Q4_K_M');
+		await expect.element(row).not.toMatchTextContent('chat');
 
 		settingsStore.config = {
 			...settingsStore.config,
 			[SETTINGS_KEYS.MODEL_NAME_STYLE]: ModelNameStyle.DETAILED
 		};
 
-		await expect.element(row).toHaveTextContent('chat');
+		await expect.element(row).toMatchTextContent('chat');
 	});
 });
 
@@ -105,7 +105,7 @@ it('shows the selected download first and other downloads before the remaining m
 	vi.spyOn(modelsStore.status, 'getDownloadEntries').mockReturnValue(
 		[REST, CURRENT].map(({ model }) => ({ isPaused: false, progress: null, repoWithTag: model }))
 	);
-	const hook = render(ModelsSelectorHookHarness, { currentModel: () => CURRENT.model });
+	const hook = await render(ModelsSelectorHookHarness, { currentModel: () => CURRENT.model });
 
 	expect(hook.component.listedIds()).toEqual(
 		expect.arrayContaining([LOADED.id, FAVORITE.id, sibling.id])
@@ -113,7 +113,7 @@ it('shows the selected download first and other downloads before the remaining m
 	expect(hook.component.listedIds()).toHaveLength(3);
 	expect(hook.component.shownModelId()).toBe(CURRENT.id);
 
-	const screen = render(ModelsSelectorListWrapper, {
+	const screen = await render(ModelsSelectorListWrapper, {
 		currentModel: CURRENT.model,
 		favorites: [{ option: FAVORITE }],
 		groups: { available: [{ items: [{ option: option('Echo-8B') }], orgName: null }] },

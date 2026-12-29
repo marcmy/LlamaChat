@@ -25,7 +25,7 @@ describe('sidebar actions', () => {
 	it('list a chat, a search, the models, agent runs and the settings, in that order', async () => {
 		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_MODELS_MANAGER, true);
 
-		const screen = render(SidebarNavigationActions, { class: '' });
+		const screen = await render(SidebarNavigationActions, { class: '' });
 
 		await vi.waitFor(() =>
 			expect(labels(screen.container)).toEqual(['New', 'Search', ...MODELS, 'Agent Runs', 'Settings'])
@@ -35,7 +35,7 @@ describe('sidebar actions', () => {
 	it('drop the models with their setting', async () => {
 		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_MODELS_MANAGER, false);
 
-		const screen = render(SidebarNavigationActions, { class: '' });
+		const screen = await render(SidebarNavigationActions, { class: '' });
 
 		await vi.waitFor(() =>
 			expect(labels(screen.container)).toEqual(['New', 'Search', 'Agent Runs', 'Settings'])
@@ -46,11 +46,11 @@ describe('sidebar actions', () => {
 		for (const enabled of [true, false]) {
 			settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, enabled);
 
-			const screen = render(SidebarNavigationActions, { class: '' });
+			const screen = await render(SidebarNavigationActions, { class: '' });
 
 			await vi.waitFor(() => expect(labels(screen.container)).toContain('Settings'));
 			expect(labels(screen.container)).not.toContain('MCP');
-			screen.unmount();
+			await screen.unmount();
 		}
 
 		settingsStore.updateConfig(SETTINGS_KEYS.ENABLE_MCP, true);

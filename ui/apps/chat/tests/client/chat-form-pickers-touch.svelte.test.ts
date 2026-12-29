@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 
 async function typeSlash() {
-	const { container } = render(ChatFormTestWrapper);
+	const { container } = await render(ChatFormTestWrapper);
 
 	await tick();
 

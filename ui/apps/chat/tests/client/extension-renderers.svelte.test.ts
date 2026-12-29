@@ -68,33 +68,33 @@ function userMessage(fields: Partial<DatabaseMessage> = {}): DatabaseMessage {
 
 describe('without a renderer', () => {
 	it('draws MCP attachments as plain text chips with their names', async () => {
-		const screen = render(RenderersHarness, { attachments: [mcpPrompt, mcpResource] });
+		const screen = await render(RenderersHarness, { attachments: [mcpPrompt, mcpResource] });
 		const promptChip = screen.getByRole('button', { name: 'Preview code_review' });
 		const resourceChip = screen.getByRole('button', { name: 'Preview README.md' });
 
 		await expect.element(promptChip).toBeVisible();
-		await expect.element(promptChip).toHaveTextContent('code_review');
-		await expect.element(promptChip).toHaveTextContent('list the bugs first');
+		await expect.element(promptChip).toMatchTextContent('code_review');
+		await expect.element(promptChip).toMatchTextContent('list the bugs first');
 		await expect.element(resourceChip).toBeVisible();
-		await expect.element(resourceChip).toHaveTextContent('README.md');
+		await expect.element(resourceChip).toMatchTextContent('README.md');
 	});
 
 	it('shows MCP attachments in the built-in preview', async () => {
-		const screen = render(RenderersHarness, { attachments: [mcpPrompt, mcpResource] });
+		const screen = await render(RenderersHarness, { attachments: [mcpPrompt, mcpResource] });
 
 		await screen.getByRole('button', { name: 'Preview README.md' }).click();
 
 		const dialog = screen.getByRole('dialog');
 
 		await expect.element(dialog).toBeVisible();
-		await expect.element(dialog).toHaveTextContent('Inference of LLMs in pure C/C++.');
+		await expect.element(dialog).toMatchTextContent('Inference of LLMs in pure C/C++.');
 		// both are in the carousel
 		await expect.element(dialog.getByRole('button', { name: 'Go to README.md' })).toBeVisible();
 		await expect.element(dialog.getByRole('button', { name: 'Go to code_review' })).toBeVisible();
 	});
 
 	it('draws a message that is only an MCP prompt as a user message with that chip', async () => {
-		const screen = render(RenderersHarness, { message: userMessage({ extra: [mcpPrompt] }) });
+		const screen = await render(RenderersHarness, { message: userMessage({ extra: [mcpPrompt] }) });
 		const group = screen.getByRole('group', { name: USER_GROUP });
 
 		await expect.element(group).toBeVisible();
@@ -152,11 +152,11 @@ describe("with MCP's renderers", () => {
 	});
 
 	it('draws a message that is only an MCP prompt as an MCP prompt, without a fork action', async () => {
-		const screen = render(RenderersHarness, { message: userMessage({ extra: [mcpPrompt] }) });
+		const screen = await render(RenderersHarness, { message: userMessage({ extra: [mcpPrompt] }) });
 		const group = screen.getByRole('group', { name: MCP_PROMPT_GROUP });
 
 		await expect.element(group).toBeVisible();
-		await expect.element(group).toHaveTextContent('list the bugs first');
+		await expect.element(group).toMatchTextContent('list the bugs first');
 		await expect.element(group.getByRole('button', { name: 'Copy' })).toBeVisible();
 		await expect
 			.element(group.getByRole('button', { name: 'Fork conversation' }))
@@ -165,7 +165,7 @@ describe("with MCP's renderers", () => {
 	});
 
 	it('leaves other user messages to the default, fork action included', async () => {
-		const screen = render(RenderersHarness, {
+		const screen = await render(RenderersHarness, {
 			message: userMessage({ content: 'Hello', extra: [mcpPrompt] })
 		});
 		const group = screen.getByRole('group', { name: USER_GROUP });
@@ -175,7 +175,7 @@ describe("with MCP's renderers", () => {
 	});
 
 	it('draws an MCP resource with its own preview dialog', async () => {
-		const screen = render(RenderersHarness, { attachments: [mcpResource] });
+		const screen = await render(RenderersHarness, { attachments: [mcpResource] });
 
 		await expect
 			.element(screen.getByRole('button', { name: 'Preview README.md' }))
@@ -187,19 +187,19 @@ describe("with MCP's renderers", () => {
 		const dialog = screen.getByRole('dialog');
 
 		await expect.element(dialog).toBeVisible();
-		await expect.element(dialog).toHaveTextContent('file:///workspace/README.md');
-		await expect.element(dialog).toHaveTextContent('Inference of LLMs in pure C/C++.');
+		await expect.element(dialog).toMatchTextContent('file:///workspace/README.md');
+		await expect.element(dialog).toMatchTextContent('Inference of LLMs in pure C/C++.');
 	});
 
 	it('keeps MCP attachments out of the built-in preview', async () => {
-		const screen = render(RenderersHarness, { attachments: [textFile, mcpPrompt, mcpResource] });
+		const screen = await render(RenderersHarness, { attachments: [textFile, mcpPrompt, mcpResource] });
 
 		await screen.getByRole('button', { name: 'Preview notes.txt' }).click();
 
 		const dialog = screen.getByRole('dialog');
 
 		await expect.element(dialog).toBeVisible();
-		await expect.element(dialog).toHaveTextContent('Plain notes.');
+		await expect.element(dialog).toMatchTextContent('Plain notes.');
 		// the text file is alone in the carousel, so there is no thumbnail strip
 		await expect
 			.element(dialog.getByRole('button', { name: 'Go to notes.txt' }))

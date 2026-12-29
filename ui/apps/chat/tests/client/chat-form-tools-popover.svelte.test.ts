@@ -27,7 +27,7 @@ describe('ChatForm Tools panel', () => {
 	it('closes on a click in the text box, which takes the typing', async () => {
 		await page.viewport(DESKTOP.width, DESKTOP.height);
 
-		const { container } = render(ChatFormTestWrapper);
+		const { container } = await render(ChatFormTestWrapper);
 		const panel = page.getByLabelText(ATTACHMENT_MENU_TEXT.TOOLS, { exact: true });
 
 		await userEvent.click(container.querySelector<HTMLElement>(ADD_MENU_TRIGGER_SELECTOR)!);

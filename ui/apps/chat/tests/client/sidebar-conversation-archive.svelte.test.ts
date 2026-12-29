@@ -97,7 +97,7 @@ describe('archived conversation in the sidebar', () => {
 	});
 
 	it('shows no row for the chats filed away, in any section', async () => {
-		render(SidebarNavigationHarness);
+		await render(SidebarNavigationHarness);
 
 		await expect.poll(() => holds(SIDEBAR_SECTION_IDS.RECENT, LOOSE)).toBe(true);
 
@@ -112,7 +112,7 @@ describe('archived conversation in the sidebar', () => {
 	});
 
 	it('files a chat away from its dropdown, out of every section', async () => {
-		render(SidebarNavigationHarness);
+		await render(SidebarNavigationHarness);
 
 		await expect.poll(() => holds(SIDEBAR_SECTION_IDS.RECENT, LOOSE)).toBe(true);
 
@@ -135,7 +135,7 @@ describe('archived conversation in the sidebar', () => {
 	});
 
 	it('leaves the chats filed away out of the selection', async () => {
-		render(SidebarNavigationHarness);
+		await render(SidebarNavigationHarness);
 
 		const row = await rowOf(LOOSE);
 
@@ -146,12 +146,12 @@ describe('archived conversation in the sidebar', () => {
 		// the one chat the sidebar shows is the whole selection, so Select all has nothing to add
 		await expect
 			.element(page.getByRole('toolbar', { name: 'Bulk actions for selected conversations' }))
-			.toHaveTextContent('1 / 1 selected');
+			.toMatchTextContent('1 / 1 selected');
 		await expect.element(page.getByRole('checkbox', { name: 'Deselect all' })).toBeVisible();
 	});
 
 	it('offers the same action in the row context menu', async () => {
-		render(SidebarNavigationHarness);
+		await render(SidebarNavigationHarness);
 
 		const row = await rowOf(LOOSE);
 

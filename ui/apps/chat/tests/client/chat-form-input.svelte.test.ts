@@ -30,7 +30,7 @@ async function settle() {
 
 describe('ChatFormInput', () => {
 	it('keeps the typed markdown byte-exact in the value', async () => {
-		const screen = render(ChatFormInput, { value: '' });
+		const screen = await render(ChatFormInput, { value: '' });
 		const editor = editorIn(screen.container);
 
 		await userEvent.click(editor.contentDOM);
@@ -41,7 +41,7 @@ describe('ChatFormInput', () => {
 	});
 
 	it('shows a mention link as a badge in the block being edited', async () => {
-		const screen = render(ChatFormInput, { value: `see ${MENTION} ok` });
+		const screen = await render(ChatFormInput, { value: `see ${MENTION} ok` });
 		const editor = editorIn(screen.container);
 
 		editor.focus();
@@ -56,7 +56,7 @@ describe('ChatFormInput', () => {
 	});
 
 	it('leaves a mention link in a code block as text', async () => {
-		const screen = render(ChatFormInput, { value: `~~~\n${MENTION}\n~~~` });
+		const screen = await render(ChatFormInput, { value: `~~~\n${MENTION}\n~~~` });
 		const editor = editorIn(screen.container);
 
 		editor.focus();
@@ -67,7 +67,7 @@ describe('ChatFormInput', () => {
 	});
 
 	it('steps over a mention badge as one unit', async () => {
-		const screen = render(ChatFormInput, { value: `a ${MENTION}` });
+		const screen = await render(ChatFormInput, { value: `a ${MENTION}` });
 		const editor = editorIn(screen.container);
 
 		editor.focus();
@@ -84,7 +84,7 @@ describe('ChatFormInput', () => {
 		settingsStore.updateConfig(SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW, true);
 
 		try {
-			const screen = render(ChatFormInput, { value: '# Title\n\nSome **bold** text' });
+			const screen = await render(ChatFormInput, { value: '# Title\n\nSome **bold** text' });
 			const editor = editorIn(screen.container);
 
 			editor.contentDOM.blur();
@@ -99,7 +99,7 @@ describe('ChatFormInput', () => {
 
 	it('shows the plain markdown, with mention badges, by default', async () => {
 		try {
-			const screen = render(ChatFormInput, { value: `# Title\n\nsee ${MENTION}` });
+			const screen = await render(ChatFormInput, { value: `# Title\n\nsee ${MENTION}` });
 			const editor = editorIn(screen.container);
 
 			editor.contentDOM.blur();
@@ -122,8 +122,8 @@ describe('ChatFormInput', () => {
 		}
 	});
 
-	it('spellchecks, autocorrects and autocapitalizes like a textarea', () => {
-		const screen = render(ChatFormInput, { value: '' });
+	it('spellchecks, autocorrects and autocapitalizes like a textarea', async () => {
+		const screen = await render(ChatFormInput, { value: '' });
 		const content = editorIn(screen.container).contentDOM;
 
 		expect(content.getAttribute('spellcheck')).toBe('true');
@@ -135,7 +135,7 @@ describe('ChatFormInput', () => {
 		const onKeydown = vi.fn((event: KeyboardEvent) => {
 			if (event.key === 'Enter') event.preventDefault();
 		});
-		const screen = render(ChatFormInput, { onKeydown, value: 'hello' });
+		const screen = await render(ChatFormInput, { onKeydown, value: 'hello' });
 		const editor = editorIn(screen.container);
 
 		editor.focus();
@@ -149,7 +149,7 @@ describe('ChatFormInput', () => {
 
 	it('leaves a paste the form handles out of the editor', async () => {
 		const onPaste = vi.fn((event: ClipboardEvent) => event.preventDefault());
-		const screen = render(ChatFormInput, { onPaste, value: '' });
+		const screen = await render(ChatFormInput, { onPaste, value: '' });
 		const editor = editorIn(screen.container);
 		const clipboardData = new DataTransfer();
 

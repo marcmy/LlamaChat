@@ -46,7 +46,7 @@ describe('conversation row on a phone', () => {
 	});
 
 	it('shows no three-dot trigger', async () => {
-		const screen = render(ConversationRowHarness, { conversation });
+		const screen = await render(ConversationRowHarness, { conversation });
 		const row = screen.getByRole('button', { name: conversation.name });
 
 		await row.hover();
@@ -56,7 +56,7 @@ describe('conversation row on a phone', () => {
 
 	it('opens the actions menu on a hold, without opening the chat', async () => {
 		const onSelect = vi.fn();
-		const screen = render(ConversationRowHarness, { conversation, onSelect });
+		const screen = await render(ConversationRowHarness, { conversation, onSelect });
 		const row = screen.getByRole('button', { name: conversation.name }).element();
 
 		touch(row, 'pointerdown');
@@ -69,7 +69,7 @@ describe('conversation row on a phone', () => {
 	});
 
 	it('treats a drift as a scroll, not a hold', async () => {
-		const screen = render(ConversationRowHarness, { conversation });
+		const screen = await render(ConversationRowHarness, { conversation });
 		const row = screen.getByRole('button', { name: conversation.name }).element();
 
 		touch(row, 'pointerdown');
@@ -81,7 +81,7 @@ describe('conversation row on a phone', () => {
 
 	it('opens the chat on a tap', async () => {
 		const onSelect = vi.fn();
-		const screen = render(ConversationRowHarness, { conversation, onSelect });
+		const screen = await render(ConversationRowHarness, { conversation, onSelect });
 		const row = screen.getByRole('button', { name: conversation.name }).element();
 
 		touch(row, 'pointerdown');

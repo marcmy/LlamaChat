@@ -12,8 +12,8 @@ const DESKTOP = { height: 900, width: 1280 };
 const ZOOMED = { height: 600, width: 1280 };
 const content = Array.from({ length: 200 }, (_, i) => `thought line ${i}`).join('\n');
 
-function renderStreaming() {
-	return render(ChatMessageReasoningBlock, {
+async function renderStreaming() {
+	return await render(ChatMessageReasoningBlock, {
 		isStreaming: true,
 		open: true,
 		section: { content, type: AgenticSectionType.REASONING_PENDING }
@@ -34,7 +34,7 @@ describe('streaming reasoning box height', () => {
 	it('stays within half of a zoomed viewport', async () => {
 		await page.viewport(ZOOMED.width, ZOOMED.height);
 
-		renderStreaming();
+		await renderStreaming();
 
 		await expect.poll(() => boxHeight()).toBeGreaterThan(0);
 		expect(boxHeight()).toBeLessThanOrEqual(window.innerHeight / 2);
@@ -43,7 +43,7 @@ describe('streaming reasoning box height', () => {
 	it('keeps the 28rem cap on a full-size window', async () => {
 		await page.viewport(DESKTOP.width, DESKTOP.height);
 
-		renderStreaming();
+		await renderStreaming();
 
 		await expect.poll(() => boxHeight()).toBeGreaterThan(0);
 		expect(boxHeight()).toBe(448);

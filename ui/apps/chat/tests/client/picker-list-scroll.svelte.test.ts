@@ -10,7 +10,7 @@ import { render } from 'vitest-browser-svelte';
 
 describe('ChatFormPickerList mount scroll', () => {
 	it('does not scroll documentElement when the picker mounts', async () => {
-		const screen = render(PickerListScrollHarness);
+		const screen = await render(PickerListScrollHarness);
 
 		await tick();
 

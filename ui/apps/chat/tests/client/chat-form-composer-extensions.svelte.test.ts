@@ -41,7 +41,7 @@ const RESOURCE: MCPResourceInfo = {
 
 async function renderForm() {
 	const onSubmit = vi.fn();
-	const { container } = render(ChatFormTestWrapper, { expandable: true, onSubmit });
+	const { container } = await render(ChatFormTestWrapper, { expandable: true, onSubmit });
 
 	await tick();
 
