@@ -1,0 +1,12 @@
+{
+  "name": "llama-agent-service",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "test": "node --test tests/guards.test.ts tests/phase1.integration.test.ts tests/phase2.integration.test.ts tests/phase34.unit.test.ts tests/phase34.integration.test.ts tests/unified.integration.test.ts tests/hardening.integration.test.ts tests/phase35.integration.test.ts tests/agent8.verify.test.ts tests/agent8.stall-discovery.test.ts tests/agent8.providers.test.ts tests/agent9.desktop.test.ts tests/agent91.on-demand.test.ts tests/agent91.calculator.test.ts tests/agent92.grants.test.ts"
+  }
+}

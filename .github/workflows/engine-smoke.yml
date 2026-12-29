@@ -1,0 +1,61 @@
+name: Engine smoke checks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/engine-smoke.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "common/**"
+      - "ggml/**"
+      - "include/**"
+      - "src/**"
+      - "tests/**"
+      - "vendor/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/engine-smoke.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "common/**"
+      - "ggml/**"
+      - "include/**"
+      - "src/**"
+      - "tests/**"
+      - "vendor/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-smoke:
+    name: CPU quantization, RoPE and KV cache
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Configure CPU tests
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_BACKEND_DL=OFF \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_BUILD_UI=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF
+      - name: Build the three selected test targets
+        run: cmake --build build --parallel 2 --target test-quantize-fns test-rope test-kv-cache
+      - name: Run synthetic CPU tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-quantize-fns|test-rope|test-kv-cache)$'

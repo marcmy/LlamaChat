@@ -1,0 +1,81 @@
+name: UI CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/ui-ci.yml"
+      - "ui/**"
+      - "tools/server/tests/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/ui-ci.yml"
+      - "ui/**"
+      - "tools/server/tests/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    name: Chat app build and unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install demo harness dependencies
+        run: npm ci
+        working-directory: ui/lib/demo
+      - name: Check demo harness
+        run: npm run check
+        working-directory: ui/lib/demo
+      - name: Install app dependencies
+        run: npm ci
+        working-directory: ui/apps/chat
+      - name: Build app
+        run: npm run build
+        working-directory: ui/apps/chat
+      - name: Type-check app
+        run: npm run check
+        working-directory: ui/apps/chat
+      - name: Run app unit tests
+        run: npm run test:unit -- --run
+        working-directory: ui/apps/chat
+
+  libraries:
+    name: UI library type and unit checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Check component library
+        working-directory: ui/lib/ui
+        run: |
+          npm ci
+          npm run check
+          npm run test:unit -- --run --project server
+      - name: Check voice, harness, Hugging Face and MCP libraries
+        run: |
+          for library in voice harness huggingface mcp; do
+            npm --prefix "ui/lib/$library" ci
+            npm --prefix "ui/lib/$library" run check
+            npm --prefix "ui/lib/$library" test
+          done
