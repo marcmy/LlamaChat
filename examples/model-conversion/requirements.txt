@@ -1,7 +1,8 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch
 torchvision; platform_machine != "s390x"
-transformers==5.25.0
+# Keep this pin in sync with the security-pinned shared conversion requirements.
+transformers==5.25.0 # check_requirements: ignore "=="
 huggingface-hub
 accelerate
 sentence-transformers
