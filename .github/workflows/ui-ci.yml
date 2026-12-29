@@ -83,3 +83,39 @@ jobs:
             npm --prefix "ui/lib/$library" run check
             npm --prefix "ui/lib/$library" test
           done
+
+  browser:
+    name: Browser component tests (${{ matrix.package }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: chat
+            directory: ui/apps/chat
+            command: npm run test:client -- --run
+          - package: ui
+            directory: ui/lib/ui
+            command: npm run test:unit -- --run --project client
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install demo harness dependencies
+        if: matrix.package == 'chat'
+        run: npm ci
+        working-directory: ui/lib/demo
+      - name: Install component test dependencies
+        run: npm ci
+        working-directory: ${{ matrix.directory }}
+      - name: Install pinned Playwright Chromium
+        run: npm exec -- playwright install --with-deps chromium
+        working-directory: ${{ matrix.directory }}
+      - name: Run browser component tests
+        run: ${{ matrix.command }}
+        working-directory: ${{ matrix.directory }}

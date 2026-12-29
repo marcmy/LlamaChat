@@ -17,7 +17,7 @@ describe('chat screen deep link prompt', () => {
 	it('shows the pending prompt as sent instead of the new-chat screen', async () => {
 		uiStore.deepLinkPrompt = 'What is a llama?';
 
-		const { container } = render(ChatScreenTestWrapper, { showCenteredEmpty: true });
+		const { container } = await render(ChatScreenTestWrapper, { showCenteredEmpty: true });
 
 		// past the splash shown while the (absent) server is reached
 		serverStore.loading = false;
@@ -33,7 +33,7 @@ describe('chat screen deep link prompt', () => {
 	it('shows the new-chat screen once the prompt is dropped', async () => {
 		uiStore.deepLinkPrompt = 'What is a llama?';
 
-		const { container } = render(ChatScreenTestWrapper, { showCenteredEmpty: true });
+		const { container } = await render(ChatScreenTestWrapper, { showCenteredEmpty: true });
 
 		// past the splash shown while the (absent) server is reached
 		serverStore.loading = false;

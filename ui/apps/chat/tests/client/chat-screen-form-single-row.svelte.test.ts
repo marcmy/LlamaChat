@@ -11,7 +11,7 @@ describe('chat screen form', () => {
 	it('starts on a single row on desktop', async () => {
 		await page.viewport(1280, 900);
 
-		const { container } = render(ChatScreenFormTestWrapper);
+		const { container } = await render(ChatScreenFormTestWrapper);
 
 		await tick();
 

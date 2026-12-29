@@ -42,7 +42,7 @@ describe('assistant reply views', () => {
 	});
 
 	it('renders a basic reply as its reasoning and its answer', async () => {
-		const { container } = render(ChatMessageAssistantResponse, { message: reply() });
+		const { container } = await render(ChatMessageAssistantResponse, { message: reply() });
 
 		await tick();
 
@@ -53,7 +53,7 @@ describe('assistant reply views', () => {
 	});
 
 	it('renders a reply with tool calls as a grouped trace', async () => {
-		const { container } = render(ChatMessageAgentTrace, { message: withTools });
+		const { container } = await render(ChatMessageAgentTrace, { message: withTools });
 
 		await tick();
 

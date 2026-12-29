@@ -23,7 +23,7 @@ function placeCard(position: 'bottom' | 'middle'): HTMLDivElement {
 }
 
 async function openPanel(anchor: HTMLElement): Promise<HTMLElement> {
-	render(ChatFormCurrentWorkingDirectory, {
+	await render(ChatFormCurrentWorkingDirectory, {
 		props: { anchor, isOpen: true, query: '', showChip: false }
 	});
 
