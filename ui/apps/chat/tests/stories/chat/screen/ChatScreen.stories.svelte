@@ -6,33 +6,17 @@
 		SCREEN_CONVERSATION_ID,
 		seedNewChat
 	} from './chat-screen.fixtures';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
+	import { page } from '$app/state';
 	import ChatScreen from '#lib/components/app/chat/ChatScreen/ChatScreen.svelte';
 	import { chatStore, conversationsStore, serverStore } from '#lib/stores/index.ts';
 	import { expect, waitFor, within } from 'storybook/test';
 
-	const newChatRoute = {
-		sveltekit_experimental: {
-			state: { page: { params: {}, route: { id: '/(chat)' }, url: new URL('http://localhost/#/') } }
-		}
-	};
-
-	const conversationRoute = {
-		sveltekit_experimental: {
-			state: {
-				page: {
-					params: { id: SCREEN_CONVERSATION_ID },
-					route: { id: '/(chat)/chat/[id]' },
-					url: new URL(`http://localhost/#/chat/${SCREEN_CONVERSATION_ID}`)
-				}
-			}
-		}
-	};
-
 	const { Story } = defineMeta({
 		component: ChatScreen,
 		parameters: {
-			layout: 'fullscreen'
+			layout: 'fullscreen',
+			docs: { story: { inline: false } }
 		},
 		title: 'Llama Chat/Chat/ChatScreen/ChatScreen'
 	});
@@ -50,6 +34,13 @@
 		} = {}
 	) {
 		return async (context: { globals?: Record<string, unknown> }) => {
+			page.params = options.conversation ? { id: SCREEN_CONVERSATION_ID } : {};
+			page.route = { id: options.conversation ? '/(chat)/chat/[id]' : '/(chat)' };
+			page.url = new URL(
+				options.conversation
+					? `http://localhost/#/chat/${SCREEN_CONVERSATION_ID}`
+					: 'http://localhost/#/'
+			);
 			const pace = getPace(context);
 			const restoreStores = seedNewChat();
 			const restoreServer = installFakeServer({
@@ -86,7 +77,6 @@
 	args={{ showCenteredEmpty: true }}
 	beforeEach={setup()}
 	name="Default"
-	parameters={newChatRoute}
 	play={async (context) => {
 		const { canvas } = context;
 
@@ -100,7 +90,6 @@
 	args={{ showCenteredEmpty: true }}
 	beforeEach={setup()}
 	name="SendFirstMessage"
-	parameters={newChatRoute}
 	play={async (context) => {
 		const { canvas, step } = context;
 
@@ -131,7 +120,6 @@
 	args={{ showCenteredEmpty: false }}
 	beforeEach={setup({ conversation: true })}
 	name="Conversation"
-	parameters={conversationRoute}
 	play={async (context) => {
 		const { canvas } = context;
 
@@ -148,7 +136,6 @@
 	args={{ showCenteredEmpty: false }}
 	beforeEach={setup({ conversation: true })}
 	name="ContinueConversation"
-	parameters={conversationRoute}
 	play={async (context) => {
 		const { canvas } = context;
 
@@ -172,7 +159,6 @@
 	args={{ showCenteredEmpty: true }}
 	beforeEach={setup({ slowStream: 4 })}
 	name="StopGeneration"
-	parameters={newChatRoute}
 	play={async (context) => {
 		const { canvas, step, userEvent } = context;
 
@@ -201,7 +187,6 @@
 		server: { errorMessage: 'the request exceeds the available context size', status: 500 }
 	})}
 	name="ServerErrorReply"
-	parameters={newChatRoute}
 	play={async (context) => {
 		await send(context, 'Summarize this very long document');
 
@@ -231,7 +216,6 @@
 		};
 	}}
 	name="ServerUnavailable"
-	parameters={newChatRoute}
 	play={async (context) => {
 		const { canvas } = context;
 

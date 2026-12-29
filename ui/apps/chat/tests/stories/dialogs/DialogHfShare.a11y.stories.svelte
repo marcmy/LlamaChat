@@ -1,7 +1,7 @@
 <script lang="ts" module>
 	import { fakeAccountWith } from '../fixtures/hf-fake-account.svelte.ts';
 	import HfShareDialogStoryHost from './HfShareDialogStoryHost.svelte';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, screen, waitFor, within } from 'storybook/test';
 
 	const { Story } = defineMeta({

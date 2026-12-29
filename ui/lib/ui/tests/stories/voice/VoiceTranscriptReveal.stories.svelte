@@ -7,7 +7,7 @@
 		VoiceTranscriptStatus,
 		VoiceWaveform
 	} from '@ggml-org/llama-ui/voice';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, waitFor } from 'storybook/test';
 
 	// a voice message with its transcript: hidden at first, opened under the clip on hover, keyboard focus or a tap

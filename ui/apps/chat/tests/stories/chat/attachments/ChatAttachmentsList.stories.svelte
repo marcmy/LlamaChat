@@ -25,7 +25,7 @@
 		uploadedVideo,
 		videoAttachment
 	} from '../screen/fixtures';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import ChatAttachmentsList from '#lib/components/app/chat/ChatAttachments/ChatAttachmentsList/ChatAttachmentsList.svelte';
 	import ChatFormSystemMessageAttachment from '#lib/components/app/chat/ChatForm/ChatFormSystemMessageAttachment.svelte';
 	import { CHAT_FORM_ATTACHMENT_IMAGE_HEIGHT_CLASS } from '#lib/constants/index.ts';

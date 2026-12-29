@@ -1,5 +1,5 @@
 <script lang="ts" module>
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import ServerErrorSplash from '#lib/components/app/servers/ServerErrorSplash.svelte';
 
 	// the screen shown when the app can't reach its server

@@ -1,7 +1,7 @@
 <script lang="ts" module>
 	import ChatFormAddSheetStoryHost from './ChatFormAddSheetStoryHost.svelte';
 	import { resetPointerEvents } from './fixtures';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { ATTACHMENT_MENU_TEXT } from '#lib/constants/index.ts';
 	import { screen } from 'storybook/test';
 

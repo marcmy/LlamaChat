@@ -4,7 +4,7 @@
 		mcpResourceImageAttachment,
 		toMcpResourceAttachment
 	} from '../screen/fixtures';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import ChatAttachmentsListItemMcpResource from '#lib/extensions/mcp/components/chat/ChatAttachmentsListItemMcpResource.svelte';
 	import StateGallery from '$llama-ui-stories/helpers/StateGallery.svelte';
 	import StateGalleryItem from '$llama-ui-stories/helpers/StateGalleryItem.svelte';

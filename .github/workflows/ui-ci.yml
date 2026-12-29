@@ -50,6 +50,9 @@ jobs:
       - name: Type-check app
         run: npm run check
         working-directory: ui/apps/chat
+      - name: Build app Storybook
+        run: npm run build-storybook
+        working-directory: ui/apps/chat
       - name: Run app unit tests
         run: npm run test:unit -- --run
         working-directory: ui/apps/chat
@@ -72,6 +75,7 @@ jobs:
           npm ci
           npm run check
           npm run test:unit -- --run --project server
+          npm run build-storybook
       - name: Check voice, harness, Hugging Face and MCP libraries
         run: |
           for library in voice harness huggingface mcp; do
