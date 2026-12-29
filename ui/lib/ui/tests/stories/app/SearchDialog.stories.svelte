@@ -1,5 +1,5 @@
 <script lang="ts" module>
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { SearchDialog } from '@ggml-org/llama-ui/app/dialogs';
 	import { ICON_CLASS_DEFAULT, ICON_CLASS_SM } from '@ggml-org/llama-ui/constants';
 	import { Button } from '@ggml-org/llama-ui/ui/button';

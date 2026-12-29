@@ -2,7 +2,7 @@
 	import { demoLevel } from './fixtures';
 	import VoiceLiveDemo from './VoiceLiveDemo.svelte';
 	import { VoiceWaveformLive } from '@ggml-org/llama-ui/voice';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import StateGallery from '$llama-ui-stories/helpers/StateGallery.svelte';
 	import StateGalleryItem from '$llama-ui-stories/helpers/StateGalleryItem.svelte';
 	import { expect, waitFor } from 'storybook/test';

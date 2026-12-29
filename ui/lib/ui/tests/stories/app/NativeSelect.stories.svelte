@@ -1,7 +1,7 @@
 <script lang="ts" module>
 	import StateGallery from '../helpers/StateGallery.svelte';
 	import StateGalleryItem from '../helpers/StateGalleryItem.svelte';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { NativeSelect } from '@ggml-org/llama-ui/app/forms';
 
 	// a select that keeps the library's trigger and opens the OS's own picker: a wheel or a sheet
