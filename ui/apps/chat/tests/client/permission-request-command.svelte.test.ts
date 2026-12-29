@@ -38,7 +38,7 @@ function shellCall(): DatabaseMessage {
 
 describe('approving a shell command', () => {
 	it('shows the command in the permission card', async () => {
-		const { container } = render(ChatMessageActionCardPermissionRequest, {
+		const { container } = await render(ChatMessageActionCardPermissionRequest, {
 			command: COMMAND,
 			onDecision: () => {},
 			serverLabel: 'Server Tools',
@@ -51,7 +51,7 @@ describe('approving a shell command', () => {
 	});
 
 	it('keeps the command beside a model description in the collapsed row', async () => {
-		const { container } = render(ChatMessageAgentTrace, {
+		const { container } = await render(ChatMessageAgentTrace, {
 			isLastAssistantMessage: true,
 			isStreaming: true,
 			message: shellCall()

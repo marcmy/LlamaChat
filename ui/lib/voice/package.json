@@ -45,7 +45,7 @@
     "publint": "0.3.25",
     "svelte": "5.57.3",
     "typescript": "6.0.3",
-    "vitest": "5.0.5"
+    "vitest": "5.1.2"
   },
   "engines": {
     "node": ">=20"

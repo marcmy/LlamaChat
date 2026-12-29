@@ -14,7 +14,7 @@ const PHONE = { height: 844, width: 390 };
 const DESKTOP = { height: 900, width: 1280 };
 
 async function renderForm(initialValue = '') {
-	const { component, container } = render(ChatFormTestWrapper, { expandable: true, initialValue });
+	const { component, container } = await render(ChatFormTestWrapper, { expandable: true, initialValue });
 
 	await tick();
 

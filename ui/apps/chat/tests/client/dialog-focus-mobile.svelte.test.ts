@@ -20,7 +20,7 @@ describe('settings panel on a phone', () => {
 	});
 
 	it('leaves the corner close unfocused', async () => {
-		const screen = render(DialogSettingsChat, { open: true });
+		const screen = await render(DialogSettingsChat, { open: true });
 
 		await expect.element(screen.getByRole('dialog')).toBeVisible();
 

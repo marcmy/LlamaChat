@@ -45,7 +45,7 @@ beforeEach(() => {
 
 describe('model avatar orgs', () => {
 	it('shows the base org with the quantizer badge when the lists are flat', async () => {
-		const screen = render(ModelAvatar, { option });
+		const screen = await render(ModelAvatar, { option });
 
 		expect(avatars(screen.container)).toBe(2);
 	});
@@ -53,7 +53,7 @@ describe('model avatar orgs', () => {
 	it('leaves the base org to the family heading when the lists are grouped', async () => {
 		setGrouping(true);
 
-		const screen = render(ModelAvatar, { option });
+		const screen = await render(ModelAvatar, { option });
 
 		expect(avatars(screen.container)).toBe(1);
 	});
@@ -61,13 +61,13 @@ describe('model avatar orgs', () => {
 	it('keeps the base org of a caller that names it, grouped lists or not', async () => {
 		setGrouping(true);
 
-		const screen = render(ModelAvatar, { option, showBaseModelAvatar: true });
+		const screen = await render(ModelAvatar, { option, showBaseModelAvatar: true });
 
 		expect(avatars(screen.container)).toBe(2);
 	});
 
 	it('keeps the repo org of a caller that names it, flat lists or not', async () => {
-		const screen = render(ModelAvatar, { option, showRepoOrgAvatar: true });
+		const screen = await render(ModelAvatar, { option, showRepoOrgAvatar: true });
 
 		expect(avatars(screen.container)).toBe(1);
 	});
@@ -80,7 +80,7 @@ afterEach(() => {
 it('keeps the quantizer badge mounted when a model option is refreshed', async () => {
 	vi.spyOn(HuggingFaceService, 'getBaseModel').mockResolvedValue({ name: 'Qwen3-8B', org: 'Qwen' });
 	const model = { ...option, tags: [] };
-	const screen = render(ModelAvatar, { option: model });
+	const screen = await render(ModelAvatar, { option: model });
 	const badge = () => screen.container.querySelector('[title="org"]');
 
 	await expect.poll(badge).toBeTruthy();
@@ -104,7 +104,7 @@ it('keeps the quantizer badge mounted as the download advances', async () => {
 			repoWithTag: option.model
 		}
 	]);
-	const screen = render(ModelsSelectorListWrapper, {
+	const screen = await render(ModelsSelectorListWrapper, {
 		currentModel: null,
 		groups: { available: [] }
 	});

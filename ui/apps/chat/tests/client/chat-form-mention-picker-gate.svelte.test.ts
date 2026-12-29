@@ -28,8 +28,8 @@ function setServerTools(defs: OpenAIToolDefinition[]) {
 
 beforeEach(() => activateBuiltInTools());
 
-function renderPicker() {
-	return render(ChatFormPickerMention, {
+async function renderPicker() {
+	return await render(ChatFormPickerMention, {
 		isOpen: true,
 		onClose: () => {},
 		onSelect: () => {},
@@ -47,7 +47,7 @@ afterEach(() => {
 describe('ChatFormPickerMention file_glob_search gate', () => {
 	it('explains that file search is unavailable when the server has no tools', async () => {
 		setServerTools([]);
-		renderPicker();
+		await renderPicker();
 		await tick();
 
 		expect(document.body.textContent).toContain(
@@ -58,7 +58,7 @@ describe('ChatFormPickerMention file_glob_search gate', () => {
 	it('explains that file search must be enabled when the user disabled it', async () => {
 		setServerTools([FILE_SEARCH_DEF]);
 		toolsStore.setToolEnabled(FILE_SEARCH_KEY, false);
-		renderPicker();
+		await renderPicker();
 		await tick();
 
 		expect(document.body.textContent).toContain(
@@ -73,7 +73,7 @@ describe('ChatFormPickerMention Enter', () => {
 
 	it('lets Enter send a sentence that matched nothing, and closes', async () => {
 		const onClose = vi.fn();
-		const screen = render(ChatFormPickerMention, {
+		const screen = await render(ChatFormPickerMention, {
 			isOpen: true,
 			onClose,
 			onSelect: () => {},
@@ -87,7 +87,7 @@ describe('ChatFormPickerMention Enter', () => {
 	});
 
 	it('keeps Enter for a single word', async () => {
-		const screen = renderPicker();
+		const screen = await renderPicker();
 
 		await tick();
 
@@ -109,7 +109,7 @@ describe('ChatFormPickerMention Enter', () => {
 
 		const onSelect = vi.fn();
 		const onClose = vi.fn();
-		const screen = render(ChatFormPickerMention, {
+		const screen = await render(ChatFormPickerMention, {
 			isOpen: true,
 			onClose,
 			onSelect,

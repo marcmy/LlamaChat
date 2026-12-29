@@ -21,7 +21,7 @@ function agentic(totalMs?: number): ChatMessageAgenticTimings {
 
 describe('task time statistics', () => {
 	it('ticks from the task start while the reply runs', async () => {
-		const { container } = render(ChatMessageStatistics, {
+		const { container } = await render(ChatMessageStatistics, {
 			...GENERATION,
 			isLive: true,
 			taskStartedAt: Date.now() - 5000
@@ -33,7 +33,7 @@ describe('task time statistics', () => {
 	});
 
 	it('shows the recorded total once the reply is done', async () => {
-		const { container } = render(ChatMessageStatistics, {
+		const { container } = await render(ChatMessageStatistics, {
 			...GENERATION,
 			agenticTimings: agentic(12_345)
 		});
@@ -44,7 +44,7 @@ describe('task time statistics', () => {
 	});
 
 	it('shows no task time when none was recorded', async () => {
-		const { container } = render(ChatMessageStatistics, {
+		const { container } = await render(ChatMessageStatistics, {
 			...GENERATION,
 			agenticTimings: agentic()
 		});

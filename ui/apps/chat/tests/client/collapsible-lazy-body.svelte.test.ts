@@ -19,7 +19,7 @@ const COLLAPSE_TRANSITION_MS = 250;
 describe('collapsible wrappers render their body lazily', () => {
 	for (const variant of ['content', 'terminal'] as const) {
 		it(`${variant}: body is absent while closed and present once open`, async () => {
-			const screen = render(CollapsibleLazyBodyHarness, { open: false, variant });
+			const screen = await render(CollapsibleLazyBodyHarness, { open: false, variant });
 
 			await tick();
 

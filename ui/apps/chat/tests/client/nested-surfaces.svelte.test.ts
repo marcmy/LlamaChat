@@ -37,7 +37,7 @@ function resolvePx(value: string): number {
 }
 
 async function renderActions() {
-	const screen = render(SidebarNavigationActions, { class: 'px-2' });
+	const screen = await render(SidebarNavigationActions, { class: 'px-2' });
 	const rows = () => [...screen.container.querySelectorAll<HTMLElement>('[data-slot="button"]')];
 
 	await vi.waitFor(() =>

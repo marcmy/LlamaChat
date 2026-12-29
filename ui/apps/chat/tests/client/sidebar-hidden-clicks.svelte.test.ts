@@ -46,7 +46,7 @@ describe('hidden sidebar', () => {
 
 	it('lets clicks over its strip through to the page', async () => {
 		uiStore.isSidebarExpanded = false;
-		render(SidebarNavigationHarness);
+		await render(SidebarNavigationHarness);
 
 		const aside = await vi.waitFor(() => {
 			const el = document.querySelector<HTMLElement>('aside');
@@ -66,7 +66,7 @@ describe('hidden sidebar', () => {
 		// with the title bar given to the page the hidden sidebar keeps its full width, conversations included
 		vi.spyOn(deviceStore, 'titlebarLayout', 'get').mockReturnValue(TitlebarLayout.CHROME_OVERLAY);
 		uiStore.isSidebarExpanded = false;
-		render(SidebarNavigationHarness);
+		await render(SidebarNavigationHarness);
 
 		const aside = await vi.waitFor(() => {
 			const el = document.querySelector<HTMLElement>('aside');

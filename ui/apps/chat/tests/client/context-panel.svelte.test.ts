@@ -35,7 +35,7 @@ describe('context panel', () => {
 	it('shows the panel in a drawer on a phone', async () => {
 		await page.viewport(PHONE.width, PHONE.height);
 
-		const screen = render(ContextGaugeDrawer);
+		const screen = await render(ContextGaugeDrawer);
 
 		gaugePopup.open = true;
 
@@ -45,7 +45,7 @@ describe('context panel', () => {
 	it('opens the popover on click, not on hover, on a wider screen', async () => {
 		await page.viewport(DESKTOP.width, DESKTOP.height);
 
-		render(ChatFormContextGauge);
+		await render(ChatFormContextGauge);
 
 		const trigger = page.getByRole('button', { name: 'Context usage' });
 
@@ -62,7 +62,7 @@ describe('context panel', () => {
 	it('closes the popover on a click outside', async () => {
 		await page.viewport(DESKTOP.width, DESKTOP.height);
 
-		render(ChatFormContextGauge);
+		await render(ChatFormContextGauge);
 
 		await page.getByRole('button', { name: 'Context usage' }).click();
 		await expect.element(page.getByRole('dialog')).toBeVisible();
@@ -111,7 +111,7 @@ describe('context gauge summary', () => {
 	it('sums up the run’s speed among the details, not in the window line', async () => {
 		seed(6000);
 
-		const screen = render(ContextGaugePanel);
+		const screen = await render(ContextGaugePanel);
 
 		await expect
 			.poll(() => /\d+\.\d\s+tk\/s/.test((screen.container.textContent ?? '').replace(/\s+/g, ' ')))
@@ -128,7 +128,7 @@ describe('context gauge summary', () => {
 	it('paints its numbers in the panel’s ink while the window has room', async () => {
 		seed(6000);
 
-		const screen = render(ContextGaugePanel);
+		const screen = await render(ContextGaugePanel);
 
 		await expect.poll(() => valueClasses(screen.container).length).toBe(2);
 		expect(valueClasses(screen.container)).toEqual(['text-foreground', 'text-foreground']);
@@ -137,7 +137,7 @@ describe('context gauge summary', () => {
 	it('colours both numbers as the window runs short', async () => {
 		seed(27500);
 
-		const screen = render(ContextGaugePanel);
+		const screen = await render(ContextGaugePanel);
 
 		await expect
 			.poll(() => valueClasses(screen.container).every((c) => c.includes('text-fg-warning')))
@@ -147,7 +147,7 @@ describe('context gauge summary', () => {
 	it('colours both numbers red past the critical threshold', async () => {
 		seed(31500);
 
-		const screen = render(ContextGaugePanel);
+		const screen = await render(ContextGaugePanel);
 
 		await expect
 			.poll(() => valueClasses(screen.container).every((c) => c.includes('text-fg-danger')))

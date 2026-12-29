@@ -38,8 +38,8 @@ describe('manager model row', () => {
 		serverStore.role = ServerRole.ROUTER;
 	});
 
-	function row() {
-		return render(ModelsManagerRowWrapper, {
+	async function row() {
+		return await render(ModelsManagerRowWrapper, {
 			onSelect: (picked: ModelOption) => selected.push(picked),
 			option,
 			selected: false

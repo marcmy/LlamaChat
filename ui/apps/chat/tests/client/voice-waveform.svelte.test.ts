@@ -11,7 +11,7 @@ describe('VoiceWaveform playback', () => {
 	it('toggles between play and pause', async () => {
 		const clip = demoClip(3, 1);
 
-		render(VoiceWaveform, { durationMs: clip.durationMs, peaks: clip.peaks, src: clip.src });
+		await render(VoiceWaveform, { durationMs: clip.durationMs, peaks: clip.peaks, src: clip.src });
 
 		await userEvent.click(page.getByRole('button', { name: 'Play voice message' }));
 		await expect.element(page.getByRole('button', { name: 'Pause voice message' })).toBeVisible();
@@ -24,8 +24,8 @@ describe('VoiceWaveform playback', () => {
 		const first = demoClip(3, 2);
 		const second = demoClip(3, 3);
 
-		render(VoiceWaveform, { label: 'First clip', peaks: first.peaks, src: first.src });
-		render(VoiceWaveform, { label: 'Second clip', peaks: second.peaks, src: second.src });
+		await render(VoiceWaveform, { label: 'First clip', peaks: first.peaks, src: first.src });
+		await render(VoiceWaveform, { label: 'Second clip', peaks: second.peaks, src: second.src });
 
 		await userEvent.click(page.getByRole('button', { name: 'Play first clip' }));
 		await expect.element(page.getByRole('button', { name: 'Pause first clip' })).toBeVisible();

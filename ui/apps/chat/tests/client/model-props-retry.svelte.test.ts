@@ -47,7 +47,7 @@ describe('model props that cannot be read', () => {
 
 		await modelsStore.selectModelById(MODEL);
 		fetchProps.mockClear();
-		render(ChatFormTestWrapper, { initialValue: 'Hi' });
+		await render(ChatFormTestWrapper, { initialValue: 'Hi' });
 
 		await vi.advanceTimersByTimeAsync(MODEL_PROPS_CACHE.RETRY_MS - 1);
 		expect(fetchProps.mock.calls.length).toBeLessThanOrEqual(1);

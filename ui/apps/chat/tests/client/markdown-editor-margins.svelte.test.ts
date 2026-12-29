@@ -38,7 +38,7 @@ function rem(px: string): number {
 describe('live preview block margins', () => {
 	for (const [name, sample] of Object.entries(SAMPLES)) {
 		it(`match a chat message for ${name}`, async () => {
-			const screen = render(MarkdownContent, { content: `before\n\n${sample.markdown}\n\nafter` });
+			const screen = await render(MarkdownContent, { content: `before\n\n${sample.markdown}\n\nafter` });
 			const blocks = () => screen.container.querySelectorAll('.markdown-block');
 
 			await vi.waitFor(() => expect(blocks().length).toBe(3));

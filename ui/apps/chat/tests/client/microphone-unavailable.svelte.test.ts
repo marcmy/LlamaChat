@@ -59,7 +59,7 @@ describe('describeMicrophoneError', () => {
 describe('the record button', () => {
 	it('shows the reason and stays tappable when the microphone cannot record', async () => {
 		const onMicClick = vi.fn();
-		const screen = render(ChatFormActionRecordWrapper, {
+		const screen = await render(ChatFormActionRecordWrapper, {
 			micWarning: VOICE_MICROPHONE_MESSAGE.insecure,
 			onMicClick
 		});
@@ -72,7 +72,7 @@ describe('the record button', () => {
 	});
 
 	it('starts recording when nothing is wrong', async () => {
-		const screen = render(ChatFormActionRecordWrapper, {});
+		const screen = await render(ChatFormActionRecordWrapper, {});
 
 		await expect
 			.element(screen.getByRole('button', { name: VOICE_MODE_MESSAGE.voiceMessage }).last())
@@ -80,7 +80,7 @@ describe('the record button', () => {
 	});
 
 	it('stays disabled when no model can take audio, whatever the microphone', async () => {
-		const screen = render(ChatFormActionRecordWrapper, {
+		const screen = await render(ChatFormActionRecordWrapper, {
 			micWarning: VOICE_MICROPHONE_MESSAGE.insecure,
 			unavailableReason: VOICE_MODE_MESSAGE.unavailable
 		});

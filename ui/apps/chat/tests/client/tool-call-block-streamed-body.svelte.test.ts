@@ -26,7 +26,7 @@ function makeSection(toolName: BuiltInTool, toolArgs: string): AgenticSection {
 
 describe('file tool calls render their body without a path', () => {
 	it('write_file shows the content it streamed', async () => {
-		render(ChatMessageToolCallBlockWriteFile, {
+		await render(ChatMessageToolCallBlockWriteFile, {
 			isStreaming: true,
 			open: true,
 			section: makeSection(BuiltInTool.SERVER_WRITE_FILE, `{"content":"${WRITE_FILE_BODY}"`)
@@ -38,7 +38,7 @@ describe('file tool calls render their body without a path', () => {
 	});
 
 	it('edit_file shows the diff it streamed', async () => {
-		render(ChatMessageToolCallBlockEditFile, {
+		await render(ChatMessageToolCallBlockEditFile, {
 			isStreaming: true,
 			open: true,
 			section: makeSection(
@@ -54,7 +54,7 @@ describe('file tool calls render their body without a path', () => {
 	});
 
 	it('write_file falls back to the raw args when no known content key is present', async () => {
-		render(ChatMessageToolCallBlockWriteFile, {
+		await render(ChatMessageToolCallBlockWriteFile, {
 			isStreaming: false,
 			open: true,
 			section: makeSection(BuiltInTool.SERVER_WRITE_FILE, '{"contents":"x"}')
@@ -71,7 +71,7 @@ describe('file tool calls render their body without a path', () => {
 
 		section.toolResult = '{"result":"File written","bytes":0}';
 
-		render(ChatMessageToolCallBlockWriteFile, { isStreaming: false, open: true, section });
+		await render(ChatMessageToolCallBlockWriteFile, { isStreaming: false, open: true, section });
 
 		await tick();
 

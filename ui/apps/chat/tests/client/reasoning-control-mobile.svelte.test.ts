@@ -6,7 +6,7 @@ import { ServerRole } from '#lib/enums/index.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { page } from 'vitest/browser';
-import { render } from 'vitest-browser-svelte';
+import { cleanup, render } from 'vitest-browser-svelte';
 
 const PHONE = { height: 844, width: 390 };
 const DESKTOP = { height: 900, width: 1280 };
@@ -18,11 +18,13 @@ describe('reasoning control on a phone', () => {
 	});
 
 	afterEach(async () => {
+		// Unmount the open phone drawer before resizing; otherwise it becomes an open desktop menu.
+		await cleanup();
 		await page.viewport(DESKTOP.width, DESKTOP.height);
 	});
 
 	it('offers the effort levels in a drawer', async () => {
-		const screen = render(ChatFormActionReasoning);
+		const screen = await render(ChatFormActionReasoning);
 
 		await screen.getByRole('button', { name: 'Reasoning effort' }).click();
 
@@ -31,7 +33,7 @@ describe('reasoning control on a phone', () => {
 	});
 
 	it('closes the drawer once a level is picked', async () => {
-		const screen = render(ChatFormActionReasoning);
+		const screen = await render(ChatFormActionReasoning);
 
 		await screen.getByRole('button', { name: 'Reasoning effort' }).click();
 		await screen.getByRole('button', { name: 'Low' }).click();
