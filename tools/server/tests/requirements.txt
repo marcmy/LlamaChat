@@ -5,6 +5,6 @@ numpy~=2.2.6; python_version < "3.14"
 numpy~=2.5.5; python_version >= "3.14"
 openai~=2.14.0
 prometheus-client~=0.20.0
-requests~=2.32.3
+requests~=2.34.2
 websockets~=17.4
 wget~=3.2
