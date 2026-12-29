@@ -20,7 +20,11 @@ function sections(order: Order): { name: string; children: Order }[] {
 
 describe("the Introduction's Sections figure", () => {
 	it("lists the sidebar's sections and their groups, in sidebar order", () => {
-		const storySort = storybookConfig.storySorts?.[0];
+		const storySorts = storybookConfig.storySorts;
+		if (!Array.isArray(storySorts)) {
+			throw new Error('Expected Storybook to use a static array of sorters');
+		}
+		const storySort = storySorts[0];
 		expect(storySort).toBeDefined();
 		if (!storySort || typeof storySort === 'function' || !('order' in storySort)) {
 			throw new Error('Expected the first Storybook sorter to define the sidebar order');
