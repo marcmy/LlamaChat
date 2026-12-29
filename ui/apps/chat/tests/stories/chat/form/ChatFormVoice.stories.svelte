@@ -8,7 +8,7 @@
 		seedStores,
 		ServerRole
 	} from './fixtures';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { SETTINGS_KEYS, VOICE_MODE_MESSAGE } from '#lib/constants/index.ts';
 	import { VoiceInputMode } from '#lib/enums/index.ts';
 	import { expect, waitFor } from 'storybook/test';

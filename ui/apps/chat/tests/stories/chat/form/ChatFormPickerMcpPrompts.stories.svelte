@@ -1,6 +1,6 @@
 <script lang="ts" module>
 	import { mcpPrompts, mcpServers, override, seedStores } from './fixtures';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import ChatFormPickerMcpPrompts from '#lib/extensions/mcp/components/chat/ChatFormPickerMcpPrompts/ChatFormPickerMcpPrompts.svelte';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 	import { fn, screen } from 'storybook/test';
