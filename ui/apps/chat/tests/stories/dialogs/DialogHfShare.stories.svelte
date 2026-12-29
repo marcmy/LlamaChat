@@ -1,7 +1,7 @@
 <script lang="ts" module>
 	import { fakeAccountWith } from '../fixtures/hf-fake-account.svelte.ts';
 	import HfShareDialogStoryHost from './HfShareDialogStoryHost.svelte';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, screen, userEvent, waitFor } from 'storybook/test';
 
 	// the dialog that shares a conversation to a Hugging Face dataset; an account with no calls out of it

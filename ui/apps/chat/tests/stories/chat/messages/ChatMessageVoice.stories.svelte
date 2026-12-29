@@ -2,7 +2,7 @@
 	import { demoStoredClip } from '../../voice/fixtures';
 	import { CONV_ID, noopChatActions, seedChatStory, STORY_CLASS } from './fixtures';
 	import { VoiceTranscriptStatus } from '@ggml-org/llama-ui/voice';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import ChatMessage from '#lib/components/app/chat/ChatMessages/ChatMessage/ChatMessage.svelte';
 	import { AttachmentType, MessageRole } from '#lib/enums/index.ts';
 	import { voiceTranscriptsStore } from '#lib/stores/index.ts';
