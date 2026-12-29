@@ -1,7 +1,7 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 # Use the same tested CPU-compatible pair as the shared converter and MTMD.
 torch==2.16.0 # check_requirements: ignore "=="
-torchvision==0.29.2; platform_machine != "s390x" # check_requirements: ignore "=="
+torchvision==0.29.2+cpu; platform_machine != "s390x" # check_requirements: ignore "=="
 # Keep this pin in sync with the security-pinned shared conversion requirements.
 transformers==5.25.0 # check_requirements: ignore "=="
 huggingface-hub

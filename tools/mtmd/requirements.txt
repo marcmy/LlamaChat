@@ -4,4 +4,4 @@ pillow~=12.3.0
 
 # Keep this pair in sync with the converter; vision 0.29 has a stable ABI for torch >=2.14.
 torch==2.16.0 # check_requirements: ignore "=="
-torchvision==0.29.2; platform_machine != "s390x" # check_requirements: ignore "=="
+torchvision==0.29.2+cpu; platform_machine != "s390x" # check_requirements: ignore "=="
