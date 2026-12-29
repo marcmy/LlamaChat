@@ -85,10 +85,10 @@ jobs:
           python="$RUNNER_TEMP/python-tooling/bin/python"
           # Scope the explicit CPU wheel request to the official PyTorch index.
           # Its dependencies are resolved separately, preferring PyPI.
-          uv pip install --python "$python" --no-deps --index https://download.pytorch.org/whl/cpu "torch==2.11.0+cpu"
-          uv pip install --python "$python" --index https://pypi.org/simple -r requirements.txt -r tools/server/tests/requirements.txt -r requirements/requirements-server-bench.txt -e ./gguf-py
+          uv pip install --python "$python" --no-deps --index https://download.pytorch.org/whl/cpu "torch==2.16.0+cpu" "torchvision==0.29.2+cpu"
+          uv pip install --python "$python" --index https://pypi.org/simple -r requirements.txt -r tools/mtmd/requirements.txt -r tools/server/tests/requirements.txt -r requirements/requirements-server-bench.txt -e ./gguf-py
           uv pip check --python "$python"
-          "$python" -c 'import torch; assert "+cpu" in torch.__version__'
+          "$python" -c 'import torch, torchvision; assert torch.__version__ == "2.16.0+cpu"; assert torchvision.__version__ == "0.29.2+cpu"; assert torchvision.ops.nms(torch.tensor([[0., 0., 1., 1.]]), torch.tensor([1.]), 0.5).tolist() == [0]'
           echo "$RUNNER_TEMP/python-tooling/bin" >> "$GITHUB_PATH"
       - name: Run GGUF and synthetic CPU conversion tests
         run: python -m pytest -q gguf-py/tests tests/test_conversion_fp8.py tests/test_kv_cache_scales.py tests/test_transformers_compat.py

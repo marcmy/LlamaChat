@@ -2,7 +2,6 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 pillow~=12.3.0
 
-torch==2.11.0; python_version < "3.15" # check_requirements: ignore "=="
-torch==2.15.0; python_version >= "3.15" # check_requirements: ignore "=="
-torchvision==0.26.0; platform_machine != "s390x" and python_version < "3.15" # check_requirements: ignore "=="
-torchvision==0.29.2; platform_machine != "s390x" and python_version >= "3.15" # check_requirements: ignore "=="
+# Keep this pair in sync with the converter; vision 0.29 has a stable ABI for torch >=2.14.
+torch==2.16.0 # check_requirements: ignore "=="
+torchvision==0.29.2; platform_machine != "s390x" # check_requirements: ignore "=="

@@ -13,7 +13,7 @@ dependencies = [
     'sentencepiece (>=0.1.98,<0.3.0)',
     'transformers (==5.25.0)',
     'protobuf (>=4.21.0,<5.0.0)',
-    'torch (>=2.6.0,<3.0.0)',
+    'torch (==2.16.0)',
     'gguf @ ./gguf-py',
 ]
 classifiers = [
@@ -40,12 +40,9 @@ packages = [
 
 [tool.poetry.dependencies]
 torch = [
-    { version = "==2.11.0", source = "pypi", markers = "sys_platform == 'darwin' and python_version < '3.15'" },
-    { version = "==2.11.0+cpu", source = "pytorch", markers = "sys_platform == 'linux' and python_version < '3.15'" },
-    { version = "==2.11.0", source = "pypi", markers = "sys_platform == 'win32' and python_version < '3.15'" },
-    { version = "==2.15.0", source = "pypi", markers = "sys_platform == 'darwin' and python_version >= '3.15'" },
-    { version = "==2.15.0+cpu", source = "pytorch", markers = "sys_platform == 'linux' and python_version >= '3.15'" },
-    { version = "==2.15.0", source = "pypi", markers = "sys_platform == 'win32' and python_version >= '3.15'" },
+    { version = "==2.16.0", source = "pypi", markers = "sys_platform == 'darwin'" },
+    { version = "==2.16.0+cpu", source = "pytorch", markers = "sys_platform == 'linux'" },
+    { version = "==2.16.0", source = "pypi", markers = "sys_platform == 'win32'" },
 ]
 
 [tool.poetry.group.dev.dependencies]
