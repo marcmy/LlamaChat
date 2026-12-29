@@ -1,6 +1,6 @@
 <script lang="ts" module>
 	import { seedServerHealth, seedSignInStates, servers, signInServers } from './fixtures';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import McpServerCard from '#lib/extensions/mcp/components/McpServerCard/McpServerCard.svelte';
 	import McpServerDetails from '#lib/extensions/mcp/components/McpServerCard/McpServerDetails.svelte';
 	import StateGallery from '$llama-ui-stories/helpers/StateGallery.svelte';

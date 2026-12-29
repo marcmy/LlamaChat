@@ -1,6 +1,6 @@
 <script lang="ts" module>
 	import MobileFlows from './MobileFlows.svx';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import Editorial from '$llama-ui-stories/editorial/Editorial.svelte';
 
 	// how Llama Chat works on a phone: the sidebar's keys, the three sheets and the pages each pushes

@@ -1,5 +1,5 @@
 <script lang="ts" module>
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import ModelsSelectorSheet from '#lib/components/app/models/ModelsSelector/ModelsSelectorSheet.svelte';
 	import { MODELS_SHEET_TEXT } from '#lib/constants/index.ts';
 	import type { GroupedModelOptions, ModelItem } from '#lib/utils/index.ts';
