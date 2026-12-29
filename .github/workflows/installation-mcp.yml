@@ -1,0 +1,49 @@
+name: Installation MCP checks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/installation-mcp.yml"
+      - "installation/mcp-proxy/**"
+      - "installation/mcp-brave/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/installation-mcp.yml"
+      - "installation/mcp-proxy/**"
+      - "installation/mcp-brave/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mcp:
+    name: MCP lockfiles and offline smoke tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+      - name: Install and validate MCP proxy
+        working-directory: installation/mcp-proxy
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm ls --all
+          node --test offline-smoke.cjs
+      - name: Install and validate Brave MCP dependencies
+        working-directory: installation/mcp-brave
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm ls --all
+          node -e 'const Ajv = require("ajv"); const { Client } = require("@modelcontextprotocol/sdk/client/index.js"); if (typeof Client !== "function" || !new Ajv().compile({type:"string"})("smoke")) process.exit(1)'
