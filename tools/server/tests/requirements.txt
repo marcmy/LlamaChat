@@ -3,7 +3,7 @@ pytest-xdist~=3.9
 filelock~=4.7
 numpy~=2.2.6; python_version < "3.14"
 numpy~=2.5.5; python_version >= "3.14"
-openai~=2.14.0
+openai~=3.76.1
 prometheus-client~=0.20.0
 requests~=2.34.2
 websockets~=17.4
