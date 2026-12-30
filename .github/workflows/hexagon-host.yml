@@ -1,0 +1,84 @@
+name: Hexagon host stub checks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/hexagon-host.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "ggml/CMakeLists.txt"
+      - "ggml/cmake/**"
+      - "ggml/include/**"
+      - "ggml/src/CMakeLists.txt"
+      - "ggml/src/*.c"
+      - "ggml/src/*.cpp"
+      - "ggml/src/*.h"
+      - "ggml/src/ggml-hexagon/**"
+      - "ggml/src/ggml-cpu/**"
+      - "tests/test-hexagon-fa-wire.cpp"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/hexagon-host.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "ggml/CMakeLists.txt"
+      - "ggml/cmake/**"
+      - "ggml/include/**"
+      - "ggml/src/CMakeLists.txt"
+      - "ggml/src/*.c"
+      - "ggml/src/*.cpp"
+      - "ggml/src/*.h"
+      - "ggml/src/ggml-hexagon/**"
+      - "ggml/src/ggml-cpu/**"
+      - "tests/test-hexagon-fa-wire.cpp"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flash-attention-wire:
+    name: Flash Attention wire-format regression (host stub)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure SDK-free Hexagon host build
+        run: |
+          cmake -S . -B "$RUNNER_TEMP/hexagon-host-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_CXX_FLAGS=-D__fp16=_Float16 \
+            -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=OFF \
+            -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
+            -DGGML_HEXAGON=ON -DGGML_HEXAGON_STUB=ON \
+            -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DLLAMA_OPENSSL=OFF
+      - name: Build host backend
+        run: cmake --build "$RUNNER_TEMP/hexagon-host-build" --parallel 2 --target ggml ggml-hexagon
+      - name: Compile and run metadata-only regression
+        run: |
+          set -euo pipefail
+          build_bin="$RUNNER_TEMP/hexagon-host-build/bin"
+          export LD_LIBRARY_PATH="$build_bin"
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -I ggml/include \
+            tests/test-hexagon-fa-wire.cpp -L "$build_bin" \
+            -lggml-hexagon -lggml -lggml-base -o "$RUNNER_TEMP/test-hexagon-fa-wire"
+          for arch in v73 v75 v79 v81 v85; do
+            GGML_HEXAGON_ARCH="$arch" "$RUNNER_TEMP/test-hexagon-fa-wire" --ordinary-only
+          done
+          for select in 1 3 4; do
+            GGML_HEXAGON_ARCH=v81 GGML_HEXAGON_VMEM=8G GGML_HEXAGON_MBUF=8G,8G \
+              GGML_HEXAGON_FA_SELECT="$select" "$RUNNER_TEMP/test-hexagon-fa-wire"
+          done
