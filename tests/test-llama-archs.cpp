@@ -201,6 +201,7 @@ static void usage(char ** argv) {
 #ifdef LLAMA_TEST_MODEL_METADATA
     LOG("  --qwen-gdn               Validate Qwen GDN metadata and run small CPU inference controls\n");
     LOG("  --indexer-metadata        Validate sparse indexer projection metadata\n");
+    LOG("  --rwkv-shift-views           Validate RWKV last-token cache views\n");
     LOG("  --deepseek41-engram-metadata Validate DeepSeek41 Engram geometry\n");
     LOG("  --gemma4-ple-metadata     Validate Gemma4 PLE and shared KV geometry\n");
     LOG("  --kpool-metadata          Validate QSA and GLM k-pool metadata\n");
@@ -2003,6 +2004,180 @@ static int test_deepseek41_engram_metadata(size_t seed, float stdev) {
     return ok ? 0 : 1;
 }
 
+// Execute the actual cache store on CPU, with different last-token rows
+// in two sequences. The cells outside the destination must not change.
+static bool test_rwkv_shift_store_cpu(uint32_t shifts, uint32_t nt) {
+    constexpr uint32_t width = 128, n_seqs = 2, cache_head = 1;
+    auto arch = shifts == 1 ? LLM_ARCH_RWKV6QWEN2 : LLM_ARCH_RWKV6;
+    llama_model_ptr model(llama_model_create(arch, llama_model_default_params()));
+    auto & hp = model->hparams;
+    hp = {};
+    hp.n_embd = width;
+    hp.n_layer_all = 1;
+    hp.token_shift_count = shifts;
+    hp.wkv_head_size = 64;
+    hp.n_head_arr[0] = hp.n_head_kv_arr[0] = 2;
+    model->layers.resize(1);
+    llama_ubatch ubatch = {};
+    ubatch.n_seq_tokens = nt;
+    ubatch.n_tokens = nt*n_seqs;
+    ubatch.n_seqs = ubatch.n_seqs_unq = n_seqs;
+    llama_memory_recurrent mem(*model, false, GGML_TYPE_F32, GGML_TYPE_F32, false, 4, 4, 0, false, nullptr);
+    mem.head = cache_head;
+    mem.n = n_seqs;
+    llama_memory_recurrent_context mctx(&mem, {ubatch});
+    llama_adapter_loras loras;
+    llm_graph_result result(1024);
+    llm_graph_params gp = {};
+    gp.model = model.get();
+    gp.ubatch = ubatch;
+    gp.mctx = &mctx;
+    gp.loras = &loras;
+    gp.res = &result;
+    llm_build_rwkv6_base builder(gp);
+    auto * ctx = result.get_ctx();
+    std::vector<ggml_tensor *> sources;
+    ggml_tensor * tail = nullptr;
+    for (uint32_t sh = 0; sh < shifts; ++sh) {
+        auto * src = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, nt, n_seqs);
+        sources.push_back(src);
+        auto * last = builder.build_rwkv_token_shift_last(src);
+        tail = tail ? ggml_concat(ctx, tail, last, 1) : last;
+    }
+    ggml_build_forward_expand(result.get_gf(), builder.build_rwkv_token_shift_store(tail, ubatch, 0));
+    ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr));
+    GGML_ASSERT(backend);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx, backend.get()));
+    GGML_ASSERT(buffer);
+    std::vector<float> expected;
+    for (uint32_t seq = 0; seq < n_seqs; ++seq) {
+        for (uint32_t sh = 0; sh < shifts; ++sh) {
+            for (uint32_t i = 0; i < width; ++i) {
+                expected.push_back(float(1 + i + 1000*seq + 100*nt*sh + width*(nt - 1)));
+            }
+        }
+    }
+    for (uint32_t sh = 0; sh < shifts; ++sh) {
+        std::vector<float> values(width*nt*n_seqs);
+        for (uint32_t seq = 0; seq < n_seqs; ++seq) {
+            for (uint32_t i = 0; i < width*nt; ++i) {
+                values[seq*width*nt + i] = float(1 + i + 1000*seq + 100*nt*sh);
+            }
+        }
+        ggml_backend_tensor_set(sources[sh], values.data(), 0, ggml_nbytes(sources[sh]));
+    }
+    GGML_ASSERT(ggml_backend_graph_compute(backend.get(), result.get_gf()) == GGML_STATUS_SUCCESS);
+    auto * cache = mctx.get_r_l(0);
+    std::vector<float> actual(expected.size());
+    ggml_backend_tensor_get(cache, actual.data(), cache_head*cache->nb[1], actual.size()*sizeof(float));
+    std::vector<float> neighbor(width*shifts);
+    for (uint32_t cell : {0u, cache_head + n_seqs}) {
+        ggml_backend_tensor_get(cache, neighbor.data(), cell*cache->nb[1], cache->nb[1]);
+        GGML_ASSERT(std::all_of(neighbor.begin(), neighbor.end(), [](float f) { return f == 0.0f; }));
+    }
+    const bool ok = actual == expected;
+    printf("RWKV CPU shift store channels=%u tokens=%u: %s\n", shifts, nt, ok ? "passed" : "incorrect sequence row");
+    return ok;
+}
+
+// Build the actual architecture graphs using virtual model weights and a
+// metadata-only recurrent cache. Wide cases never allocate tensor payloads.
+static int test_rwkv_shift_views() {
+    bool ok = true;
+    const llm_arch arches[] = {LLM_ARCH_RWKV6, LLM_ARCH_RWKV6QWEN2, LLM_ARCH_RWKV7, LLM_ARCH_ARWKV7};
+    for (llm_arch arch : arches) {
+        auto data = get_gguf_ctx(arch, true);
+        kv_writer ms(arch, data.get());
+        const uint32_t shifts = arch == LLM_ARCH_RWKV6 || arch == LLM_ARCH_RWKV7 ? 2 : 1;
+        ms.add_kv(LLM_KV_TOKEN_SHIFT_COUNT, shifts);
+        ms.add_kv(LLM_KV_ATTENTION_DECAY_LORA_RANK, 8u);
+        ms.add_kv(LLM_KV_ATTENTION_ICLR_LORA_RANK, 8u);
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_RESIDUAL_MIX_LORA_RANK, 8u);
+        ms.add_kv(LLM_KV_ATTENTION_GATE_LORA_RANK, 8u);
+        auto mp = llama_model_default_params();
+        mp.no_alloc = true;
+        auto no_data = [](ggml_tensor *, void *) { GGML_ABORT("view test must not allocate model weights"); };
+        llama_model_ptr model(llama_model_init_from_user(data.get(), no_data, nullptr, mp));
+        GGML_ASSERT(model);
+        // Virtual loader creates optional descriptors; Q-RWKV does not
+        // carry a WKV6 first weight and uses the gated-linear path.
+        if (arch == LLM_ARCH_RWKV6QWEN2) {
+            for (auto & layer : model->layers) {
+                layer.time_mix_first = nullptr;
+            }
+        }
+        const uint32_t width = model->hparams.n_embd;
+        for (uint32_t nt : {1u, 3u, UINT32_MAX / width + 2}) {
+            if (nt > 3 && sizeof(size_t) < 8) {
+                continue;
+            }
+            llama_ubatch ubatch = {};
+            ubatch.n_seq_tokens = nt;
+            ubatch.n_seqs = ubatch.n_seqs_unq = 2;
+            ubatch.n_tokens = nt * ubatch.n_seqs;
+            llama_token dummy = 1;
+            ubatch.token = &dummy; // graph construction reads no token data
+            llama_memory_recurrent mem(*model, true, GGML_TYPE_F32, GGML_TYPE_F32, false, 3, 3, 0, false, nullptr);
+            mem.head = 1;
+            mem.n = ubatch.n_seqs;
+            llama_memory_recurrent_context mctx(&mem, {ubatch});
+            llama_adapter_loras loras;
+            llama_adapter_cvec cvec;
+            llm_graph_result result(8192);
+            ggml_backend_ptr backend(ggml_backend_dev_init(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr));
+            GGML_ASSERT(backend);
+            ggml_backend_t backend_raw = backend.get();
+            ggml_backend_sched_ptr sched(ggml_backend_sched_new(&backend_raw, nullptr, 1, 8192, false, false));
+            GGML_ASSERT(sched);
+            llm_graph_params gp = {};
+            gp.model = model.get();
+            gp.ubatch = ubatch;
+            gp.mctx = &mctx;
+            gp.loras = &loras;
+            gp.cvec = &cvec;
+            gp.sched = sched.get();
+            gp.backend_cpu = backend.get();
+            gp.n_outputs = 1;
+            gp.res = &result;
+            std::vector<ggml_tensor *> norm;
+            gp.cb = [&](const llama_ubatch &, ggml_tensor * cur, const char * name, int) {
+                if (std::strcmp(name, "attn_norm") == 0 || (shifts == 2 && std::strcmp(name, "ffn_norm") == 0)) {
+                    norm.push_back(cur);
+                }
+            };
+            auto graph = model->build_arch_graph(gp);
+            GGML_ASSERT(norm.size() == shifts*model->hparams.n_layer());
+            auto * ctx = result.get_ctx();
+            for (const auto * src : norm) {
+                bool found = false;
+                const size_t expected = size_t(nt - 1) * src->nb[1];
+                for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                    if (t->op == GGML_OP_VIEW && t->src[0] == src && t->ne[0] == width &&
+                            t->ne[1] == 1 && t->ne[2] == ubatch.n_seqs) {
+                        if (t->view_offs == expected) {
+                            found = true;
+                        } else if (nt > 3) {
+                            fprintf(stderr, "%s actual shift offset=%zu, expected=%zu\n",
+                                    llama_arch_name(arch), t->view_offs, expected);
+                        }
+                    }
+                }
+                if (!found) {
+                    fprintf(stderr, "%s missing correct last-token view\n", llama_arch_name(arch));
+                    ok = false;
+                }
+            }
+            printf("%s shift views token count %u layers %u\n", llama_arch_name(arch), nt, model->hparams.n_layer());
+        }
+    }
+    for (uint32_t shifts : {1u, 2u}) {
+        for (uint32_t nt : {1u, 3u}) {
+            ok = test_rwkv_shift_store_cpu(shifts, nt) && ok;
+        }
+    }
+    return ok ? 0 : 1;
+}
+
 #endif
 
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
@@ -3323,6 +3498,7 @@ int main(int argc, char ** argv) {
     bool kpool_metadata = false;
     bool gemma4_ple_metadata = false;
     bool deepseek41_engram_metadata = false;
+    bool rwkv_shift_views = false;
     bool dflash2_metadata = false;
     bool t5_bucket_metadata = false;
 #endif
@@ -3410,6 +3586,8 @@ int main(int argc, char ** argv) {
             qwen_gdn = true;
         } else if (strcmp(argv[i], "--indexer-metadata") == 0) {
             indexer_metadata = true;
+        } else if (strcmp(argv[i], "--rwkv-shift-views") == 0) {
+            rwkv_shift_views = true;
         } else if (strcmp(argv[i], "--deepseek41-engram-metadata") == 0) {
             deepseek41_engram_metadata = true;
         } else if (strcmp(argv[i], "--gemma4-ple-metadata") == 0) {
@@ -3451,6 +3629,9 @@ int main(int argc, char ** argv) {
         }
         if (indexer_metadata) {
             return test_indexer_metadata(seed, stdev);
+        }
+        if (rwkv_shift_views) {
+            return test_rwkv_shift_views();
         }
         if (deepseek41_engram_metadata) {
             return test_deepseek41_engram_metadata(seed, stdev);

@@ -4636,6 +4636,16 @@ ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(
     return token_shift;
 }
 
+ggml_tensor * llm_graph_context::build_rwkv_token_shift_last(ggml_tensor * norm) const {
+    GGML_ASSERT(norm->ne[0] > 0 && norm->ne[1] > 0 && norm->ne[2] > 0 && norm->ne[3] == 1);
+    const uint64_t last = norm->ne[1] - 1;
+    GGML_ASSERT(norm->nb[1] > 0 && last <= SIZE_MAX / norm->nb[1]);
+    // Use the actual byte stride, without multiplying uint32 token and
+    // embedding dimensions before the conversion to a byte offset.
+    return ggml_view_3d(ctx0, norm, norm->ne[0], 1, norm->ne[2], norm->nb[1],
+            norm->nb[2], size_t(last)*norm->nb[1]);
+}
+
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_store(
          ggml_tensor * token_shift,
   const llama_ubatch & ubatch,
@@ -4656,6 +4666,13 @@ ggml_tensor * llm_graph_context::build_rwkv_token_shift_store(
     const size_t offset = size_t(kv_head) * row_bytes;
     const size_t cache_bytes = ggml_nbytes(cache);
     GGML_ASSERT(offset <= cache_bytes && size_t(n_seqs) <= (cache_bytes - offset) / row_bytes);
+    GGML_ASSERT(ggml_nelements(token_shift) == count);
+    // The one-channel variants pass a last-token view across sequences.
+    // Flattening it directly would read the following tokens in memory rather
+    // than the last token of each sequence. Pack only if the view is strided.
+    if (!ggml_is_contiguous(token_shift)) {
+        token_shift = ggml_cont(ctx0, token_shift);
+    }
     const size_t src_row_bytes = ggml_row_size(token_shift->type, row_elements);
     GGML_ASSERT(src_row_bytes > 0 && size_t(n_seqs) <= ggml_nbytes(token_shift) / src_row_bytes);
 

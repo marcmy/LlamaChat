@@ -140,10 +140,8 @@ llama_model_rwkv6::graph::graph(const llm_graph_params & params) :
             ggml_view_3d(ctx0, ffn_norm, n_embd, n_seq_tokens - 1, n_seqs, ffn_norm->nb[1], ffn_norm->nb[2], 0), 1);
 
         token_shift = ggml_concat(ctx0,
-                                  ggml_view_3d(ctx0, att_norm, n_embd, 1, n_seqs, att_norm->nb[1], att_norm->nb[2],
-                                               (n_seq_tokens - 1) * n_embd * ggml_element_size(att_norm)),
-                                  ggml_view_3d(ctx0, ffn_norm, n_embd, 1, n_seqs, ffn_norm->nb[1], ffn_norm->nb[2],
-                                               (n_seq_tokens - 1) * n_embd * ggml_element_size(ffn_norm)),
+                                  build_rwkv_token_shift_last(att_norm),
+                                  build_rwkv_token_shift_last(ffn_norm),
                                   1);
         // the shift state can be a view of the cache, read it before the store overwrites it
         ggml_build_forward_expand(gf, x_prev);
