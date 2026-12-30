@@ -126,3 +126,9 @@ jobs:
         if: matrix.package == 'chat'
         run: npm run test:client -- --run --no-file-parallelism tests/client/voice-capture.svelte.test.ts
         working-directory: ${{ matrix.directory }}
+      # Real popup and separate-tab storage behavior needs a top-level browser context,
+      # not the Vitest component iframe. Reuse the same pinned Chromium and app install.
+      - name: Verify Hugging Face credential retention and OAuth popup isolation
+        if: matrix.package == 'chat'
+        run: npm exec -- playwright test --config playwright.huggingface.config.ts
+        working-directory: ${{ matrix.directory }}

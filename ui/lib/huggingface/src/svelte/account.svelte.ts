@@ -26,7 +26,16 @@ import { HfNotWritableError } from '../errors.js';
 import { listDatasets, uploadTrace, whoAmI } from '../hub.js';
 import { HF_MESSAGE } from '../messages.js';
 import { HfOAuthSignIn } from '../sign-in.js';
-import { readJsonStorage, readStorage, writeJsonStorage, writeStorage } from '../storage.js';
+import {
+	parseJson,
+	readJsonStorage,
+	readSession,
+	readStorage,
+	rememberedKey,
+	writeJsonStorage,
+	writeSession,
+	writeStorage
+} from '../storage.js';
 import type {
 	HfAccountOptions,
 	HfDataset,
@@ -50,6 +59,8 @@ function readDatasetsByAccount(key: string): Record<string, string[]> {
 		)
 	);
 }
+
+type PastedCredential = { token: string; version: string | null };
 
 export class HfAccount {
 	/** Datasets of the account a share can go to, most recently changed first. */
@@ -81,6 +92,10 @@ export class HfAccount {
 	#oauth: HfOAuthSignIn;
 	/** The pasted access token; a sign-in with Hugging Face keeps its own. */
 	#pastedToken = $state<string | null>(null);
+	#rememberedPasted = $state<PastedCredential | null>(null);
+	#revision = 0;
+	#pastedVersion: string | null = null;
+	remembersSignIn = $state(false);
 	/** The datasets the Hub turned each account's sign-in down for, until it signs in anew. */
 	#refused = $state<Record<string, string[]>>({});
 	#refusedKey: string;
@@ -102,13 +117,59 @@ export class HfAccount {
 		this.#shareScope = shareScope;
 		this.#shared = readDatasetsByAccount(this.#sharedKey);
 		this.#refused = readDatasetsByAccount(this.#refusedKey);
-		this.#pastedToken = readStorage(this.#tokenKey);
+
 		this.lastDataset = readStorage(this.#datasetKey);
 		this.#oauth = new HfOAuthSignIn({
 			...signIn,
 			onResult: (result) => this.#settle(result),
+			onRememberedChange: (signedIn) => {
+				if (this.#hasPasted()) return;
+				if (signedIn) this.#settle({ ok: true });
+				else this.#invalidated();
+			},
+			onInvalidated: (force) => {
+				if (!force && this.#activePastedToken) return;
+				this.#invalidated();
+			},
+			pastedTokenKey: this.#tokenKey,
 			storageKey: key(HF_STORAGE_KEY_OAUTH)
 		});
+		const legacy = readStorage(this.#tokenKey);
+		const saved = parseJson(readSession(this.#tokenKey)) as PastedCredential | null;
+		const version = this.#oauth.version;
+		this.#pastedToken = saved?.version === version ? saved.token : legacy;
+		this.#pastedVersion = version;
+		if (legacy !== null) {
+			writeSession(this.#tokenKey, JSON.stringify({ token: this.#pastedToken, version }));
+			writeStorage(this.#tokenKey, null);
+		}
+		this.#rememberedPasted = this.#storedPasted();
+		if (this.#oauth.accessToken && !this.#oauth.remembersSignIn) this.#rememberedPasted = null;
+		if (this.#oauth.isCallbackReceiver) {
+			this.#pastedToken = null;
+			this.#rememberedPasted = null;
+			writeSession(this.#tokenKey, null);
+		}
+		this.#updateRemember();
+		if (typeof window !== 'undefined') {
+			window.addEventListener('storage', (event) => {
+				if (
+					event.key !== rememberedKey(this.#tokenKey) ||
+					this.#pastedToken ||
+					this.#oauth.isCallbackReceiver ||
+					(this.#oauth.accessToken && !this.#oauth.remembersSignIn)
+				)
+					return;
+				this.#rememberedPasted = this.#storedPasted();
+				this.#revision++;
+				this.isCheckingToken = false;
+				this.user = null;
+				this.datasets = [];
+				this.hasListedDatasets = false;
+				this.#updateRemember();
+				void this.restoreSession().then(() => this.loadDatasets());
+			});
+		}
 	}
 
 	/**
@@ -116,7 +177,93 @@ export class HfAccount {
 	 * request is built without waiting; call freshToken() first to have it current.
 	 */
 	get accessToken(): string | null {
-		return this.#pastedToken ?? this.#oauth.accessToken;
+		return this.#hasPasted() ? this.#activePastedToken : this.#oauth.accessToken;
+	}
+
+	#hasPasted(): boolean {
+		return this.#pastedToken !== null || this.#rememberedPasted !== null;
+	}
+
+	#storedPasted(): PastedCredential | null {
+		const record = parseJson(readStorage(rememberedKey(this.#tokenKey))) as PastedCredential | null;
+		return record?.token && record.version !== null && record.version === this.#oauth.version
+			? record
+			: null;
+	}
+
+	get #activePastedToken(): string | null {
+		if (this.#pastedToken)
+			return this.#pastedVersion === this.#oauth.version ? this.#pastedToken : null;
+		const saved = this.#storedPasted();
+		return saved?.token === this.#rememberedPasted?.token &&
+			saved?.version === this.#rememberedPasted?.version
+			? (saved?.token ?? null)
+			: null;
+	}
+
+	#updateRemember(): void {
+		this.remembersSignIn = this.#hasPasted()
+			? !!this.#activePastedToken && !this.#pastedToken
+			: this.#oauth.remembersSignIn;
+	}
+
+	setRemember(remember: boolean): void {
+		const token = this.#activePastedToken;
+		if (remember === this.remembersSignIn) return;
+		this.#revision++;
+		if (token) {
+			const version = remember ? this.#oauth.version : this.#oauth.invalidate();
+			if (!this.#storePasted(token, remember, version)) this.#invalidated();
+		} else if (!this.#hasPasted()) {
+			this.#oauth.setRemember(remember);
+		}
+		this.#updateRemember();
+	}
+
+	#storePasted(token: string, remember: boolean, expectedVersion: string | null): boolean {
+		if (expectedVersion !== this.#oauth.version) return false;
+		writeStorage(this.#tokenKey, null);
+		const key = rememberedKey(this.#tokenKey);
+		const record = { token, version: expectedVersion };
+		const serialized = JSON.stringify(record);
+		if (remember && expectedVersion !== null) {
+			writeStorage(key, serialized);
+			if (expectedVersion !== this.#oauth.version) {
+				if (readStorage(key) === serialized) writeStorage(key, null);
+				return false;
+			}
+			if (readStorage(key) === serialized) {
+				this.#rememberedPasted = record;
+				this.#pastedToken = null;
+				writeSession(this.#tokenKey, null);
+				return true;
+			}
+		}
+		if (expectedVersion !== this.#oauth.version) return false;
+		writeStorage(key, null);
+		this.#rememberedPasted = null;
+		this.#pastedToken = token;
+		this.#pastedVersion = expectedVersion;
+		writeSession(this.#tokenKey, serialized);
+		if (expectedVersion !== this.#oauth.version) {
+			this.#pastedToken = null;
+			writeSession(this.#tokenKey, null);
+			return false;
+		}
+		return true;
+	}
+
+	#invalidated(): void {
+		this.#revision++;
+		this.isCheckingToken = false;
+		this.#pastedToken = null;
+		this.#rememberedPasted = null;
+		writeSession(this.#tokenKey, null);
+		this.user = null;
+		this.datasets = [];
+		this.hasListedDatasets = false;
+		this.isSigningInWithHf = false;
+		this.remembersSignIn = false;
 	}
 
 	/**
@@ -124,12 +271,12 @@ export class HfAccount {
 	 * through, and the Hub refuses what it cannot do.
 	 */
 	grants(scope: string): boolean {
-		return this.#pastedToken ? true : this.#oauth.grants(scope);
+		return this.#hasPasted() ? !!this.#activePastedToken : this.#oauth.grants(scope);
 	}
 
 	/** Signed in with a pasted access token, not with Hugging Face. */
 	get usesAccessToken(): boolean {
-		return this.#pastedToken !== null;
+		return this.#activePastedToken !== null;
 	}
 
 	/**
@@ -208,6 +355,7 @@ export class HfAccount {
 
 	/** Stop waiting for a sign-in the user gave up on, e.g. by closing the popup. */
 	cancelSignInWithHf(): void {
+		this.#oauth.cancel();
 		this.isSigningInWithHf = false;
 	}
 
@@ -221,7 +369,7 @@ export class HfAccount {
 	 * @returns Null when no one is signed in
 	 */
 	freshToken(): Promise<string | null> {
-		return this.#pastedToken ? Promise.resolve(this.#pastedToken) : this.#oauth.freshToken();
+		return this.#hasPasted() ? Promise.resolve(this.#activePastedToken) : this.#oauth.freshToken();
 	}
 
 	/** Lists the account's datasets. A failed list leaves it empty, so a new one can be named. */
@@ -234,7 +382,10 @@ export class HfAccount {
 
 		try {
 			const token = await this.freshToken();
-			const datasets = token ? await listDatasets(token, user.name) : [];
+			const datasets =
+				token && this.user === user && token === this.accessToken
+					? await listDatasets(token, user.name)
+					: [];
 
 			// the account may have changed while the list was on its way
 			if (this.user === user) this.datasets = datasets;
@@ -255,6 +406,8 @@ export class HfAccount {
 		if (this.user || this.isCheckingToken) return;
 
 		this.isCheckingToken = true;
+		const revision = this.#revision;
+		const version = this.#oauth.version;
 
 		try {
 			const token = await this.freshToken();
@@ -262,13 +415,21 @@ export class HfAccount {
 			if (!token) return;
 
 			const user = await whoAmI(token);
+			if (
+				revision !== this.#revision ||
+				version !== this.#oauth.version ||
+				token !== this.accessToken
+			)
+				return;
 
-			if (user) this.user = user;
-			else this.signOut();
+			if (user) {
+				this.user = user;
+				this.#updateRemember();
+			} else this.signOut();
 		} catch {
 			// offline, or the Hub is down
 		} finally {
-			this.isCheckingToken = false;
+			if (revision === this.#revision) this.isCheckingToken = false;
 		}
 	}
 
@@ -276,25 +437,30 @@ export class HfAccount {
 	 * Checks a pasted access token with the Hub and remembers it.
 	 * @throws When the Hub rejects the token
 	 */
-	async signIn(token: string): Promise<void> {
+	async signIn(token: string, remember = false): Promise<void> {
 		const trimmed = token.trim();
+		const revision = ++this.#revision;
+		const version = this.#oauth.version;
+		this.#oauth.cancel();
+		this.isSigningInWithHf = false;
 
 		this.isCheckingToken = true;
 
 		try {
 			const user = await whoAmI(trimmed);
 
+			if (revision !== this.#revision || version !== this.#oauth.version) return;
 			if (!user) throw new Error(HF_MESSAGE.TOKEN_REJECTED);
 
-			// one way of signing in at a time
-			this.#oauth.signOut();
+			// one way of signing in at a time in this tab
+			this.#oauth.signOut(false);
 			this.#forgetRefused();
 			this.hasListedDatasets = false;
-			this.#pastedToken = trimmed;
-			writeStorage(this.#tokenKey, trimmed);
+			if (!this.#storePasted(trimmed, remember, version)) return;
+			this.#updateRemember();
 			this.user = user;
 		} finally {
-			this.isCheckingToken = false;
+			if (revision === this.#revision) this.isCheckingToken = false;
 		}
 
 		void this.loadDatasets();
@@ -304,32 +470,36 @@ export class HfAccount {
 	 * Start a sign-in with Hugging Face. Call it from the click that asks for it, with the popup
 	 * opened in that same click; without one, this tab goes to the authorization page.
 	 */
-	async signInWithHuggingFace(popup: Window | null): Promise<void> {
+	async signInWithHuggingFace(popup: Window | null, remember = false): Promise<void> {
+		this.#revision++;
+		this.isCheckingToken = false;
 		this.oauthError = null;
 		this.isSigningInWithHf = true;
 
 		try {
-			await this.#oauth.start(popup);
+			await this.#oauth.start(popup, remember);
 		} catch (error) {
 			this.#settle({ error: errorMessage(error), ok: false });
 		}
 	}
 
 	/** Signs in with Hugging Face in a popup of its own. For a click: a popup opened later is blocked. */
-	signInWithHuggingFacePopup(): void {
+	signInWithHuggingFacePopup(remember = false): void {
 		const popup = window.open(
 			HF_OAUTH_POPUP_BLANK_URL,
 			HF_OAUTH_POPUP_NAME,
 			HF_OAUTH_POPUP_FEATURES
 		);
 
-		void this.signInWithHuggingFace(popup);
+		void this.signInWithHuggingFace(popup, remember);
 	}
 
 	signOut(): void {
 		this.#forgetAccount();
 		this.#forgetRefused();
 		this.#oauth.signOut();
+		this.isSigningInWithHf = false;
+		this.remembersSignIn = false;
 		// the next account has its own datasets
 		this.#rememberDataset(null);
 	}
@@ -339,9 +509,19 @@ export class HfAccount {
 	 * @returns The URL of the trace file on the Hub
 	 */
 	async uploadTrace(upload: HfTraceUpload): Promise<string> {
+		const user = this.user;
+		const revision = this.#revision;
 		const token = await this.freshToken();
 
-		if (!token) throw new Error(HF_MESSAGE.SIGN_IN_REQUIRED);
+		if (
+			!token ||
+			!user ||
+			user !== this.user ||
+			token !== this.accessToken ||
+			revision !== this.#revision
+		) {
+			throw new Error(HF_MESSAGE.SIGN_IN_REQUIRED);
+		}
 
 		let url: string;
 
@@ -349,7 +529,11 @@ export class HfAccount {
 			url = await uploadTrace(token, upload);
 		} catch (error) {
 			// the Hub says this dataset is not one the account can write to: stop offering it
-			if (error instanceof HfNotWritableError) {
+			if (
+				this.user === user &&
+				revision === this.#revision &&
+				error instanceof HfNotWritableError
+			) {
 				this.#rememberShared(upload.repoId, false);
 				this.#rememberRefused(upload.repoId);
 
@@ -359,6 +543,7 @@ export class HfAccount {
 			throw error;
 		}
 
+		if (this.user !== user || revision !== this.#revision) return url;
 		if (!this.datasets.some((dataset) => dataset.id === upload.repoId)) {
 			this.datasets = [{ id: upload.repoId, isPrivate: upload.isPrivate }, ...this.datasets];
 		}
@@ -379,8 +564,13 @@ export class HfAccount {
 		this.user = null;
 		this.datasets = [];
 		this.hasListedDatasets = false;
+		this.#revision++;
+		this.isCheckingToken = false;
 		this.#pastedToken = null;
+		this.#rememberedPasted = null;
+		writeSession(this.#tokenKey, null);
 		writeStorage(this.#tokenKey, null);
+		writeStorage(rememberedKey(this.#tokenKey), null);
 	}
 
 	/** Another sign-in may reach what the last one could not: its refusals are forgotten. */
@@ -424,6 +614,7 @@ export class HfAccount {
 		// one way of signing in at a time; the tab that came back stored the tokens
 		this.#forgetAccount();
 		this.#forgetRefused();
+		this.#updateRemember();
 		void this.restoreSession().then(() => this.loadDatasets());
 	}
 }

@@ -4,8 +4,10 @@
  * start() sends a popup (or, without one, this tab) to the authorization page. Hugging Face
  * sends the browser back to the app with a code, and complete(), called on that page load,
  * trades it for tokens. The popup may not be able to reach the tab that opened it (an app
- * served with COOP same-origin), so the result goes out on a BroadcastChannel to every tab.
- * The registered client and the tokens are kept in localStorage.
+ * served with COOP same-origin), so the result goes to the initiating tab over a BroadcastChannel.
+ * Public client registration is reusable. Credentials and PKCE state stay in the tab's
+ * sessionStorage unless the user expressly remembers credentials. A popup returns its result
+ * over a channel named by the one-time OAuth state, even if COOP severs its opener.
  */
 
 import {
@@ -27,10 +29,21 @@ import {
 import { HfOAuthErrorCode, HfOAuthFlowMode, HfOAuthParam } from './enums.js';
 import { HfTokenRejectedError } from './errors.js';
 import { HF_MESSAGE, scopesGrantedMessage } from './messages.js';
-import { readJsonStorage, writeJsonStorage } from './storage.js';
+import {
+	parseJson,
+	readJsonStorage,
+	readSession,
+	readStorage,
+	rememberedKey,
+	writeJsonStorage,
+	writeSession,
+	writeStorage
+} from './storage.js';
 import type {
 	HfOAuthCallbackOutcome,
 	HfOAuthRecord,
+	HfOAuthPendingFlow,
+	HfOAuthTokens,
 	HfOAuthResult,
 	HfOAuthSignInOptions
 } from './types.js';
@@ -45,18 +58,240 @@ const CALLBACK_PARAMS = [
 	HfOAuthParam.ERROR_DESCRIPTION
 ];
 
+type Client = Omit<HfOAuthRecord, 'tokens' | 'pending'>;
+type Credential = Client & { tokens: HfOAuthTokens; id: string; version?: string | null };
+type Flow = HfOAuthPendingFlow & {
+	client: Client;
+	remember: boolean;
+	receiver: boolean;
+	version: string | null;
+};
+
+function clientOf(record: HfOAuthRecord): Client {
+	const { clientId, redirectUrl, scope, logoUrl } = record;
+	return { clientId, redirectUrl, scope, logoUrl };
+}
+
+function credentialOf(value: unknown): Credential | null {
+	const record = value as Credential | null;
+	return record?.tokens?.accessToken && record.clientId ? record : null;
+}
+
+const HANDOFF_TIMEOUT_MS = 5000;
+type Handoff = { result: HfOAuthResult; credential?: Credential; state: string };
+type Ack = { accepted: true; state: string; result: HfOAuthResult };
+
 export class HfOAuthSignIn {
 	#channel: BroadcastChannel | null = null;
 	#options: HfOAuthSignInOptions;
+	#session: Credential | null;
+	#flow: Flow | null;
+	#revision = 0;
+	#popup: Window | null = null;
+	#isCallbackReceiver: boolean;
+	#rememberedId: string | null = null;
+	#invalidationChannel: BroadcastChannel | null = null;
 
 	constructor(options: HfOAuthSignInOptions) {
 		this.#options = options;
+		// Allocate the nonsecret epoch before retaining credentials, so a blocked store
+		// cannot create a remembered credential without an invalidation marker.
+		if (typeof window !== 'undefined' && this.version === null) {
+			writeStorage(this.invalidationKey, createRandomString());
+		}
+		this.#rememberedId = this.#storedRemembered()?.id ?? null;
+		this.#session = credentialOf(parseJson(readSession(options.storageKey)));
+		if (this.#session && this.#session.version !== this.version) this.#clearSession();
+		this.#flow = parseJson(readSession(this.#pendingKey)) as Flow | null;
+		this.#isCallbackReceiver = !!this.#flow?.receiver;
+		// Older builds saved credentials and PKCE together with the public client. Downgrade
+		// the credentials into this tab, not into a newly remembered record; discard old PKCE.
+		const legacy = readJsonStorage(options.storageKey) as HfOAuthRecord | null;
+		if (legacy && (legacy.tokens || legacy.pending)) {
+			if (
+				legacy.clientId &&
+				!this.#session &&
+				legacy.tokens?.accessToken &&
+				!this.#flow?.receiver
+			) {
+				this.#session = {
+					...clientOf(legacy),
+					tokens: legacy.tokens,
+					id: createRandomString(),
+					version: this.version
+				};
+				writeSession(options.storageKey, JSON.stringify(this.#session));
+			}
+			this.#sanitizeRegistration();
+		}
+		if (this.#flow && !this.#validFlow(this.#flow)) this.cancel();
+		if (this.#flow && !this.#flow.receiver && this.#flow.mode === HfOAuthFlowMode.POPUP) {
+			this.#listen(this.#flow);
+		}
+		if (typeof window !== 'undefined' && window.addEventListener) {
+			window.addEventListener('storage', (event) => {
+				if (event.key === this.invalidationKey) {
+					// Storage events are delivered asynchronously; a delayed event must
+					// not invalidate credentials established under a newer epoch.
+					if (event.newValue === this.version) this.#remoteInvalidation();
+				} else if (
+					event.key === rememberedKey(options.storageKey) &&
+					!this.#session &&
+					!this.#flow
+				) {
+					this.#rememberedId = this.#storedRemembered()?.id ?? null;
+					this.#options.onRememberedChange?.(this.#read() !== null);
+				}
+			});
+			if (typeof BroadcastChannel !== 'undefined') {
+				this.#invalidationChannel = new BroadcastChannel(this.invalidationKey);
+				this.#invalidationChannel.onmessage = () => this.#remoteInvalidation(true);
+			}
+		}
+	}
 
-		if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
+	#remoteInvalidation(force = false): void {
+		if (!force && (this.#read() || this.#flow?.version === this.version)) return;
+		this.#clearSession();
+		this.#rememberedId = null;
+		this.cancel();
+		this.#options.onInvalidated?.(force);
+	}
 
-		this.#channel = new BroadcastChannel(options.storageKey);
-		this.#channel.onmessage = (event: MessageEvent<HfOAuthResult>) =>
-			options.onResult?.(event.data);
+	get #pendingKey(): string {
+		return `${this.#options.storageKey}.pending`;
+	}
+
+	get invalidationKey(): string {
+		return `${this.#options.storageKey}.invalidation`;
+	}
+
+	get isCallbackReceiver(): boolean {
+		return this.#isCallbackReceiver;
+	}
+
+	get version(): string | null {
+		return readStorage(this.invalidationKey);
+	}
+
+	/** Notify other tabs without putting any credential on the channel or in the marker. */
+	invalidate(): string | null {
+		this.#revision++;
+		const previous = this.version;
+		const next = createRandomString();
+		if (!writeStorage(this.invalidationKey, next)) {
+			this.#invalidationChannel?.postMessage({ invalidated: true });
+			return previous;
+		}
+		// Return our chosen epoch, never whatever another tab may have written later.
+		return next;
+	}
+
+	get remembersSignIn(): boolean {
+		return this.#session?.version !== this.version && this.#read() !== null;
+	}
+
+	setRemember(remember: boolean): void {
+		const record = this.#read();
+		if (!record || remember === this.remembersSignIn) return;
+		const version = remember ? this.version : this.invalidate();
+		if (remember) this.#revision++;
+		this.#sanitizeRegistration();
+		this.#write(record, remember, version);
+	}
+
+	#validFlow(flow: Flow): boolean {
+		return flow.version === this.version && Date.now() - flow.startedAt <= HF_OAUTH_PENDING_TTL_MS;
+	}
+
+	cancel(): void {
+		this.#revision++;
+		this.#clearFlow();
+		try {
+			this.#popup?.close();
+		} catch {
+			/* COOP can sever the popup. */
+		}
+		this.#popup = null;
+	}
+
+	#clearFlow(): void {
+		this.#flow = null;
+		writeSession(this.#pendingKey, null);
+		this.#channel?.close();
+		this.#channel = null;
+	}
+
+	#saveFlow(flow: Flow): void {
+		if (!writeSession(this.#pendingKey, JSON.stringify(flow))) {
+			throw new Error('Signing in needs browser session storage. Use an access token instead.');
+		}
+		this.#flow = flow;
+	}
+
+	#listen(flow: Flow): void {
+		if (typeof BroadcastChannel === 'undefined') return;
+		this.#channel?.close();
+		const channel = new BroadcastChannel(`${this.#options.storageKey}.${flow.state}`);
+		this.#channel = channel;
+		channel.onmessage = ({ data }: MessageEvent<Handoff>) => {
+			if (
+				data?.state !== flow.state ||
+				!data.result ||
+				this.#flow !== flow ||
+				!this.#validFlow(flow)
+			)
+				return;
+			let result = data.result;
+			const record = data.credential;
+			if (result.ok && (!record?.tokens?.accessToken || record.clientId !== flow.client.clientId))
+				return;
+			if (result.ok && record && !this.#write(record, flow.remember, flow.version)) {
+				result = { ok: false, error: HF_MESSAGE.SIGN_IN_CANCELLED };
+			}
+			channel.postMessage({ accepted: true, state: flow.state, result } satisfies Ack);
+			this.#clearFlow();
+			this.#popup = null;
+			this.#options.onResult?.(result);
+		};
+	}
+
+	async #handoff(
+		flow: Flow,
+		result: HfOAuthResult,
+		credential?: Credential
+	): Promise<HfOAuthResult> {
+		if (typeof BroadcastChannel === 'undefined')
+			return { ok: false, error: HF_MESSAGE.SIGN_IN_CANCELLED };
+		const revision = this.#revision;
+		const channel = new BroadcastChannel(`${this.#options.storageKey}.${flow.state}`);
+		try {
+			return await new Promise<HfOAuthResult>((resolve) => {
+				const timeout = setTimeout(() => {
+					clearInterval(retry);
+					resolve({ ok: false, error: HF_MESSAGE.SIGN_IN_CANCELLED });
+				}, HANDOFF_TIMEOUT_MS);
+				const send = () => {
+					if (this.#revision !== revision || !this.#validFlow(flow)) {
+						clearTimeout(timeout);
+						clearInterval(retry);
+						resolve({ ok: false, error: HF_MESSAGE.SIGN_IN_CANCELLED });
+						return;
+					}
+					channel.postMessage({ result, credential, state: flow.state } satisfies Handoff);
+				};
+				const retry = setInterval(send, 250);
+				channel.onmessage = ({ data }: MessageEvent<Ack>) => {
+					if (!data?.accepted || data.state !== flow.state) return;
+					clearTimeout(timeout);
+					clearInterval(retry);
+					resolve(data.result);
+				};
+				send();
+			});
+		} finally {
+			channel.close();
+		}
 	}
 
 	/** The stored access token, which may have expired: freshToken() renews it. */
@@ -97,29 +332,35 @@ export class HfOAuthSignIn {
 		// a reload must not run the exchange again
 		window.history.replaceState(window.history.state, '', cleaned.href);
 
-		const record = this.#read();
-		const pending = record?.pending;
+		const pending = this.#flow;
 		const state = params.get(HfOAuthParam.STATE);
 
-		if (
-			!record ||
-			!pending ||
-			pending.state !== state ||
-			Date.now() - pending.startedAt > HF_OAUTH_PENDING_TTL_MS
-		) {
+		if (!pending || pending.state !== state || !this.#validFlow(pending)) {
 			return { closeWindow: false, result: null };
 		}
 
-		this.#write({ ...record, pending: undefined });
-
-		const result = await this.#exchange(record, params, pending.codeVerifier);
+		const revision = this.#revision;
+		this.#clearFlow();
+		const exchanged = await this.#exchange(pending.client, params, pending.codeVerifier);
 		const closeWindow = pending.mode === HfOAuthFlowMode.POPUP;
+		let result = exchanged.result;
+		if (revision !== this.#revision || !this.#validFlow(pending)) {
+			result = { ok: false, error: HF_MESSAGE.SIGN_IN_CANCELLED };
+		} else if (pending.receiver) {
+			// Only the active initiating tab may retain these tokens. A canceled/closed tab
+			// cannot acknowledge, and the popup never stores the resulting credentials.
+			result = await this.#handoff(pending, result, exchanged.credential);
+		} else {
+			if (
+				result.ok &&
+				exchanged.credential &&
+				!this.#write(exchanged.credential, pending.remember, pending.version)
+			) {
+				result = { ok: false, error: HF_MESSAGE.SIGN_IN_CANCELLED };
+			}
+			this.#options.onResult?.(result);
+		}
 
-		this.#options.onResult?.(result);
-		// a channel does not hear its own messages: the other tabs do
-		this.#channel?.postMessage(result);
-
-		// a sign-in that took over this tab goes back to where it started
 		if (!closeWindow && pending.returnUrl !== cleaned.href) {
 			window.location.replace(pending.returnUrl);
 		}
@@ -144,35 +385,65 @@ export class HfOAuthSignIn {
 
 		if (!tokens.refreshToken) return null;
 
+		const revision = this.#revision;
+		const version = this.version;
+		const remember = this.remembersSignIn;
+		const currentRecord = () => {
+			const current = this.#read();
+			return revision === this.#revision && version === this.version && current?.id === record.id
+				? current
+				: null;
+		};
 		try {
 			const renewed = await refreshTokens(record.clientId, tokens.refreshToken);
-
-			this.#write({ ...record, tokens: renewed });
-
-			return renewed.accessToken;
+			const current = currentRecord();
+			if (!current) return null;
+			if (
+				current.tokens.accessToken !== tokens.accessToken ||
+				current.tokens.refreshToken !== tokens.refreshToken
+			)
+				return current.tokens.accessToken;
+			return this.#write({ ...record, tokens: renewed }, remember, version)
+				? renewed.accessToken
+				: null;
 		} catch (error) {
-			// another tab may have renewed first, which can spend the refresh token
-			const current = this.#read()?.tokens;
-
-			if (current && current.accessToken !== tokens.accessToken) return current.accessToken;
-
-			// a refresh token Hugging Face turned down is no use any more: this is not a sign-in
-			// that an unreachable Hub only keeps from renewing
+			const current = currentRecord();
+			if (!current) return null;
+			if (
+				current.tokens.accessToken !== tokens.accessToken ||
+				current.tokens.refreshToken !== tokens.refreshToken
+			)
+				return current.tokens.accessToken;
 			if (error instanceof HfTokenRejectedError) {
 				this.signOut();
-
 				return null;
 			}
-
 			throw error;
 		}
 	}
 
-	/** Forgets the tokens. The client registration stays: the next sign-in reuses it. */
-	signOut(): void {
-		const record = this.#read();
+	/** Forgets the tokens and pending flow, not public client registration. */
+	signOut(notify = true): void {
+		if (notify) this.invalidate();
+		this.cancel();
+		this.#clearSession();
+		this.#rememberedId = null;
+		writeStorage(rememberedKey(this.#options.storageKey), null);
+		this.#sanitizeRegistration();
+	}
 
-		if (record?.tokens) this.#write({ ...record, tokens: undefined });
+	#sanitizeRegistration(): void {
+		const key = this.#options.storageKey;
+		const record = readJsonStorage(key) as HfOAuthRecord | null;
+		if (!record || (!record.tokens && !record.pending)) return;
+		// Preserve only the public client registration; do not retain invalid legacy records.
+		writeStorage(key, null);
+		if (record.clientId) writeJsonStorage(key, clientOf(record));
+	}
+
+	#clearSession(): void {
+		this.#session = null;
+		writeSession(this.#options.storageKey, null);
 	}
 
 	/**
@@ -181,12 +452,21 @@ export class HfOAuthSignIn {
 	 * authorization page.
 	 * @throws When Hugging Face will not register the app; the popup is closed
 	 */
-	async start(popup: Window | null): Promise<void> {
+	async start(popup: Window | null, remember = false): Promise<void> {
+		this.cancel();
+		this.#isCallbackReceiver = false;
+		const revision = this.#revision;
+		const version = this.version;
+		if (popup && typeof BroadcastChannel === 'undefined') {
+			popup.close();
+			popup = null;
+		}
+		this.#popup = popup;
 		const { clientName, logoUrl, scopes } = this.#options;
 		const redirectUrl = this.redirectUrl;
 		const scope = scopes.join(HF_OAUTH_SCOPE_SEPARATOR);
-		const record = this.#read();
-		// a client is registered with its redirect URL, scopes and logo: a change registers again
+		this.#sanitizeRegistration();
+		const record = readJsonStorage(this.#options.storageKey) as Client | null;
 		const known =
 			record?.redirectUrl === redirectUrl && record.scope === scope && record.logoUrl === logoUrl
 				? record
@@ -194,60 +474,60 @@ export class HfOAuthSignIn {
 
 		try {
 			const codeVerifier = createRandomString();
-			// first, so a page that cannot sign in registers nothing
 			const codeChallenge = await createCodeChallenge(codeVerifier);
 			const clientId =
 				known?.clientId ?? (await registerClient({ clientName, logoUrl, redirectUrl, scopes }));
+			if (revision !== this.#revision || version !== this.version) return;
 			const state = createRandomString();
-
-			this.#write({
-				clientId,
-				pending: {
-					codeVerifier,
-					mode: popup ? HfOAuthFlowMode.POPUP : HfOAuthFlowMode.REDIRECT,
-					returnUrl: window.location.href,
-					startedAt: Date.now(),
-					state
-				},
-				logoUrl,
-				redirectUrl,
-				scope,
-				tokens: known?.tokens
-			});
-
-			const { href } = authorizationUrl({
-				clientId,
-				codeChallenge,
-				redirectUrl,
-				scopes,
+			const client = { clientId, logoUrl, redirectUrl, scope };
+			writeJsonStorage(this.#options.storageKey, client);
+			const flow: Flow = {
+				client,
+				codeVerifier,
+				remember,
+				receiver: false,
+				version,
+				mode: popup ? HfOAuthFlowMode.POPUP : HfOAuthFlowMode.REDIRECT,
+				returnUrl: window.location.href,
+				startedAt: Date.now(),
 				state
-			});
-
-			if (popup) popup.location.href = href;
-			else window.location.assign(href);
+			};
+			this.#saveFlow(flow);
+			const { href } = authorizationUrl({ clientId, codeChallenge, redirectUrl, scopes, state });
+			if (popup) {
+				// about:blank with an opener can initially have a clone of its session storage.
+				// Do not carry any prior credential into the callback tab.
+				popup.sessionStorage.removeItem(this.#options.storageKey);
+				popup.sessionStorage.removeItem(this.#pendingKey);
+				if (this.#options.pastedTokenKey)
+					popup.sessionStorage.removeItem(this.#options.pastedTokenKey);
+				popup.sessionStorage.setItem(this.#pendingKey, JSON.stringify({ ...flow, receiver: true }));
+				this.#listen(flow);
+				popup.location.href = href;
+			} else window.location.assign(href);
 		} catch (error) {
-			popup?.close();
-
+			if (revision !== this.#revision) return;
+			this.cancel();
 			throw error;
 		}
 	}
 
 	async #exchange(
-		record: HfOAuthRecord,
+		record: Client,
 		params: URLSearchParams,
 		codeVerifier: string
-	): Promise<HfOAuthResult> {
+	): Promise<{ result: HfOAuthResult; credential?: Credential }> {
 		const failure = params.get(HfOAuthParam.ERROR);
 		const code = params.get(HfOAuthParam.CODE);
 		const { requiredScope } = this.#options;
 
 		if (failure === HfOAuthErrorCode.ACCESS_DENIED) {
-			return { error: HF_MESSAGE.SIGN_IN_CANCELLED, ok: false };
+			return { result: { error: HF_MESSAGE.SIGN_IN_CANCELLED, ok: false } };
 		}
 
-		if (failure) return { error: HF_MESSAGE.SIGN_IN_REFUSED, ok: false };
+		if (failure) return { result: { error: HF_MESSAGE.SIGN_IN_REFUSED, ok: false } };
 
-		if (!code) return { error: HF_MESSAGE.CODE_MISSING, ok: false };
+		if (!code) return { result: { error: HF_MESSAGE.CODE_MISSING, ok: false } };
 
 		try {
 			const { clientId, redirectUrl } = record;
@@ -260,27 +540,60 @@ export class HfOAuthSignIn {
 
 			if (requiredScope && !hasScope(tokens, requiredScope)) {
 				return {
-					error: `${HF_MESSAGE.SCOPE_NOT_GRANTED} ${scopesGrantedMessage(tokens.scope)}`,
-					ok: false
+					result: {
+						error: `${HF_MESSAGE.SCOPE_NOT_GRANTED} ${scopesGrantedMessage(tokens.scope)}`,
+						ok: false
+					}
 				};
 			}
 
-			this.#write({ ...record, pending: undefined, tokens });
-
-			return { ok: true };
+			return { result: { ok: true }, credential: { ...record, tokens, id: createRandomString() } };
 		} catch (error) {
-			return { error: errorMessage(error), ok: false };
+			return { result: { error: errorMessage(error), ok: false } };
 		}
 	}
 
-	#read(): HfOAuthRecord | null {
-		const parsed = readJsonStorage(this.#options.storageKey);
-
-		return parsed && typeof parsed === 'object' ? (parsed as HfOAuthRecord) : null;
+	#storedRemembered(): Credential | null {
+		const remembered = credentialOf(readJsonStorage(rememberedKey(this.#options.storageKey)));
+		return remembered?.id && remembered.version !== null && remembered.version === this.version
+			? remembered
+			: null;
 	}
 
-	/** A sign-in that cannot be kept (no storage) lasts until the page is closed. */
-	#write(record: HfOAuthRecord): void {
-		writeJsonStorage(this.#options.storageKey, record);
+	#read(): Credential | null {
+		if (this.#isCallbackReceiver) return null;
+		if (this.#session) return this.#session.version === this.version ? this.#session : null;
+		const remembered = this.#storedRemembered();
+		return remembered?.id === this.#rememberedId ? remembered : null;
+	}
+
+	#write(record: Credential, remember: boolean, expectedVersion: string | null): boolean {
+		if (expectedVersion !== this.version) return false;
+		const key = rememberedKey(this.#options.storageKey);
+		record = { ...record, version: expectedVersion };
+		const serialized = JSON.stringify(record);
+		if (remember && expectedVersion !== null) {
+			writeStorage(key, serialized);
+			if (expectedVersion !== this.version) {
+				// The record remains epoch-invalid even if storage prevents cleanup.
+				if (readStorage(key) === serialized) writeStorage(key, null);
+				return false;
+			}
+			if (readStorage(key) === serialized) {
+				this.#rememberedId = record.id;
+				this.#clearSession();
+				return true;
+			}
+		}
+		if (expectedVersion !== this.version) return false;
+		writeStorage(key, null);
+		this.#rememberedId = null;
+		this.#session = record;
+		writeSession(this.#options.storageKey, serialized);
+		if (expectedVersion !== this.version) {
+			this.#clearSession();
+			return false;
+		}
+		return true;
 	}
 }

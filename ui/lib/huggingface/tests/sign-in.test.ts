@@ -6,8 +6,10 @@ const STORAGE_KEY = 'test.hfOAuth';
 const SCOPE = 'openid profile contribute-repos';
 
 let requests: { body?: string; url: string }[];
+let instances: HfOAuthSignIn[];
 let results: HfOAuthResult[];
 let storage: Map<string, string>;
+let session: Map<string, string>;
 let tokenResponse: () => Response;
 let registerResponse: () => Response;
 
@@ -16,7 +18,7 @@ function json(body: unknown, status = 200): Response {
 }
 
 function createSignIn(logoUrl?: string): HfOAuthSignIn {
-	return new HfOAuthSignIn({
+	const instance = new HfOAuthSignIn({
 		callbackUrl: () => APP_URL,
 		clientName: 'Test app',
 		logoUrl,
@@ -25,19 +27,34 @@ function createSignIn(logoUrl?: string): HfOAuthSignIn {
 		scopes: SCOPE.split(' '),
 		storageKey: STORAGE_KEY
 	});
+	instances.push(instance);
+	return instance;
 }
 
 function fakePopup() {
-	return { close: vi.fn(), location: { href: '' } };
+	return { close: vi.fn(), location: { href: '' }, sessionStorage: storageApi(new Map()) };
+}
+
+function storageApi(map: Map<string, string>) {
+	return {
+		getItem: (key: string) => map.get(key) ?? null,
+		setItem: (key: string, value: string) => void map.set(key, value),
+		removeItem: (key: string) => void map.delete(key)
+	};
 }
 
 function stored() {
-	return JSON.parse(storage.get(STORAGE_KEY) ?? '{}');
+	return JSON.parse(
+		session.get(STORAGE_KEY) ??
+			storage.get(STORAGE_KEY + '.remembered') ??
+			storage.get(STORAGE_KEY) ??
+			'{}'
+	);
 }
 
 /** Starts a sign-in in a popup and returns the address Hugging Face would send it back to. */
-async function start(signIn: HfOAuthSignIn, popup = fakePopup()): Promise<URL> {
-	await signIn.start(popup as unknown as Window);
+async function start(signIn: HfOAuthSignIn, popup = fakePopup(), remember = false): Promise<URL> {
+	await signIn.start(popup as unknown as Window, remember);
 
 	const callback = new URL(signIn.redirectUrl);
 
@@ -49,8 +66,10 @@ async function start(signIn: HfOAuthSignIn, popup = fakePopup()): Promise<URL> {
 
 beforeEach(() => {
 	requests = [];
+	instances = [];
 	results = [];
 	storage = new Map();
+	session = new Map();
 	registerResponse = () => json({ client_id: 'client-1' }, 201);
 	tokenResponse = () =>
 		json({
@@ -60,10 +79,8 @@ beforeEach(() => {
 			scope: SCOPE
 		});
 
-	vi.stubGlobal('localStorage', {
-		getItem: (key: string) => storage.get(key) ?? null,
-		setItem: (key: string, value: string) => void storage.set(key, value)
-	});
+	vi.stubGlobal('localStorage', storageApi(storage));
+	vi.stubGlobal('sessionStorage', storageApi(session));
 	vi.stubGlobal('window', {
 		history: { replaceState: vi.fn(), state: null },
 		location: { assign: vi.fn(), href: APP_URL, replace: vi.fn() }
@@ -79,10 +96,176 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	for (const instance of instances) instance.cancel();
 	vi.unstubAllGlobals();
 });
 
 describe('HfOAuthSignIn', () => {
+	it('does not retain default tokens or PKCE in localStorage, but reloads in the same tab', async () => {
+		const signIn = createSignIn();
+		const callback = await start(signIn);
+		expect([...storage.values()].join(' ')).not.toContain('codeVerifier');
+		await signIn.complete(callback);
+		expect([...storage.values()].join(' ')).not.toContain('hf_oauth_a');
+		expect([...storage.values()].join(' ')).not.toContain('refreshToken');
+		expect(createSignIn().accessToken).toBe('hf_oauth_a');
+		session.clear();
+		expect(createSignIn().accessToken).toBeNull();
+	});
+
+	it('downgrades legacy persisted tokens into the current tab only', () => {
+		storage.set(
+			STORAGE_KEY,
+			JSON.stringify({
+				clientId: 'client-1',
+				redirectUrl: APP_URL,
+				scope: SCOPE,
+				tokens: { accessToken: 'legacy-access', refreshToken: 'legacy-refresh' }
+			})
+		);
+		expect(createSignIn().accessToken).toBe('legacy-access');
+		expect([...storage.values()].join(' ')).not.toContain('legacy-access');
+		expect([...storage.values()].join(' ')).not.toContain('legacy-refresh');
+		session.clear();
+		expect(createSignIn().accessToken).toBeNull();
+	});
+
+	it('remembers credentials only when selected and downgrades on opt-out', async () => {
+		const signIn = createSignIn();
+		await signIn.complete(await start(signIn, fakePopup(), true));
+		expect(signIn.remembersSignIn).toBe(true);
+		expect(storage.has(STORAGE_KEY + '.remembered')).toBe(true);
+		session.clear();
+		const newTab = createSignIn();
+		expect(newTab.accessToken).toBe('hf_oauth_a');
+		newTab.setRemember(false);
+		expect(newTab.remembersSignIn).toBe(false);
+		expect(storage.has(STORAGE_KEY + '.remembered')).toBe(false);
+		expect(createSignIn().accessToken).toBe('hf_oauth_a');
+		newTab.signOut();
+		expect(createSignIn().accessToken).toBeNull();
+	});
+
+	it('never adopts a different remembered sign-in before its storage notification', async () => {
+		const signIn = createSignIn();
+		await signIn.complete(await start(signIn, fakePopup(), true));
+		const remembered = stored();
+		storage.set(
+			STORAGE_KEY + '.remembered',
+			JSON.stringify({
+				...remembered,
+				id: 'another-sign-in',
+				tokens: { accessToken: 'hf_other' }
+			})
+		);
+		expect(signIn.accessToken).toBeNull();
+		expect(await signIn.freshToken()).toBeNull();
+	});
+
+	it('does not stamp a previously authorized response with a newer invalidation epoch', async () => {
+		const signIn = createSignIn();
+		const callback = await start(signIn, fakePopup(), true);
+		const epochKey = STORAGE_KEY + '.invalidation';
+		tokenResponse = () => {
+			let changed = false;
+			vi.stubGlobal('localStorage', {
+				...storageApi(storage),
+				getItem(key: string) {
+					const value = storage.get(key) ?? null;
+					if (key === epochKey && !changed) {
+						changed = true;
+						storage.set(epochKey, 'other-tab-invalidated');
+					}
+					return value;
+				}
+			});
+			return json({ access_token: 'hf_late', refresh_token: 'r1', scope: SCOPE });
+		};
+		await signIn.complete(callback);
+		expect(createSignIn().accessToken).toBeNull();
+		expect(storage.has(STORAGE_KEY + '.remembered')).toBe(false);
+	});
+
+	it('a receiver with an invalid callback can deliberately start a fresh sign-in', async () => {
+		const signIn = createSignIn();
+		const popup = fakePopup();
+		const callback = await start(signIn, popup);
+		signIn.cancel();
+		vi.stubGlobal('sessionStorage', popup.sessionStorage);
+		const receiver = createSignIn();
+		callback.searchParams.set('state', 'wrong-state');
+		expect((await receiver.complete(callback))?.result).toBeNull();
+		expect(receiver.accessToken).toBeNull();
+		// The popup's current page can now initiate its own fresh sign-in.
+		const next = await start(receiver);
+		expect((await receiver.complete(next))?.result?.ok).toBe(true);
+		expect(receiver.accessToken).toBe('hf_oauth_a');
+	});
+
+	it('falls back to session-only if the invalidation marker cannot be written', async () => {
+		vi.stubGlobal('localStorage', {
+			...storageApi(storage),
+			setItem(key: string, value: string) {
+				if (key === STORAGE_KEY + '.invalidation') throw new Error('quota');
+				storage.set(key, value);
+			}
+		});
+		const signIn = createSignIn();
+		await signIn.complete(await start(signIn, fakePopup(), true));
+		expect(signIn.accessToken).toBe('hf_oauth_a');
+		expect(signIn.remembersSignIn).toBe(false);
+		expect(storage.has(STORAGE_KEY + '.remembered')).toBe(false);
+	});
+
+	it('ignores a callback after the active flow is canceled', async () => {
+		const signIn = createSignIn();
+		const callback = await start(signIn, fakePopup(), true);
+		signIn.cancel();
+		expect((await signIn.complete(callback))?.result).toBeNull();
+		expect(requests.filter((request) => request.url.endsWith('/oauth/token'))).toHaveLength(0);
+		expect(storage.has(STORAGE_KEY + '.remembered')).toBe(false);
+	});
+
+	it('cannot revive remembered credentials when signout overtakes a refresh', async () => {
+		tokenResponse = () =>
+			json({ access_token: 'hf_oauth_a', expires_in: 0, refresh_token: 'r1', scope: SCOPE });
+		const signIn = createSignIn();
+		await signIn.complete(await start(signIn, fakePopup(), true));
+		tokenResponse = () => {
+			signIn.signOut();
+			return json({ access_token: 'hf_late', expires_in: 3600 });
+		};
+		expect(await signIn.freshToken()).toBeNull();
+		expect(signIn.accessToken).toBeNull();
+		expect(storage.has(STORAGE_KEY + '.remembered')).toBe(false);
+	});
+
+	it('cannot revive a saved session after invalidation in another tab', async () => {
+		const signIn = createSignIn();
+		await signIn.complete(await start(signIn));
+		const closedSession = new Map(session);
+		signIn.signOut();
+		session = closedSession;
+		vi.stubGlobal('sessionStorage', storageApi(session));
+		expect(createSignIn().accessToken).toBeNull();
+	});
+
+	it('does not navigate when session storage cannot retain the PKCE flow', async () => {
+		vi.stubGlobal('sessionStorage', {
+			getItem: () => null,
+			setItem: () => {
+				throw new Error('blocked');
+			},
+			removeItem: () => {
+				throw new Error('blocked');
+			}
+		});
+		const signIn = createSignIn();
+		await expect(signIn.start(null)).rejects.toThrow('session storage');
+		expect(window.location.assign).not.toHaveBeenCalled();
+		expect([...storage.values()].join(' ')).not.toContain('codeVerifier');
+	});
+
 	it('signs in through a popup', async () => {
 		const signIn = createSignIn();
 		const popup = fakePopup();
@@ -239,12 +422,12 @@ describe('HfOAuthSignIn', () => {
 
 		const signIn = createSignIn();
 
-		await signIn.complete(await start(signIn));
+		await signIn.complete(await start(signIn, fakePopup(), true));
 		tokenResponse = () => {
 			const record = stored();
 
 			storage.set(
-				STORAGE_KEY,
+				STORAGE_KEY + '.remembered',
 				JSON.stringify({
 					...record,
 					tokens: { accessToken: 'hf_oauth_c', refreshToken: 'r2' }

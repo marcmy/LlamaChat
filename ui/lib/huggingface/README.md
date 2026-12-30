@@ -67,3 +67,24 @@ npm install
 npm run check
 npm test
 ```
+
+### Credential retention
+
+Hugging Face OAuth access/refresh tokens and pasted access tokens are session-only by default
+(per-tab session storage; reloads in that tab keep the session). Browser session restore may
+restore session storage. Choose **Remember sign-in on this browser** explicitly to retain
+credentials in local storage between sessions; uncheck it while signed in to remove the
+remembered credentials and keep only the current session. Other tabs may also need to sign in again.
+Sign out removes stored credentials when browser storage is accessible.
+Existing credentials from earlier builds are downgraded into the current tab on first use and
+removed from persistent storage; public client registration and non-credential dataset preferences
+can still be retained. A later new tab may require signing in again.
+
+PKCE state is only kept for the pending session flow; OAuth popups send their result to the
+initiating tab using a one-time, state-scoped channel. Session-only storage reduces persistence;
+it does not protect secrets from JavaScript running on the same origin. Remembered credentials
+remain accessible to such scripts, so use the option only on a trusted browser. If browser storage
+is unavailable, the remember option cannot be retained;
+a pasted token can still work in memory. Cross-tab invalidation is best-effort when the browser
+denies storage changes or communication. To remove previously saved data when storage has
+been blocked, clear this site's browser data once it is accessible.

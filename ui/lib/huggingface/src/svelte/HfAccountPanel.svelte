@@ -6,6 +6,7 @@
 	import { ModelOrgAvatar } from '@ggml-org/llama-ui/models';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
 	import { Input } from '@ggml-org/llama-ui/ui/input';
+	import { Checkbox } from '@ggml-org/llama-ui/ui/checkbox';
 	import { Label } from '@ggml-org/llama-ui/ui/label';
 	import { Loader2 } from '@lucide/svelte';
 
@@ -20,16 +21,20 @@
 	let { account, disabled = false, onSignOut = () => account.signOut() }: Props = $props();
 
 	let token = $state('');
+	let remember = $state(false);
 	let tokenError = $state<string | null>(null);
 
 	let user = $derived(account.user);
 	let isSigningInWithHf = $derived(account.isSigningInWithHf);
 	let isBusy = $derived(disabled || account.isCheckingToken || isSigningInWithHf);
+	$effect(() => {
+		if (user) remember = false;
+	});
 
 	function handleSignInWithHf() {
 		tokenError = null;
 
-		account.signInWithHuggingFacePopup();
+		account.signInWithHuggingFacePopup(remember);
 	}
 
 	async function handleSignInWithToken(event: SubmitEvent) {
@@ -40,7 +45,7 @@
 		tokenError = null;
 
 		try {
-			await account.signIn(token);
+			await account.signIn(token, remember);
 
 			token = '';
 		} catch (error) {
@@ -61,6 +66,18 @@
 			<Button {disabled} onclick={onSignOut} size="sm" variant="ghost">Sign out</Button>
 		</div>
 
+		<div class="flex items-center gap-2">
+			<Checkbox
+				checked={account.remembersSignIn}
+				onCheckedChange={(checked) => account.setRemember(checked === true)}
+				{disabled}
+				id="hf-remember-account"
+			/>
+			<Label for="hf-remember-account">Remember sign-in on this browser</Label>
+		</div>
+		<p class="text-caption text-muted-foreground">
+			Uncheck to keep credentials in this tab's session only.
+		</p>
 		{#if account.isReadOnly}
 			<p class="text-caption text-destructive">
 				{#if account.usesAccessToken}
@@ -68,14 +85,23 @@
 				{:else}
 					Hugging Face did not grant this sign-in write access. Use an access token instead.
 				{/if}
-				<a class="underline" href={HF_NEW_TOKEN_URL} rel="noopener noreferrer" target="_blank"
-					>Create a token with write access</a
-				>.
+				<a class="underline" href={HF_NEW_TOKEN_URL} rel="noopener noreferrer" target="_blank">
+					Create a token with write access
+				</a>.
 			</p>
 		{/if}
 	</div>
 {:else}
 	<form class="flex flex-col gap-4" onsubmit={handleSignInWithToken}>
+		<div class="flex flex-col gap-1">
+			<div class="flex items-center gap-2">
+				<Checkbox bind:checked={remember} disabled={isBusy} id="hf-remember-sign-in" />
+				<Label for="hf-remember-sign-in">Remember sign-in on this browser</Label>
+			</div>
+			<p class="text-caption text-muted-foreground">
+				Unchecked keeps credentials in this tab for this session only.
+			</p>
+		</div>
 		<div class="flex flex-col gap-2">
 			<Button disabled={isBusy} onclick={handleSignInWithHf} type="button" variant="outline">
 				{#if isSigningInWithHf}
@@ -129,7 +155,8 @@
 			<p class="text-caption text-muted-foreground">
 				<a class="underline" href={HF_NEW_TOKEN_URL} rel="noopener noreferrer" target="_blank">
 					Create a token with write access
-				</a>. It stays in this browser and goes to huggingface.co.
+				</a>. It goes to huggingface.co. Only choose Remember sign-in if you want it stored between
+				browser sessions.
 			</p>
 
 			{#if tokenError}

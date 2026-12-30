@@ -2,6 +2,8 @@
 	import type { HfShareScope, HfTraceFile } from '@ggml-org/llama-huggingface';
 	import { HfLogo, HfShareDialog } from '@ggml-org/llama-huggingface/svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import { Checkbox } from '@ggml-org/llama-ui/ui/checkbox';
+	import { Label } from '@ggml-org/llama-ui/ui/label';
 	import { Loader2 } from '@lucide/svelte';
 	import { ChatMessages } from '#lib/components/app/chat/index.ts';
 	import { CONVERSATION_SHARE_TEXT as TEXT, HUGGING_FACE_ENABLED } from '#lib/constants/index.ts';
@@ -24,6 +26,10 @@
 	// what a conversation is, for the share dialog: its branches as scopes, and its trace
 
 	let options = $derived(uiStore.conversationShare);
+	let remember = $state(false);
+	$effect(() => {
+		if (!options || huggingFace.user) remember = false;
+	});
 	let conversation = $derived(
 		conversationsStore.conversations.find((conv) => conv.id === options?.conversationId)
 	);
@@ -97,10 +103,21 @@
 {#snippet signIn()}
 	<div class="flex flex-col gap-4">
 		<p class="text-body-sm text-muted-foreground">{TEXT.SIGN_IN_HINT}</p>
+		<div class="flex items-center gap-2">
+			<Checkbox
+				bind:checked={remember}
+				disabled={huggingFace.isSigningInWithHf || huggingFace.isCheckingToken}
+				id="hf-share-remember"
+			/>
+			<Label for="hf-share-remember">Remember sign-in on this browser</Label>
+		</div>
+		<p class="text-caption text-muted-foreground">
+			Unchecked keeps credentials in this tab for this session only.
+		</p>
 
 		<Button
-			disabled={huggingFace.isSigningInWithHf}
-			onclick={() => huggingFace.signInWithHuggingFacePopup()}
+			disabled={huggingFace.isSigningInWithHf || huggingFace.isCheckingToken}
+			onclick={() => huggingFace.signInWithHuggingFacePopup(remember)}
 		>
 			{#if huggingFace.isSigningInWithHf}
 				<Loader2 class="animate-spin" />

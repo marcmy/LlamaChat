@@ -12,12 +12,13 @@ export function readStorage(key: string): string | null {
 	}
 }
 
-export function writeStorage(key: string, value: string | null): void {
+export function writeStorage(key: string, value: string | null): boolean {
 	try {
 		if (value === null) localStorage.removeItem(key);
 		else localStorage.setItem(key, value);
+		return true;
 	} catch {
-		// storage full or blocked
+		return false;
 	}
 }
 
@@ -33,4 +34,34 @@ export function readJsonStorage(key: string): unknown {
 
 export function writeJsonStorage(key: string, value: unknown): void {
 	writeStorage(key, JSON.stringify(value));
+}
+
+/** Only an explicit remember choice writes credentials under this key. */
+export const rememberedKey = (key: string): string => `${key}.remembered`;
+
+export function readSession(key: string): string | null {
+	try {
+		return sessionStorage.getItem(key);
+	} catch {
+		return null;
+	}
+}
+
+/** A redirect flow needs to know whether the browser actually saved its pending state. */
+export function writeSession(key: string, value: string | null): boolean {
+	try {
+		if (value === null) sessionStorage.removeItem(key);
+		else sessionStorage.setItem(key, value);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export function parseJson(value: string | null): unknown {
+	try {
+		return JSON.parse(value ?? 'null');
+	} catch {
+		return null;
+	}
 }

@@ -4,6 +4,9 @@ import {
 	HF_STORAGE_KEY_SEPARATOR,
 	HF_STORAGE_KEY_TOKEN
 } from '@ggml-org/llama-huggingface';
+import { HfAccount, HfAccountPanel } from '@ggml-org/llama-huggingface/svelte';
+import { page, userEvent } from 'vitest/browser';
+import { render } from 'vitest-browser-svelte';
 import { HUGGING_FACE_SCOPES } from '#lib/constants/huggingface-account.constants.ts';
 import { STORAGE_APP_NAME } from '#lib/constants/index.ts';
 import { huggingFace } from '#lib/stores/huggingface.svelte.ts';
@@ -75,7 +78,11 @@ function mockHub({ datasets, preupload, register, whoami }: HubMock = {}) {
 }
 
 function fakePopup() {
-	return { close: vi.fn(), location: { href: '' } };
+	return {
+		close: vi.fn(),
+		location: { href: '' },
+		sessionStorage: { removeItem: vi.fn(), setItem: vi.fn() }
+	};
 }
 
 /** Signs in through a popup, up to Hugging Face sending the browser back. */
@@ -120,6 +127,235 @@ describe('the Hugging Face account of Llama Chat', () => {
 		expect(huggingFace.isSigningInWithHf).toBe(false);
 	});
 
+	it('keeps pasted tokens session-only unless explicitly remembered and removes them on opt-out', async () => {
+		mockHub();
+		await huggingFace.signIn('hf_synthetic');
+		expect(huggingFace.remembersSignIn).toBe(false);
+		expect(huggingFace.accessToken).toBe('hf_synthetic');
+		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).toBeNull();
+		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY + '.remembered')).toBeNull();
+		expect(sessionStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).not.toBeNull();
+
+		huggingFace.setRemember(true);
+		expect(huggingFace.remembersSignIn).toBe(true);
+		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY + '.remembered')).not.toBeNull();
+		expect(sessionStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).toBeNull();
+		huggingFace.setRemember(false);
+		expect(huggingFace.remembersSignIn).toBe(false);
+		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY + '.remembered')).toBeNull();
+		expect(huggingFace.accessToken).toBe('hf_synthetic');
+		huggingFace.signOut();
+		expect(huggingFace.accessToken).toBeNull();
+		expect(sessionStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).toBeNull();
+	});
+
+	it('does not resurrect a pasted token when signout overtakes validation', async () => {
+		mockHub({
+			whoami: () => {
+				huggingFace.signOut();
+				return json({ name: 'me' });
+			}
+		});
+		await huggingFace.signIn('hf_late', true);
+		expect(huggingFace.accessToken).toBeNull();
+		expect(huggingFace.user).toBeNull();
+		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY + '.remembered')).toBeNull();
+	});
+
+	it('legacy PAT is downgraded to the current tab; a new storage session is signed out', () => {
+		const storagePrefix = 'hf-legacy-fixture';
+		const key = [storagePrefix, HF_STORAGE_KEY_TOKEN].join(HF_STORAGE_KEY_SEPARATOR);
+		const newAccount = () =>
+			new HfAccount({
+				callbackUrl: () => window.location.origin + '/',
+				clientName: 'Synthetic fixture',
+				defaultDatasetName: 'traces',
+				scopes: HUGGING_FACE_SCOPES,
+				storagePrefix
+			});
+		localStorage.setItem(key, 'hf_legacy_fixture');
+		let account = newAccount();
+		expect(account.accessToken).toBe('hf_legacy_fixture');
+		expect(localStorage.getItem(key)).toBeNull();
+		expect(account.remembersSignIn).toBe(false);
+		account = newAccount();
+		expect(account.accessToken).toBe('hf_legacy_fixture');
+		sessionStorage.removeItem(key);
+		account = newAccount();
+		expect(account.accessToken).toBeNull();
+		account.signOut();
+	});
+
+	it('restores a replaced remembered PAT while an earlier account lookup is still pending', async () => {
+		const storagePrefix = 'hf-race-fixture';
+		const key =
+			[storagePrefix, HF_STORAGE_KEY_TOKEN].join(HF_STORAGE_KEY_SEPARATOR) + '.remembered';
+		const version = 'fixture-epoch';
+		const epochKey =
+			[storagePrefix, HF_STORAGE_KEY_OAUTH].join(HF_STORAGE_KEY_SEPARATOR) + '.invalidation';
+		localStorage.setItem(epochKey, version);
+		localStorage.setItem(key, JSON.stringify({ token: 'hf_before', version }));
+		const account = new HfAccount({
+			callbackUrl: () => window.location.origin + '/',
+			clientName: 'Synthetic fixture',
+			defaultDatasetName: 'traces',
+			scopes: HUGGING_FACE_SCOPES,
+			storagePrefix
+		});
+		let releaseOld!: (response: Response) => void;
+		let whoamiRequests = 0;
+		const oldLookup = new Promise<Response>((resolve) => {
+			releaseOld = resolve;
+		});
+		vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+			const url = String(input instanceof Request ? input.url : input);
+			if (url.endsWith('/api/whoami-v2')) {
+				whoamiRequests++;
+				return whoamiRequests === 1 ? oldLookup : json({ name: 'new-account' });
+			}
+			if (url.includes('/api/datasets?')) return json([]);
+			throw new Error('unexpected fake provider request');
+		});
+		const first = account.restoreSession();
+		try {
+			await vi.waitFor(() => expect(whoamiRequests).toBe(1));
+			localStorage.setItem(key, JSON.stringify({ token: 'hf_after', version }));
+			window.dispatchEvent(new StorageEvent('storage', { key, storageArea: localStorage }));
+			await vi.waitFor(() => expect(account.user?.name).toBe('new-account'));
+			expect(account.isCheckingToken).toBe(false);
+			releaseOld(json({ name: 'old-account' }));
+			await first;
+			expect(account.user?.name).toBe('new-account');
+			expect(account.isCheckingToken).toBe(false);
+		} finally {
+			releaseOld(json({ name: 'old-account' }));
+			await first;
+			account.signOut();
+		}
+	});
+
+	it('never returns another remembered PAT before processing its storage notification', async () => {
+		mockHub();
+		await huggingFace.signIn('hf_before', true);
+		const key = HF_TOKEN_LOCALSTORAGE_KEY + '.remembered';
+		const before = localStorage.getItem(key) ?? '';
+		localStorage.setItem(
+			key,
+			before.startsWith('{')
+				? JSON.stringify({ ...JSON.parse(before), token: 'hf_other' })
+				: 'hf_other'
+		);
+		expect(huggingFace.accessToken).toBeNull();
+		expect(await huggingFace.freshToken()).toBeNull();
+		await expect(
+			huggingFace.uploadTrace({
+				repoId: 'me/traces',
+				path: 'trace.jsonl',
+				content: '{}',
+				commitMessage: 'fixture',
+				isPrivate: false
+			})
+		).rejects.toThrow('Sign in');
+	});
+
+	it('discards a remembered PAT write when invalidation changes the captured epoch', async () => {
+		const key = HF_TOKEN_LOCALSTORAGE_KEY + '.remembered';
+		const epochKey = HF_OAUTH_LOCALSTORAGE_KEY + '.invalidation';
+		mockHub({
+			whoami: () => {
+				const set = Storage.prototype.setItem;
+				vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+					this: Storage,
+					name,
+					value
+				) {
+					set.call(this, name, value);
+					if (this === localStorage && name === key)
+						set.call(this, epochKey, 'concurrent-invalidation');
+				});
+				return json({ name: 'stale-account' });
+			}
+		});
+		await huggingFace.signIn('hf_late', true);
+		expect(huggingFace.accessToken).toBeNull();
+		expect(huggingFace.user).toBeNull();
+		expect(localStorage.getItem(key)).toBeNull();
+	});
+
+	it('ignores an outdated invalidation event after a newer sign-in', async () => {
+		mockHub();
+		await huggingFace.signIn('hf_current');
+		window.dispatchEvent(
+			new StorageEvent('storage', {
+				key: HF_OAUTH_LOCALSTORAGE_KEY + '.invalidation',
+				newValue: 'obsolete-epoch',
+				storageArea: localStorage
+			})
+		);
+		expect(huggingFace.accessToken).toBe('hf_current');
+		expect(huggingFace.user?.name).toBe('me');
+	});
+
+	it('new OAuth action cannot be canceled by an earlier PAT validation', async () => {
+		let release!: (response: Response) => void;
+		const lookup = new Promise<Response>((resolve) => {
+			release = resolve;
+		});
+		let whoami = 0;
+		vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+			const url = String(input instanceof Request ? input.url : input);
+			if (url.endsWith('/api/whoami-v2')) {
+				whoami++;
+				return whoami === 1 ? lookup : json({ name: 'oauth-account' });
+			}
+			if (url.endsWith('/oauth/register')) return json({ client_id: 'fixture-client' }, 201);
+			if (url.endsWith('/oauth/token'))
+				return json({
+					access_token: 'hf_oauth',
+					scope: HUGGING_FACE_SCOPES.join(HF_OAUTH_SCOPE_SEPARATOR)
+				});
+			if (url.includes('/api/datasets?')) return json([]);
+			throw new Error('unexpected fake provider request');
+		});
+		const first = huggingFace.signIn('hf_old_pat', true);
+		await vi.waitFor(() => expect(whoami).toBe(1));
+		const popup = fakePopup();
+		await huggingFace.signInWithHuggingFace(popup as unknown as Window);
+		release(json({ name: 'stale-pat-account' }));
+		await first;
+		const auth = new URL(popup.location.href);
+		const callback = new URL(auth.searchParams.get('redirect_uri') ?? '');
+		callback.searchParams.set('code', 'fixture-code');
+		callback.searchParams.set('state', auth.searchParams.get('state') ?? '');
+		expect((await huggingFace.completeSignInFromLocation(callback))?.result?.ok).toBe(true);
+		await vi.waitFor(() => expect(huggingFace.user?.name).toBe('oauth-account'));
+	});
+	it('keeps a pasted token in memory if session storage is unavailable', async () => {
+		mockHub();
+		const setItem = Storage.prototype.setItem;
+		vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+			if (this === sessionStorage) throw new Error('Storage blocked');
+			setItem.call(this, key, value);
+		});
+		await huggingFace.signIn('hf_synthetic');
+		expect(huggingFace.accessToken).toBe('hf_synthetic');
+		expect(sessionStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).toBeNull();
+		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY + '.remembered')).toBeNull();
+		huggingFace.signOut();
+		expect(huggingFace.accessToken).toBeNull();
+	});
+
+	it('shows an unchecked remember control and passes only the explicit choice to PAT sign-in', async () => {
+		const signIn = vi.spyOn(huggingFace, 'signIn').mockResolvedValue();
+		await render(HfAccountPanel, { account: huggingFace });
+		const remember = page.getByRole('checkbox', { name: 'Remember sign-in on this browser' });
+		await expect.element(remember).toHaveAttribute('aria-checked', 'false');
+		await userEvent.click(remember);
+		await expect.element(remember).toHaveAttribute('aria-checked', 'true');
+		await userEvent.fill(page.getByLabelText('Hugging Face access token'), 'hf_synthetic');
+		await userEvent.click(page.getByRole('button', { name: 'Sign in', exact: true }));
+		expect(signIn).toHaveBeenCalledWith('hf_synthetic', true);
+	});
 	it('says when the datasets of the signed-in account are listed, so a share can wait for them', async () => {
 		mockHub();
 		expect(huggingFace.hasListedDatasets).toBe(false);
@@ -153,25 +389,28 @@ describe('the Hugging Face account of Llama Chat', () => {
 		await huggingFace.signIn(' hf_good ');
 
 		expect(huggingFace.user?.name).toBe('me');
-		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).toBe('hf_good');
+		expect(huggingFace.accessToken).toBe('hf_good');
+		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).toBeNull();
 	});
 
 	it('keeps a remembered token when the Hub cannot be reached, forgets one it rejects', async () => {
 		mockHub();
-		await huggingFace.signIn('hf_good');
+		await huggingFace.signIn('hf_good', true);
 		huggingFace.user = null;
 
 		vi.restoreAllMocks();
 		mockHub({ whoami: () => json({ error: 'Down' }, 503) });
 		await huggingFace.restoreSession();
 
-		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).toBe('hf_good');
+		expect(
+			JSON.parse(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY + '.remembered') ?? '{}').token
+		).toBe('hf_good');
 
 		vi.restoreAllMocks();
 		mockHub({ whoami: () => json({ error: 'Invalid credentials' }, 401) });
 		await huggingFace.restoreSession();
 
-		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).toBeNull();
+		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY + '.remembered')).toBeNull();
 	});
 
 	it('forgets the account and its last dataset on sign-out', async () => {

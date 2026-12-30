@@ -74,10 +74,16 @@ export interface HfOAuthSignInOptions {
 	requiredScope?: string;
 	/** The page of the app Hugging Face sends the browser back to, usually its root. */
 	callbackUrl: () => string;
-	/** localStorage key of the record; also names the channel the tabs share. */
+	/** Storage namespace; public registration is kept separately from credentials. */
 	storageKey: string;
-	/** Called in every tab of the app when a sign-in ends. */
+	/** Called in the initiating tab when a sign-in ends. */
 	onResult?: (result: HfOAuthResult) => void;
+	/** Remembered credentials changed in another tab. */
+	onRememberedChange?: (signedIn: boolean) => void;
+	/** A cross-tab signout or opt-out invalidated this session. */
+	onInvalidated?: (force: boolean) => void;
+	/** Optional sessionStorage key to remove from a popup cloned from the opener. */
+	pastedTokenKey?: string;
 }
 
 // Hub
@@ -124,7 +130,12 @@ export interface HfTraceUpload extends HfTraceFile {
 /** What the app tells the account about itself. */
 export interface HfAccountOptions extends Omit<
 	HfOAuthSignInOptions,
-	'onResult' | 'requiredScope' | 'storageKey'
+	| 'onResult'
+	| 'onRememberedChange'
+	| 'onInvalidated'
+	| 'pastedTokenKey'
+	| 'requiredScope'
+	| 'storageKey'
 > {
 	/**
 	 * The scope a share needs. A sign-in that was not granted it still signs in, for what else
