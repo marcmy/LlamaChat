@@ -5,7 +5,7 @@ ARG APP_REVISION=N/A
 
 ## Build Image
 
-ARG NODE_VERSION=24
+ARG NODE_VERSION=26
 
 FROM docker.io/node:$NODE_VERSION AS web
 

@@ -13,7 +13,7 @@ ARG APP_REVISION=N/A
 # BUILD STAGE
 # Compile all binary files and libraries
 # ==============================================================================
-ARG NODE_VERSION=24
+ARG NODE_VERSION=26
 
 FROM docker.io/node:$NODE_VERSION AS web
 
