@@ -72,6 +72,14 @@ jobs:
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-convert-llama2c-checkpoint$'
       - name: Run RWKV graph view arithmetic regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-rwkv-graph$'
+      - name: Run embedding math gradual-underflow regression
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake --build build --parallel 2 --target test-embedding-math
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-embedding-math$'
+          build/bin/test-embedding-math --require-gradual-underflow | tee build/embedding-math-results.log
+          grep -Fx 'Running true-subnormal embedding cases (gradual underflow supported)' build/embedding-math-results.log
       - name: Run CPU repack layout regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-repack$'
       - name: Run model tensor split arithmetic regression
