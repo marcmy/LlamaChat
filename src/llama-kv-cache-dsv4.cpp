@@ -25,6 +25,23 @@ static constexpr uint32_t DSV4_STATE_MODE_PARTIAL  = 1;
 static constexpr uint32_t DSV4_K_CACHE_STATE_VER   = 2;
 static constexpr uint32_t DSV4_COMP_STATE_VER      = 1;
 
+// Persistent state, rollback snapshots, and the appended ubatch scratch
+// rows are addressed by I32 graph indices (restore, gather, and set_rows).
+// An overlap plan can also index a zero/-inf row after the current tokens.
+static uint32_t dsv4_checked_comp_rows(uint32_t state_size, uint32_t n_stream,
+        uint32_t n_rs_seq, uint64_t n_tokens = 0) {
+    if (state_size == 0 || n_stream == 0 || n_tokens > INT32_MAX) {
+        throw std::runtime_error("DSV4 compressor state row count out of range");
+    }
+    const uint64_t state_rows = uint64_t(state_size) * n_stream;
+    const uint64_t planes = uint64_t(n_rs_seq) + 1;
+    const uint64_t limit = uint64_t(INT32_MAX) - n_tokens;
+    if (state_rows > limit || planes > limit / state_rows) {
+        throw std::runtime_error("DSV4 compressor state row count exceeds I32 graph index range");
+    }
+    return uint32_t(state_rows * planes);
+}
+
 static uint32_t dsv4_comp_size(uint32_t kv_size, uint32_t ratio) {
     return std::max<uint32_t>(1, (kv_size + ratio - 1)/ratio);
 }
@@ -455,6 +472,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
         uint32_t n_stream,
         uint32_t n_rs_seq,
         const std::vector<uint32_t> & rs_idx) {
+    const uint32_t state_rows_all = dsv4_checked_comp_rows(state_size, n_stream, n_rs_seq, ubatch.n_tokens);
     llama_kv_cache_dsv4_context::comp_plan plan;
     plan.n_visible.resize(ubatch.n_tokens);
     plan.n_stream = dsv4_comp_graph_n_stream(ubatch, n_stream);
@@ -710,7 +728,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
             }
 
             const uint32_t n_seq_tokens = (uint32_t) token_idxs.size();
-            const int64_t scratch_off = (int64_t) state_rows*(1 + n_rs_seq);
+            const int64_t scratch_off = state_rows_all;
             for (uint32_t d = 1; d <= n_rs_seq; ++d) {
                 const int64_t dst_plane = (int64_t) d*state_rows;
                 const uint32_t prefix = d <= n_seq_tokens ? n_seq_tokens - d : 0;
@@ -870,6 +888,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_reserve_comp_plan(
         uint32_t kv_size,
         uint32_t n_stream,
         uint32_t n_rs_seq) {
+    const uint32_t state_rows_all = dsv4_checked_comp_rows(state_size, n_stream, n_rs_seq, ubatch.n_tokens);
     llama_kv_cache_dsv4_context::comp_plan plan;
     plan.n_visible.resize(ubatch.n_tokens);
     plan.n_stream = dsv4_comp_graph_n_stream(ubatch, n_stream);
@@ -887,7 +906,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_reserve_comp_plan(
     const uint64_t state_rows = (uint64_t) state_size*n_stream;
     const size_t n_persist = (size_t) std::min<uint64_t>(ubatch.n_tokens, state_rows);
     const size_t n_restore = n_rs_seq > 0 ? (size_t) state_size*n_stream : 0;
-    const size_t n_snapshot = (size_t) n_rs_seq*state_size*n_stream;
+    const size_t n_snapshot = state_rows_all - state_rows;
 
     plan.state_pos .resize(ubatch.n_tokens);
     plan.state_persist_src_idxs.resize(n_persist);
@@ -931,6 +950,11 @@ llama_dsv4_comp_state::llama_dsv4_comp_state(
     n_stream(unified ? 1 : n_seq_max),
     n_rs_seq(n_rs_seq),
     ctxs_bufs(no_alloc) {
+    const uint32_t state_rows_all = dsv4_checked_comp_rows(state_size, n_stream, n_rs_seq);
+    if (n_embd_state > SIZE_MAX / sizeof(float) / state_rows_all) {
+        throw std::runtime_error("DSV4 compressor state tensor size overflow");
+    }
+    const uint32_t n_planes = state_rows_all / state_size;
     const llama_hparams & hparams = model.hparams;
 
     struct ggml_backend_buft_comparator {
@@ -986,7 +1010,6 @@ llama_dsv4_comp_state::llama_dsv4_comp_state(
             throw std::runtime_error("failed to create ggml context for DSV4 compressor state");
         }
 
-        const uint32_t n_planes = n_stream*(1 + n_rs_seq);
         ggml_tensor * kv    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd_state, state_size, n_planes);
         ggml_tensor * score = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd_state, state_size, n_planes);
 
@@ -1178,14 +1201,14 @@ ggml_tensor * llama_dsv4_comp_state::get_kv_all(ggml_context * ctx, int32_t il) 
     const int32_t ids = map_layer_ids.at(il);
     ggml_tensor * state = layers[ids].kv;
 
-    return ggml_view_2d(ctx, state, state->ne[0], get_n_rows()*(1 + n_rs_seq), state->nb[1], 0);
+    return ggml_view_2d(ctx, state, state->ne[0], dsv4_checked_comp_rows(state_size, n_stream, n_rs_seq), state->nb[1], 0);
 }
 
 ggml_tensor * llama_dsv4_comp_state::get_score_all(ggml_context * ctx, int32_t il) const {
     const int32_t ids = map_layer_ids.at(il);
     ggml_tensor * state = layers[ids].score;
 
-    return ggml_view_2d(ctx, state, state->ne[0], get_n_rows()*(1 + n_rs_seq), state->nb[1], 0);
+    return ggml_view_2d(ctx, state, state->ne[0], dsv4_checked_comp_rows(state_size, n_stream, n_rs_seq), state->nb[1], 0);
 }
 
 ggml_tensor * llama_dsv4_comp_state::get_kv(ggml_context * ctx, int32_t il) const {
@@ -1248,6 +1271,19 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     rs_idx(n_seq_max, 0),
     rs_max(n_seq_max, 0) {
 
+    const bool is_v41 = model.arch == LLM_ARCH_DEEPSEEK41;
+    // V4.1 uses non-overlapping ratios 2 and 1; its LID reserve plan still
+    // uses the original 8-row layout. V4's largest state row group is HCA.
+    const uint32_t max_state_size = is_v41 ? 2*DSV4_CSA_RATIO : DSV4_HCA_RATIO;
+    if (n_seq_max == 0) {
+        throw std::runtime_error("DSV4 compressor stream count out of range");
+    }
+    // graph_reserve rounds up to complete sequence groups, and fused-op
+    // probes/decode reserves may use one token per sequence.
+    const uint64_t reserve_tokens = std::max<uint64_t>(n_seq_max,
+            (uint64_t(n_ubatch) + n_seq_max - 1) / n_seq_max * n_seq_max);
+    dsv4_checked_comp_rows(max_state_size, n_seq_max, n_rs_seq, reserve_tokens);
+
     const layer_filter_cb filter_raw = [&](int32_t il) {
         if (filter && !filter(il)) {
             return false;
@@ -1277,7 +1313,6 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
 
     // V4.1: CSA slot = ratio 2, HCA slot = ratio 1, no overlap and no indexer compressor; the index K is stored
     // next to the compressed KV ([kv | index K]) and only the KV source layers own rows
-    const bool is_v41 = model.arch == LLM_ARCH_DEEPSEEK41;
     const uint32_t ratio_csa = is_v41 ? 2u : DSV4_CSA_RATIO;
     const uint32_t ratio_hca = is_v41 ? 1u : DSV4_HCA_RATIO;
 
