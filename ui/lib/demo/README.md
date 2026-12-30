@@ -38,7 +38,7 @@ An app has a `demo/` folder with three files ([Llama Chat's](../../apps/chat/dem
 
 | Tool                                                 | Used for                                                                                     |
 | ---------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| Node 22.18+                                          | runs the TypeScript directly (type stripping)                                                |
+| Node 26 LTS (26.9.0+)                                 | runs the TypeScript directly (type stripping)                                                |
 | `npx playwright install chromium`                    | the browser demos record in, with its sandbox on                                             |
 | `ffmpeg`                                             | mp4 encoding and the GIF preview                                                             |
 | `gh`, logged in                                      | reads the PR description and writes the `## Demo` section, so you need edit rights on the PR |

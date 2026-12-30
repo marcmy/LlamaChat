@@ -16,7 +16,7 @@ It works with a llama-server in either mode: **MODEL** (one model) or **ROUTER**
 
 ## Run it with npx
 
-Llama Chat is published to npm as [`@ggml-org/llama-chat`](https://www.npmjs.com/package/@ggml-org/llama-chat), with [`llama-chat`](https://www.npmjs.com/package/llama-chat) as its short name. It serves the prebuilt app as static files on localhost, or writes them to a folder for any static file server (see [Self-hosting](#self-hosting)); it brings no server and no models of its own. It needs Node.js 20 or later.
+Llama Chat is published to npm as [`@ggml-org/llama-chat`](https://www.npmjs.com/package/@ggml-org/llama-chat), with [`llama-chat`](https://www.npmjs.com/package/llama-chat) as its short name. It serves the prebuilt app as static files on localhost, or writes them to a folder for any static file server (see [Self-hosting](#self-hosting)); it brings no server and no models of its own. It needs Node.js 26 LTS or later (at least 26.9.0).
 
 ```bash
 npx @ggml-org/llama-chat                                 # serve it on http://127.0.0.1:3000 for llama-server on :9931
@@ -60,7 +60,7 @@ The app reaches the llama-server on its own origin by default (llama-server serv
 
 ## Development
 
-You need Node.js 20 or later and a llama-server to talk to.
+You need Node.js 26 LTS or later (at least 26.9.0) and a llama-server to talk to.
 
 ```bash
 cd ui/apps/chat
