@@ -18,6 +18,14 @@ inline bool mtmd_debug_checked_elements(size_t a, size_t b, size_t limit, size_t
     return true;
 }
 
+// Match the signed image-area contract in mtmd_image_size::area(). The
+// caller supplies the tighter RGB element limit for its buffer/consumer.
+inline bool mtmd_debug_square_rgb_layout(int side, size_t limit, size_t & row, size_t & count) {
+    return side > 0 && side <= 46000 &&
+        mtmd_debug_checked_elements(static_cast<size_t>(side), 3, limit, row) &&
+        mtmd_debug_checked_elements(static_cast<size_t>(side), row, limit, count);
+}
+
 // encode take the pre-processed f32 values, print the intermidiate values via cb_eval callback
 MTMD_API void mtmd_debug_encode_image(mtmd_context * ctx, const std::vector<std::vector<float>> & image);
 MTMD_API void mtmd_debug_encode_audio(mtmd_context * ctx, const std::vector<float> & input); // will be broadcasted to fit n_mel

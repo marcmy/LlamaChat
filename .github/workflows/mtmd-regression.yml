@@ -49,7 +49,7 @@ jobs:
             -DLLAMA_BUILD_COMMON=ON \
             -DLLAMA_BUILD_TESTS=ON \
             -DLLAMA_BUILD_MTMD=ON \
-            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_APP=OFF \
             -DLLAMA_BUILD_SERVER=OFF \
@@ -57,7 +57,7 @@ jobs:
             -DLLAMA_USE_PREBUILT_UI=OFF \
             -DLLAMA_OPENSSL=OFF
       - name: Build selected native MTMD tests
-        run: cmake --build build-mtmd --parallel 2 --target test-mtmd-c-api test-mtmd-impl test-mtmd-model
+        run: cmake --build build-mtmd --parallel 2 --target test-mtmd-c-api test-mtmd-impl test-mtmd-model llama-mtmd-debug
       - name: Run C API and implementation tests
         run: |
           ctest --test-dir build-mtmd --output-on-failure --no-tests=error --timeout 120 -R '^test-mtmd-c-api$'
@@ -93,3 +93,33 @@ jobs:
           set -o pipefail
           timeout 120s build-mtmd/bin/test-mtmd-model -p '^(fish_rt_a|lfm3a)$' -v | tee build-mtmd/streaming-head-results.log
           grep -Fx '2 OK, 0 FAIL, 0 TODO, 0 not covered' build-mtmd/streaming-head-results.log
+      - name: Reject oversized synthetic RGB images before loading models
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          reject_rgb() {
+            local mode="$1" size="$2" pattern="$3" rc=0
+            timeout 15s build-mtmd/bin/llama-mtmd-debug \
+              -m "$work/text.gguf" --mmproj "$work/projector.gguf" \
+              -p "$mode" -n "$size" --image "$pattern" \
+              --no-mmproj-offload -ngl 0 -t 1 -c 128 > "$work/result.log" 2>&1 || rc=$?
+            test "$rc" = 1
+            grep -F 'Invalid debug RGB image dimensions for -n' "$work/result.log"
+            if grep -F 'loading model:' "$work/result.log"; then
+              echo "Oversized image was not rejected before model loading"
+              return 1
+            fi
+          }
+          for size in 26755 46341; do
+            for pattern in black white gray cb; do
+              reject_rgb preproc "$size" "$pattern"
+            done
+          done
+          for size in 46001 2147483647; do
+            for pattern in black white gray cb red green blue rainbow; do
+              reject_rgb encode "$size" "$pattern"
+            done
+          done
+          echo "22 oversized synthetic RGB cases rejected before model loading"
