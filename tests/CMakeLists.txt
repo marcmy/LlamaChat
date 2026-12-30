@@ -250,6 +250,10 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
             ARGS --qwen-gdn -s 1)
         llama_test(test-llama-archs NAME test-dflash2-metadata LABEL "main behavior backend"
             ARGS --dflash2-metadata -s 1)
+        llama_test(test-llama-archs NAME test-t5-bucket-metadata LABEL "main behavior backend"
+            ARGS --t5-bucket-metadata -s 1)
+        llama_test(test-llama-archs NAME test-t5-bucket-inference LABEL "main behavior backend"
+            ARGS -a "^t5$" -s 1 -b CPU)
     endif()
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")

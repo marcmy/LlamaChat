@@ -16,6 +16,15 @@ void llama_model_t5::load_arch_hparams(llama_model_loader & ml) {
         throw std::runtime_error(format("t5: decoder_block_count must be at most %d, got %u", LLAMA_MAX_LAYERS, hparams.dec_n_layer));
     }
 
+    // The fixed 128-position logarithmic bucket curve requires exact buckets
+    // in [1, 127]. The encoder halves the configured count by direction.
+    const uint32_t encoder_exact = hparams.n_rel_attn_bkts / 4;
+    const uint32_t decoder_exact = hparams.n_rel_attn_bkts / 2;
+    if (encoder_exact == 0 || encoder_exact >= 128 ||
+            (hparams.dec_n_layer > 0 && decoder_exact >= 128)) {
+        throw std::runtime_error("t5: invalid relative attention bucket count");
+    }
+
     switch (hparams.n_layer()) {
         case 6:  type = LLM_TYPE_60M;  break; // t5-small
         case 8:  type = LLM_TYPE_80M;  break; // flan-t5-small

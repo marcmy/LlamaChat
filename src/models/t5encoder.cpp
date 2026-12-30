@@ -3,6 +3,12 @@
 void llama_model_t5encoder::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, hparams.n_rel_attn_bkts);
+    // The encoder halves the count by direction, then uses half for
+    // exact positions. The fixed logarithmic curve starts below distance 128.
+    const uint32_t encoder_exact = hparams.n_rel_attn_bkts / 4;
+    if (encoder_exact == 0 || encoder_exact >= 128) {
+        throw std::runtime_error("t5encoder: invalid relative attention bucket count");
+    }
     type = LLM_TYPE_UNKNOWN;
 }
 

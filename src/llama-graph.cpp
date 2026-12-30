@@ -5120,20 +5120,31 @@ int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buck
     }
 
     const int64_t max_exact = n_buckets >> 1;
+    GGML_ASSERT(max_exact > 0 && max_exact < max_distance);
 
-    int32_t relative_position = x - y;
+    // Positions are signed 32-bit, and the KV cache also uses -1 for an
+    // empty cell. Widen the subtraction before taking its magnitude.
+    int64_t relative_position = int64_t(x) - int64_t(y);
     int32_t relative_bucket = 0;
 
     if (bidirectional) {
-        relative_bucket += (relative_position > 0) * n_buckets;
+        relative_bucket = relative_position > 0 ? n_buckets : 0;
         relative_position = std::abs(relative_position);
     } else {
-        relative_position = -std::min<int32_t>(relative_position, 0);
+        relative_position = -std::min<int64_t>(relative_position, 0);
     }
 
-    int32_t relative_position_if_large = floorf(max_exact + logf(1.0 * relative_position / max_exact) * (n_buckets - max_exact) / log(1.0 * max_distance / max_exact));
-    relative_position_if_large = std::min<int32_t>(relative_position_if_large, n_buckets - 1);
-    relative_bucket += (relative_position < max_exact ? relative_position : relative_position_if_large);
+    // The logarithmic region does not apply to exact positions. In
+    // particular, evaluating log(0) and converting -inf to int is undefined.
+    if (relative_position < max_exact) {
+        return relative_bucket + relative_position;
+    }
+    if (relative_position >= max_distance) {
+        return relative_bucket + n_buckets - 1;
+    }
 
-    return relative_bucket;
+    const int32_t relative_position_if_large = floorf(max_exact +
+        logf(1.0 * relative_position / max_exact) * (n_buckets - max_exact) /
+        log(1.0 * max_distance / max_exact));
+    return relative_bucket + std::min<int32_t>(relative_position_if_large, n_buckets - 1);
 }
