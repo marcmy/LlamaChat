@@ -139,6 +139,10 @@ jobs:
             grep -F 'KQ mask dimensions exceed supported element count' "$RUNNER_TEMP/mask-layout.log"
           done
           echo "All eight imported invalid KQ mask fixtures rejected"
+      - name: Validate OpenVINO prefill chunk arithmetic without device allocations
+        run: |
+          cmake --build build --parallel 2 --target test-openvino-prefill-chunks
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-openvino-prefill-chunks$'
       - name: Run CPU repack layout regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-repack$'
       - name: Run model tensor split arithmetic regression
