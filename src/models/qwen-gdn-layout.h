@@ -35,11 +35,13 @@ static inline void qwen_validate_gdn_layout(const llama_hparams & hp, bool uses_
         throw std::runtime_error("Qwen gated delta net convolution dimension exceeds int range");
     }
 
+    // Cached rows also pass through build_rs and CPU gather kernels with int widths.
     const uint32_t history = hp.ssm_d_conv - 1;
-    if (uses_recurrent_cache && history != 0 && conv_channels > UINT32_MAX / history) {
+    if (uses_recurrent_cache && history != 0 && conv_channels > uint64_t(INT32_MAX) / history) {
         throw std::runtime_error("Qwen gated delta net convolution cache row width overflow");
     }
-    if (uses_state_row_width && hp.ssm_d_inner > UINT32_MAX / hp.ssm_d_state) {
+    const uint32_t state_limit = uses_recurrent_cache ? uint32_t(INT32_MAX) : UINT32_MAX;
+    if (uses_state_row_width && hp.ssm_d_inner > state_limit / hp.ssm_d_state) {
         throw std::runtime_error("Qwen gated delta net recurrent state row width overflow");
     }
 }

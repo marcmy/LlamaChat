@@ -36,6 +36,24 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     this->n_rs_seq  = n_rs_seq;
     this->rs_replay = rs_replay && n_rs_seq > 0;
+
+    // Cell IDs and gather indices are signed 32-bit. A snapshot cache may
+    // contain INT32_MAX + 1 rows, whose last index is exactly INT32_MAX.
+    const uint64_t n_pend = uint64_t(n_rs_seq) + 1;
+    const uint64_t n_rows = uint64_t(mem_size) * (this->rs_replay ? 1 : n_pend);
+    if (mem_size > INT32_MAX || n_pend > UINT32_MAX || n_rows > uint64_t(INT32_MAX) + 1) {
+        throw std::runtime_error("recurrent cache cell or snapshot count exceeds signed index range");
+    }
+
+    // build_rs and the CPU gather kernels accept signed int row widths.
+    // Check each physical row before constructing tensors or allocating buffers,
+    // including the wider replay histories and pending inputs.
+    const auto row_product = [](uint64_t a, uint64_t b, const char * name) -> int64_t {
+        if (b != 0 && a > uint64_t(INT32_MAX) / b) {
+            throw std::runtime_error(std::string("recurrent cache ") + name + " row exceeds signed width range");
+        }
+        return int64_t(a*b);
+    };
     rs_idx.assign(n_seq_max, 0);
 
     cells.clear();
@@ -104,17 +122,30 @@ llama_memory_recurrent::llama_memory_recurrent(
             throw std::runtime_error("failed to create ggml context for rs cache");
         }
 
+        const uint64_t n_steps = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
+        const uint64_t history = hparams.ssm_d_conv > 0 ? hparams.ssm_d_conv - 1 : 0;
+        const uint64_t n_ch = hparams.n_embd_r() / std::max<uint64_t>(1, history);
+        const int64_t n_embd_r = this->rs_replay ? row_product(n_ch, history + n_pend, "convolution") :
+                row_product(hparams.n_embd_r(), 1, "convolution");
+        const int64_t n_embd_s = row_product(hparams.n_embd_s(), 1, "state");
+
+        int64_t n_spk = 0, n_spv = 0, n_spgb = 0;
+        if (this->rs_replay) {
+            const uint64_t n_pend_gdn = row_product(n_pend, n_steps, "pending token");
+            const bool kda = hparams.n_embd_head_kda != 0;
+            const uint64_t n_k = kda ? uint64_t(hparams.n_embd_head_kda)*hparams.n_head() :
+                    uint64_t(hparams.ssm_d_state)*hparams.ssm_n_group;
+            const uint64_t n_v = kda || n_steps > 1 ? n_k : hparams.ssm_d_inner;
+            const uint64_t n_gb = kda ? n_k : hparams.ssm_dt_rank;
+            n_spk = row_product(n_k, n_pend_gdn, "pending key");
+            n_spv = row_product(n_v, n_pend_gdn, "pending value");
+            n_spgb = row_product(n_gb, 2*n_pend_gdn, "pending gate");
+        }
+
         // rs_replay: r is the conv history [channels, d_conv - 1 + n_pend], the window then the pending columns,
         // and spk, spv, spgb hold the gdn k, v, gate and beta of up to n_pend pending tokens
-        const int64_t n_pend     = n_rs_seq + 1;
-        const int64_t n_steps    = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
-        const int64_t n_pend_gdn = n_pend*n_steps;
-        const int64_t n_ch       = hparams.n_embd_r() / std::max<int64_t>(1, hparams.ssm_d_conv - 1);
-        const int64_t n_embd_r   = this->rs_replay ? n_ch*(hparams.ssm_d_conv - 1 + n_pend) : hparams.n_embd_r();
-
-        const uint32_t n_rows = mem_size * (this->rs_replay ? 1 : 1 + n_rs_seq);
         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
-        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, n_embd_s, n_rows);
         ggml_format_name(r, "cache_r_l%d", i);
         ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
@@ -123,16 +154,9 @@ llama_memory_recurrent::llama_memory_recurrent(
         if (this->rs_replay) {
             // k [S_k, H_k, n_pend], v [S_v, H_v, n_pend], gb [g0, H_v, 2*n_pend]: separate rows, so that a split by heads
             // is one axis of each (-sm tensor). The gate is a scalar per head (g0 = 1), or per key dim for KDA (g0 = S_v)
-            const bool    kda  = hparams.n_embd_head_kda != 0;
-            const int64_t n_k  = kda ? (int64_t) hparams.n_embd_head_kda*hparams.n_head() : (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
-            int64_t       n_v  = kda ? n_k : (int64_t) hparams.ssm_d_inner;
-            if (!kda && n_steps > 1) {
-                n_v = (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
-            }
-            const int64_t n_gb = kda ? n_k : (int64_t) hparams.ssm_dt_rank;
-            ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_k*n_pend_gdn, mem_size);
-            ggml_tensor * spv  = ggml_new_tensor_2d(ctx, type_s, n_v*n_pend_gdn, mem_size);
-            ggml_tensor * spgb = ggml_new_tensor_2d(ctx, type_s, n_gb*2*n_pend_gdn, mem_size);
+            ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_spk, mem_size);
+            ggml_tensor * spv  = ggml_new_tensor_2d(ctx, type_s, n_spv, mem_size);
+            ggml_tensor * spgb = ggml_new_tensor_2d(ctx, type_s, n_spgb, mem_size);
             ggml_format_name(spk,  "cache_spk_l%d",  i);
             ggml_format_name(spv,  "cache_spv_l%d",  i);
             ggml_format_name(spgb, "cache_spgb_l%d", i);
@@ -144,8 +168,14 @@ llama_memory_recurrent::llama_memory_recurrent(
         // the PLE history needs its own row: Meta must mirror it while the delta-net conv state next door stays split
         if (hparams.ple_conv_state() > 0 && hparams.is_ple(i)) {
             // rs_replay: [channels, window + n_pend], like r
-            const int64_t n_win_p  = (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size;
-            const int64_t n_embd_p = this->rs_replay ? hparams.ple_conv_state()/n_win_p*(n_win_p + n_pend) : hparams.ple_conv_state();
+            int64_t n_embd_p = row_product(hparams.ple_conv_state(), 1, "PLE");
+            if (this->rs_replay && n_embd_p > 0) {
+                const uint64_t n_win_p = row_product(hparams.ple_conv_kernel - 1, hparams.ple_ngram_size, "PLE window");
+                if (n_win_p == 0) {
+                    throw std::runtime_error("recurrent cache PLE window is empty");
+                }
+                n_embd_p = row_product(uint64_t(n_embd_p)/n_win_p, n_win_p + n_pend, "PLE replay");
+            }
 
             ggml_tensor * p = ggml_new_tensor_2d(ctx, type_r, n_embd_p, n_rows);
             ggml_format_name(p, "cache_ple_r_l%d", i);

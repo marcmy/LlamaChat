@@ -256,6 +256,8 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
             ARGS -a "^t5$" -s 1 -b CPU)
         llama_test(test-llama-archs NAME test-recurrent-store-inference LABEL "main behavior backend"
             ARGS -a "^(qwen3next|qwen35|kimi-linear|minimax-01)$" -s 1 -b CPU)
+        llama_test(test-llama-archs NAME test-recurrent-rollback-inference LABEL "main behavior backend"
+            ARGS -a "^(qwen4exp|lfm2)$" -s 1 -b CPU)
     endif()
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
