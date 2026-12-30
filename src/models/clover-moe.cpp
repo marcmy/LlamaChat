@@ -1,4 +1,5 @@
 #include "models.h"
+#include "gdn-layout.h"
 #include "llama-memory-recurrent.h"
 
 void llama_model_clover_moe::load_arch_hparams(llama_model_loader & ml) {
@@ -45,6 +46,7 @@ void llama_model_clover_moe::load_arch_hparams(llama_model_loader & ml) {
         hparams.ssm_d_inner != uint64_t(hparams.ssm_d_state) * hparams.ssm_dt_rank || hparams.ssm_d_conv == 0) {
         throw std::runtime_error("Clover has invalid gated delta net dimensions");
     }
+    validate_gdn_layout(hparams, true, true, "Clover");
 
     switch (hparams.n_layer()) {
         case 40: type = LLM_TYPE_35B_A3B; break;
@@ -328,7 +330,8 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
 
     ggml_tensor * conv_kernel      = model.layers[il].ssm_conv1d;
     const int64_t conv_kernel_size = conv_kernel->ne[0];
-    const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
+    const int64_t conv_channels    = conv_kernel->ne[1];
+    GGML_ASSERT(qkv_mixed->ne[0] == conv_channels);
 
     ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
 

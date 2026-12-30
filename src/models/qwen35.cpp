@@ -1,5 +1,5 @@
 #include "models.h"
-#include "qwen-gdn-layout.h"
+#include "gdn-layout.h"
 #include "llama-memory-recurrent.h"
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
@@ -27,7 +27,7 @@ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     }
 
     // Clef reuses this loader but has no recurrent cache.
-    qwen_validate_gdn_layout(hparams, arch == LLM_ARCH_QWEN35, arch == LLM_ARCH_QWEN35);
+    validate_gdn_layout(hparams, arch == LLM_ARCH_QWEN35, arch == LLM_ARCH_QWEN35, "Qwen");
 
     switch (hparams.n_layer()) {
         case 24: type = hparams.n_embd == 1024 ? LLM_TYPE_0_8B : LLM_TYPE_2B; break;
