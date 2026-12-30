@@ -301,7 +301,8 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
 bool llm_graph_input_pos::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
-    res &= pos->ne[0] == params.ubatch.n_tokens*n_pos_per_embd;
+    const uint64_t n_pos = uint64_t(params.ubatch.n_tokens)*n_pos_per_embd;
+    res &= pos->ne[0] >= 0 && uint64_t(pos->ne[0]) == n_pos;
 
     return res;
 }
@@ -4606,6 +4607,14 @@ void llm_graph_context::build_conv_state_store(
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
 }
 
+static int32_t rwkv_shift_row_size(const llama_hparams & hparams, const ggml_tensor * cache) {
+    // n_embd_r() is a uint32_t getter and build_rs() takes int32_t.
+    const uint64_t row_elements = uint64_t(hparams.n_embd) * hparams.token_shift_count;
+    GGML_ASSERT(row_elements > 0 && row_elements <= INT32_MAX);
+    GGML_ASSERT(cache->ne[0] == int64_t(row_elements));
+    return int32_t(row_elements);
+}
+
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(
     llm_graph_input_rs * inp,
     const llama_ubatch & ubatch,
@@ -4620,7 +4629,7 @@ ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(
 
     ggml_tensor * token_shift = build_rs(
             inp, token_shift_all,
-            hparams.n_embd_r(), n_seqs);
+            rwkv_shift_row_size(hparams, token_shift_all), n_seqs);
 
     token_shift = ggml_reshape_3d(ctx0, token_shift, hparams.n_embd, token_shift_count, n_seqs);
 
@@ -4633,17 +4642,27 @@ ggml_tensor * llm_graph_context::build_rwkv_token_shift_store(
                  int   il) const {
     const auto * mctx_cur = static_cast<const llama_memory_recurrent_context *>(mctx);
 
-    const auto token_shift_count = hparams.token_shift_count;
-    const auto n_embd = hparams.n_embd;
-
+    ggml_tensor * cache = mctx_cur->get_r_l(il);
+    const int64_t row_elements = rwkv_shift_row_size(hparams, cache);
     const int64_t n_seqs = ubatch.n_seqs;
+    const uint32_t kv_head = mctx_cur->get_head();
 
-    const auto kv_head = mctx_cur->get_head();
+    GGML_ASSERT(kv_head <= cache->ne[1] && n_seqs <= cache->ne[1] - kv_head);
+    GGML_ASSERT(n_seqs <= INT64_MAX / row_elements);
+
+    const int64_t count = row_elements * n_seqs;
+    const size_t row_bytes = cache->nb[1];
+    GGML_ASSERT(row_bytes > 0 && kv_head <= SIZE_MAX / row_bytes);
+    const size_t offset = size_t(kv_head) * row_bytes;
+    const size_t cache_bytes = ggml_nbytes(cache);
+    GGML_ASSERT(offset <= cache_bytes && size_t(n_seqs) <= (cache_bytes - offset) / row_bytes);
+    const size_t src_row_bytes = ggml_row_size(token_shift->type, row_elements);
+    GGML_ASSERT(src_row_bytes > 0 && size_t(n_seqs) <= ggml_nbytes(token_shift) / src_row_bytes);
 
     return ggml_cpy(
         ctx0,
-        ggml_view_1d(ctx0, token_shift, n_embd * n_seqs * token_shift_count, 0),
-        ggml_view_1d(ctx0, mctx_cur->get_r_l(il), hparams.n_embd_r()*n_seqs, hparams.n_embd_r()*kv_head*ggml_element_size(mctx_cur->get_r_l(il)))
+        ggml_view_1d(ctx0, token_shift, count, 0),
+        ggml_view_1d(ctx0, cache, count, offset)
     );
 }
 
