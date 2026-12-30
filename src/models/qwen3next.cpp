@@ -1,4 +1,5 @@
 #include "models.h"
+#include "qwen-gdn-layout.h"
 #include "llama-memory-recurrent.h"
 
 void llama_model_qwen3next::load_arch_hparams(llama_model_loader & ml) {
@@ -17,10 +18,22 @@ void llama_model_qwen3next::load_arch_hparams(llama_model_loader & ml) {
     if (!ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS, hparams.is_recr_impl, hparams.n_layer_all, false)) {
         uint32_t full_attn_interval = 4;
         ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
+        if (full_attn_interval == 0) {
+            throw std::runtime_error("full_attention_interval must be greater than zero");
+        }
         for (uint32_t i = 0; i < hparams.n_layer_all; ++i) {
             hparams.is_recr_impl[i] = (i < hparams.n_layer()) && ((i + 1) % full_attn_interval != 0);
         }
     }
+
+    // NextN uses a dense attention graph and cannot carry recurrent layers.
+    for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
+        if (hparams.is_recr(il)) {
+            throw std::runtime_error("Qwen3Next NextN layers must use full attention");
+        }
+    }
+
+    qwen_validate_gdn_layout(hparams, true, true);
 
     switch (hparams.n_layer()) {
         case 48: type = LLM_TYPE_80B_A3B; break;
@@ -52,19 +65,6 @@ void llama_model_qwen3next::load_arch_tensors(llama_model_loader & ml) {
 
     const int64_t n_ff_exp = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / n_expert_used;
 
-    // Calculate dimensions from hyperparameters
-    const int64_t head_k_dim = hparams.ssm_d_state;
-    const int64_t head_v_dim = hparams.ssm_d_state;
-    const int64_t n_k_heads  = hparams.ssm_n_group;
-    const int64_t n_v_heads  = hparams.ssm_dt_rank;
-    const int64_t key_dim    = head_k_dim * n_k_heads;
-    const int64_t value_dim  = head_v_dim * n_v_heads;
-    const int64_t conv_dim   = key_dim * 2 + value_dim;
-
-    // Calculate projection sizes
-    const int64_t qkvz_dim = key_dim * 2 + value_dim * 2;
-    const int64_t ba_dim   = n_v_heads * 2;
-
     auto load_block_trunk = [&](int il, int flags) {
         auto & layer = layers[il];
         const uint32_t n_ff_shexp = hparams.n_ff_shexp > 0 ? hparams.n_ff_shexp : hparams.n_ff(il);
@@ -80,6 +80,20 @@ void llama_model_qwen3next::load_arch_tensors(llama_model_loader & ml) {
             layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { n_embd_head_k }, flags);
             layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), { n_embd_head_k }, flags);
         } else {
+            // Derive recurrent projection dimensions only on validated
+            // recurrent layers; dense-only models do not use these fields.
+            const int64_t head_k_dim = hparams.ssm_d_state;
+            const int64_t head_v_dim = hparams.ssm_d_state;
+            const int64_t n_k_heads  = hparams.ssm_n_group;
+            const int64_t n_v_heads  = hparams.ssm_dt_rank;
+            const int64_t key_dim    = head_k_dim * n_k_heads;
+            const int64_t value_dim  = head_v_dim * n_v_heads;
+            const int64_t conv_dim   = key_dim * 2 + value_dim;
+
+            // Calculate projection sizes
+            const int64_t qkvz_dim = key_dim * 2 + value_dim * 2;
+            const int64_t ba_dim   = n_v_heads * 2;
+
             // Linear attention (gated delta net) specific tensors
             // Create tensors with calculated dimensions
             // note: ssm_in is used by legacy GGUF
@@ -461,7 +475,11 @@ ggml_tensor * llama_model_qwen3next::graph::build_layer_attn_linear(
 
     ggml_tensor * conv_kernel      = model.layers[il].ssm_conv1d;
     const int64_t conv_kernel_size = conv_kernel->ne[0];
-    const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
+    // The loader has validated the recurrent layout and the kernel shape.
+    // Reuse that actual tensor width instead of repeating unsigned metadata
+    // multiplication in the graph.
+    const int64_t conv_channels    = conv_kernel->ne[1];
+    GGML_ASSERT(qkv_mixed->ne[0] == conv_channels);
 
     ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
 
