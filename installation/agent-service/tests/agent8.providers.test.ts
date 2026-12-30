@@ -127,6 +127,63 @@ test('Provider fixture routing only matches the expected HTTPS origin and path',
   }
 });
 
+async function assertRemoteProviderFixtures(mgr: ProviderManager, ws: string) {
+  for (const [tool, args, expectSub] of [
+    ['context7_resolve_library', { query: 'svelte' }, '/sveltejs/svelte'],
+    ['context7_query_docs', { libraryId: '/sveltejs/svelte', query: 'runes' }, 'Svelte 5 runes'],
+    ['exa_search', { query: 'llama.cpp' }, 'Exa hit'],
+    ['github_repo_info', { owner: 'org', repo: 'repo' }, 'org/repo'],
+    ['github_list_issues', { owner: 'org', repo: 'repo' }, 'Fix bug'],
+    ['github_get_pr', { owner: 'org', repo: 'repo', number: 8 }, 'PR 8'],
+    ['github_ci_status', { owner: 'org', repo: 'repo' }, 'CI'],
+    ['pkg_metadata', { ecosystem: 'npm', name: 'semver' }, '7.6.3'],
+    ['osv_check', { ecosystem: 'npm', name: 'semver', version: '7.6.3' }, '0 known advisories'],
+    ['hf_metadata', { kind: 'model', id: 'org/model' }, 'org/model'],
+    ['wolfram_query', { query: '6*7' }, '42'],
+    ['openalex_search', { query: 'attention' }, 'Attention Is All You Need'],
+    ['arxiv_search', { query: 'transformer' }, 'Test Paper'],
+    ['firecrawl_extract', { url: 'https://example.com' }, 'Extracted Page'],
+  ] as Array<[string, Record<string, unknown>, string]>) {
+    const res = await mgr.executeAdapterTool(tool, args, ws);
+    assert.equal(res.isError, false, `${tool} failed: ${res.content}`);
+    assert.ok(res.content.includes(expectSub), `${tool} missing "${expectSub}" in ${res.content}`);
+  }
+}
+
+// Remote adapter fixtures can also run without Windows DPAPI or external
+// Python/browser installs. The integrated test below still exercises those.
+test('Provider adapters reach exact fixture endpoints and health probes', async (t) => {
+  for (const [key, value] of Object.entries({
+    EXA_API_KEY: 'fixture_exa_key_12345',
+    WOLFRAM_APP_ID: 'fixture_wolfram_12345',
+    FIRECRAWL_API_KEY: 'fixture_firecrawl_12345',
+    GITHUB_TOKEN: 'fixture_github_token',
+    HF_TOKEN: 'fixture_hf_token',
+    CONTEXT7_API_KEY: 'fixture_context_key',
+  })) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  await withTempDir(async (dir) => {
+    const ws = path.join(dir, 'ws');
+    fs.mkdirSync(ws);
+    const mgr = new ProviderManager(dir, new SecretStore(dir), makeFakeFetch(), {
+      resolveHost: async () => [{ address: '93.184.216.34' }],
+      allowLoopbackForTests: true,
+    });
+    for (const id of ['exa', 'wolfram', 'firecrawl']) mgr.toggleProvider(id, true);
+    await assertRemoteProviderFixtures(mgr, ws);
+    for (const id of ['context7', 'github', 'pkg_advisories', 'scholarly']) {
+      const provider = await mgr.testProvider(id);
+      assert.equal(provider.statusLabel, 'live-tested', provider.lastError ?? id);
+    }
+  });
+});
+
 test('SecretStore DPAPI roundtrip never writes plaintext to disk', async () => {
   await withTempDir(async (dir) => {
     const secrets = new SecretStore(dir);
@@ -243,27 +300,7 @@ test('Provider adapters pass fixture remote tests and live local tool tests', as
     assert.equal(lex.isError, false);
     assert.ok(lex.content.includes('notes.md'));
 
-    // Fixture remote tools
-    for (const [tool, args, expectSub] of [
-      ['context7_resolve_library', { query: 'svelte' }, '/sveltejs/svelte'],
-      ['context7_query_docs', { libraryId: '/sveltejs/svelte', query: 'runes' }, 'Svelte 5 runes'],
-      ['exa_search', { query: 'llama.cpp' }, 'Exa hit'],
-      ['github_repo_info', { owner: 'org', repo: 'repo' }, 'org/repo'],
-      ['github_list_issues', { owner: 'org', repo: 'repo' }, 'Fix bug'],
-      ['github_get_pr', { owner: 'org', repo: 'repo', number: 8 }, 'PR 8'],
-      ['github_ci_status', { owner: 'org', repo: 'repo' }, 'CI'],
-      ['pkg_metadata', { ecosystem: 'npm', name: 'semver' }, '7.6.3'],
-      ['osv_check', { ecosystem: 'npm', name: 'semver', version: '7.6.3' }, '0 known advisories'],
-      ['hf_metadata', { kind: 'model', id: 'org/model' }, 'org/model'],
-      ['wolfram_query', { query: '6*7' }, '42'],
-      ['openalex_search', { query: 'attention' }, 'Attention Is All You Need'],
-      ['arxiv_search', { query: 'transformer' }, 'Test Paper'],
-      ['firecrawl_extract', { url: 'https://example.com' }, 'Extracted Page'],
-    ] as Array<[string, Record<string, unknown>, string]>) {
-      const res = await mgr.executeAdapterTool(tool, args, ws);
-      assert.equal(res.isError, false, `${tool} failed: ${res.content}`);
-      assert.ok(res.content.includes(expectSub), `${tool} missing "${expectSub}" in ${res.content}`);
-    }
+    await assertRemoteProviderFixtures(mgr, ws);
 
     // Isolated Playwright snapshot against ephemeral loopback page
     const pageSrv = http.createServer((_req, res) => {
