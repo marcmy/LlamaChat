@@ -36,16 +36,31 @@ ggml_tensor * llm_build_rwkv7_base::build_rwkv7_time_mix(llm_graph_input_rs * in
 
     const auto n_tokens     = ubatch.n_tokens;
     const auto n_seqs       = ubatch.n_seqs;
-    const auto n_embd       = hparams.n_embd;
-    const auto head_size    = hparams.wkv_head_size;
-    const auto head_count   = n_embd / head_size;
     const auto n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t n_embd    = hparams.n_embd;
+    const int64_t head_size = hparams.wkv_head_size;
+    GGML_ASSERT(uint64_t(n_seq_tokens) * n_seqs == n_tokens);
+    GGML_ASSERT(n_embd > 0 && head_size > 0 && n_embd % head_size == 0);
+    // build_rs takes int32_t state dimensions; check them before narrowing.
+    GGML_ASSERT(n_embd <= INT32_MAX / head_size && n_seqs <= INT32_MAX);
+    const int64_t state_size     = n_embd * head_size;
+    const int64_t state_elements = state_size * n_seqs;
+    // n_embd is now bounded by INT32_MAX and n_tokens is uint32_t.
+    const int64_t token_elements = n_embd * n_tokens;
+    const auto head_count   = n_embd / head_size;
 
     const auto kv_head = mctx_cur->get_head();
 
     const auto & layer = model.layers[il];
 
     bool has_gating = layer.time_mix_g1 && layer.time_mix_g2;
+
+    const int64_t mix_count = has_gating ? 6 : 5;
+    GGML_ASSERT(token_elements <= INT64_MAX / mix_count &&
+                uint64_t(token_elements) <= SIZE_MAX / (mix_count * sizeof(float)));
+    GGML_ASSERT(state_elements <= INT64_MAX - token_elements &&
+                uint64_t(state_elements + token_elements) <= SIZE_MAX / sizeof(float));
+    const size_t token_bytes = size_t(token_elements) * sizeof(float);
 
     ggml_tensor * sx    = ggml_sub(ctx0, x_prev, cur);
     ggml_tensor * dummy = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_embd, n_seq_tokens, n_seqs, has_gating ? 6 : 5);
@@ -54,12 +69,12 @@ ggml_tensor * llm_build_rwkv7_base::build_rwkv7_time_mix(llm_graph_input_rs * in
     ggml_tensor * xxx = ggml_add(ctx0, ggml_mul(ctx0, sx, layer.time_mix_lerp_fused), cur);
 
     ggml_tensor * xr = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], 0);
-    ggml_tensor * xw = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * sizeof(float));
-    ggml_tensor * xk = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * 2 * sizeof(float));
-    ggml_tensor * xv = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * 3 * sizeof(float));
-    ggml_tensor * xa = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * 4 * sizeof(float));
+    ggml_tensor * xw = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], token_bytes);
+    ggml_tensor * xk = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], token_bytes * 2);
+    ggml_tensor * xv = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], token_bytes * 3);
+    ggml_tensor * xa = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], token_bytes * 4);
     ggml_tensor * xg =
-        has_gating ? ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * 5 * sizeof(float)) :
+        has_gating ? ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], token_bytes * 5) :
                      nullptr;
 
     ggml_tensor * r = build_lora_mm(layer.time_mix_receptance, xr);
@@ -101,16 +116,21 @@ ggml_tensor * llm_build_rwkv7_base::build_rwkv7_time_mix(llm_graph_input_rs * in
     v = ggml_reshape_3d(ctx0, v, head_size, head_count, n_tokens);
     a = ggml_reshape_3d(ctx0, a, head_size, head_count, n_tokens);
 
-    ggml_tensor * wkv_state = build_rs(inp, mctx_cur->get_s_l(il), hparams.n_embd_s(), n_seqs);
+    ggml_tensor * state_cache = mctx_cur->get_s_l(il);
+    // The cache row must agree with the checked WKV state dimension. Use its
+    // actual row stride to select the destination sequence range.
+    GGML_ASSERT(state_cache->ne[0] == state_size && state_cache->ne[1] >= kv_head &&
+                n_seqs <= state_cache->ne[1] - kv_head);
+    GGML_ASSERT(state_cache->nb[1] > 0 && uint64_t(state_cache->ne[1]) <= SIZE_MAX / state_cache->nb[1]);
+    ggml_tensor * wkv_state = build_rs(inp, state_cache, int32_t(state_size), int32_t(n_seqs));
 
     ggml_tensor * wkv_output = ggml_rwkv_wkv7(ctx0, r, w, k, v, ggml_neg(ctx0, kk), ggml_mul(ctx0, kk, a), wkv_state);
-    cur                      = ggml_view_1d(ctx0, wkv_output, n_embd * n_tokens, 0);
-    wkv_state = ggml_view_1d(ctx0, wkv_output, n_embd * head_size * n_seqs, n_embd * n_tokens * sizeof(float));
+    cur                      = ggml_view_1d(ctx0, wkv_output, token_elements, 0);
+    wkv_state = ggml_view_1d(ctx0, wkv_output, state_elements, token_bytes);
 
     ggml_build_forward_expand(
         gf, ggml_cpy(ctx0, wkv_state,
-                     ggml_view_1d(ctx0, mctx_cur->get_s_l(il), hparams.n_embd_s() * n_seqs,
-                                  hparams.n_embd_s() * kv_head * ggml_element_size(mctx_cur->get_s_l(il)))));
+                     ggml_view_1d(ctx0, state_cache, state_elements, state_cache->nb[1] * kv_head)));
 
     if (layer.time_mix_ln && layer.time_mix_ln_b) {
         // group norm with head_count groups

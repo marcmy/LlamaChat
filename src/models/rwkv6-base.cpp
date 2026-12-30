@@ -37,8 +37,16 @@ ggml_tensor * llm_build_rwkv6_base::build_rwkv6_time_mix(llm_graph_input_rs * in
     const auto n_tokens     = ubatch.n_tokens;
     const auto n_seqs       = ubatch.n_seqs;
     const auto n_seq_tokens = ubatch.n_seq_tokens;
-    const auto n_embd       = hparams.n_embd;
-    const auto head_size    = hparams.wkv_head_size;
+    const int64_t n_embd    = hparams.n_embd;
+    const int64_t head_size = hparams.wkv_head_size;
+    GGML_ASSERT(uint64_t(n_seq_tokens) * n_seqs == n_tokens);
+    GGML_ASSERT(n_embd > 0 && head_size > 0 && n_embd % head_size == 0);
+    // build_rs takes int32_t state dimensions; check them before narrowing.
+    GGML_ASSERT(n_embd <= INT32_MAX / head_size && n_seqs <= INT32_MAX);
+    const int64_t state_size     = n_embd * head_size;
+    const int64_t state_elements = state_size * n_seqs;
+    // n_embd is now bounded by INT32_MAX and n_tokens is uint32_t.
+    const int64_t token_elements = n_embd * n_tokens;
     const auto n_head       = n_embd / head_size;
     const auto n_head_kv    = hparams.n_head_kv(il);
 
@@ -47,6 +55,13 @@ ggml_tensor * llm_build_rwkv6_base::build_rwkv6_time_mix(llm_graph_input_rs * in
     const auto & layer = model.layers[il];
 
     bool is_qrwkv = layer.time_mix_first == nullptr;
+
+    const int64_t mix_count = 5;
+    GGML_ASSERT(token_elements <= INT64_MAX / mix_count &&
+                uint64_t(token_elements) <= SIZE_MAX / (mix_count * sizeof(float)));
+    GGML_ASSERT(state_elements <= INT64_MAX - token_elements &&
+                uint64_t(state_elements + token_elements) <= SIZE_MAX / sizeof(float));
+    const size_t token_bytes = size_t(token_elements) * sizeof(float);
 
     ggml_tensor * sx = ggml_sub(ctx0, x_prev, cur);
 
@@ -70,17 +85,17 @@ ggml_tensor * llm_build_rwkv6_base::build_rwkv6_time_mix(llm_graph_input_rs * in
         cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
         xxx = ggml_add(ctx0, ggml_mul(ctx0, ggml_add(ctx0, xxx, layer.time_mix_lerp_fused), sx), cur);
         xw  = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], 0);
-        xk  = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * sizeof(float));
-        xv  = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * 2 * sizeof(float));
-        xr  = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * 3 * sizeof(float));
-        xg  = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * 4 * sizeof(float));
+        xk  = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], token_bytes);
+        xv  = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], token_bytes * 2);
+        xr  = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], token_bytes * 3);
+        xg  = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], token_bytes * 4);
     } else {
         // for backward compatibility
         xw = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], 0);
-        xk = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * sizeof(float));
-        xv = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * 2 * sizeof(float));
-        xr = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * 3 * sizeof(float));
-        xg = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], n_embd * n_tokens * 4 * sizeof(float));
+        xk = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], token_bytes);
+        xv = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], token_bytes * 2);
+        xr = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], token_bytes * 3);
+        xg = ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], token_bytes * 4);
 
         xw = ggml_add(ctx0, ggml_mul(ctx0, ggml_add(ctx0, xw, layer.time_mix_lerp_w), sx), cur);
         xk = ggml_add(ctx0, ggml_mul(ctx0, ggml_add(ctx0, xk, layer.time_mix_lerp_k), sx), cur);
@@ -129,7 +144,13 @@ ggml_tensor * llm_build_rwkv6_base::build_rwkv6_time_mix(llm_graph_input_rs * in
         // k = k * (1 - w)
         k = ggml_sub(ctx0, k, ggml_mul(ctx0, k, w));
     }
-    ggml_tensor * wkv_state = build_rs(inp, mctx_cur->get_s_l(il), hparams.n_embd_s(), n_seqs);
+    ggml_tensor * state_cache = mctx_cur->get_s_l(il);
+    // The cache row must agree with the checked WKV state dimension. Use its
+    // actual row stride to select the destination sequence range.
+    GGML_ASSERT(state_cache->ne[0] == state_size && state_cache->ne[1] >= kv_head &&
+                n_seqs <= state_cache->ne[1] - kv_head);
+    GGML_ASSERT(state_cache->nb[1] > 0 && uint64_t(state_cache->ne[1]) <= SIZE_MAX / state_cache->nb[1]);
+    ggml_tensor * wkv_state = build_rs(inp, state_cache, int32_t(state_size), int32_t(n_seqs));
 
     ggml_tensor * wkv_output;
     if (is_qrwkv) {
@@ -137,13 +158,12 @@ ggml_tensor * llm_build_rwkv6_base::build_rwkv6_time_mix(llm_graph_input_rs * in
     } else {
         wkv_output = ggml_rwkv_wkv6(ctx0, k, v, r, layer.time_mix_first, w, wkv_state);
     }
-    cur       = ggml_view_1d(ctx0, wkv_output, n_embd * n_tokens, 0);
-    wkv_state = ggml_view_1d(ctx0, wkv_output, n_embd * head_size * n_seqs, n_embd * n_tokens * sizeof(float));
+    cur       = ggml_view_1d(ctx0, wkv_output, token_elements, 0);
+    wkv_state = ggml_view_1d(ctx0, wkv_output, state_elements, token_bytes);
 
     ggml_build_forward_expand(
         gf, ggml_cpy(ctx0, wkv_state,
-                     ggml_view_1d(ctx0, mctx_cur->get_s_l(il), hparams.n_embd_s() * n_seqs,
-                                  hparams.n_embd_s() * kv_head * ggml_element_size(mctx_cur->get_s_l(il)))));
+                     ggml_view_1d(ctx0, state_cache, state_elements, state_cache->nb[1] * kv_head)));
 
     if (!is_qrwkv) {
         // group norm with head_count groups
