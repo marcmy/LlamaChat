@@ -70,6 +70,17 @@ jobs:
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-quantize-fns|test-rope|test-kv-cache)$'
       - name: Run llama2.c checkpoint conversion regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-convert-llama2c-checkpoint$'
+      - name: Run Qwen GDN metadata and packed projection regression
+        run: |
+          cmake --build build --parallel 2 --target test-llama-archs
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-qwen-gdn-metadata        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-rwkv-graph$'
+      - name: Run CPU repack layout regression
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-repack$'
+      - name: Run model tensor split arithmetic regression
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-tensor-split$'
+      - name: Run host output and recurrent state arithmetic regression
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-output-arithmetic$'
+
       - name: Run RWKV graph view arithmetic regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-rwkv-graph$'
       - name: Run CPU repack layout regression
