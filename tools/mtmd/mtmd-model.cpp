@@ -1472,8 +1472,8 @@ struct mtmd_model_loader {
                         // NOTE: feature_layers loaded in common path as optional
                         get_arr_int(KEY_PROJ_SPATIAL_OFFSETS, hparams.proj_spatial_offsets);
                         if (hparams.feature_layers.size() != hparams.proj_spatial_offsets.size()) {
-                            throw std::runtime_error(mtmd_format("%s: feature_layers.size() %d != proj_spatial_offsets.size() %d",
-                                                                   hparams.feature_layers.size(), hparams.proj_spatial_offsets.size()));
+                            throw std::runtime_error(mtmd_format("%s: feature_layers.size() %zu != proj_spatial_offsets.size() %zu",
+                                                                   __func__, hparams.feature_layers.size(), hparams.proj_spatial_offsets.size()));
                         }
 
                         get_u32(KEY_PROJ_SAMPLE_QUERY_SIDE,  hparams.downsample_query_side);
@@ -4698,10 +4698,11 @@ struct mtmd_model_loader {
                     // image_newline lives at the top-level.
                     model.image_newline = get_tensor(TN_IMAGE_NEWLINE);
 
-                    // Load separate layerwise and spatial projector tensors
-                    const auto projector_count = hparams.feature_layers.size();
+                    // Load separate layerwise and spatial projector tensors.
+                    // get_arr_int() bounds feature_layers.size() to INT_MAX; the tensor name formats use %d.
+                    const int projector_count = static_cast<int>(hparams.feature_layers.size());
                     model.qf_proj_blocks.resize(projector_count);
-                    for (size_t bid = 0; bid < projector_count; ++bid) {
+                    for (int bid = 0; bid < projector_count; ++bid) {
                         auto & b = model.qf_proj_blocks[bid];
 
                         // non-layerwise tensors
