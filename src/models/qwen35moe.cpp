@@ -1,5 +1,5 @@
 #include "models.h"
-#include "qwen-gdn-layout.h"
+#include "gdn-layout.h"
 #include "llama-memory-recurrent.h"
 
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
@@ -29,7 +29,7 @@ void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
         }
     }
 
-    qwen_validate_gdn_layout(hparams, true, true);
+    validate_gdn_layout(hparams, true, true, "Qwen");
 
     switch (hparams.n_layer()) {
         case 40: type = LLM_TYPE_35B_A3B; break;

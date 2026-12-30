@@ -1,5 +1,5 @@
 #include "models.h"
-#include "qwen-gdn-layout.h"
+#include "gdn-layout.h"
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid-idx.h"
@@ -185,7 +185,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
 
     // Clef2 runs the same GDN graph without a recurrent cache, but still
     // uses n_embd_s() to size its zero-initialized state.
-    qwen_validate_gdn_layout(hparams, arch == LLM_ARCH_QWEN4EXP, true);
+    validate_gdn_layout(hparams, arch == LLM_ARCH_QWEN4EXP, true, "Qwen");
 
     switch (hparams.n_layer()) {
         case 40: type = LLM_TYPE_35B_A3B; break;

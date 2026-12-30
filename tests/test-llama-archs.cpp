@@ -1490,6 +1490,88 @@ static int test_qwen_gdn_metadata(size_t seed, float stdev) {
         }
         printf("Qwen GDN interval controls %s passed\n", llama_arch_name(arch));
     }
+    // Clover uses the same GDN convolution and cache geometry, but stores
+    // its QKV and gate projections separately and requires a mixed topology.
+    const llm_arch clover = LLM_ARCH_CLOVER_MOE;
+    auto clover_params = llama_model_default_params();
+    clover_params.no_alloc = true;
+    auto no_clover_tensor_data = [](ggml_tensor *, void *) { GGML_ABORT("metadata test must not allocate tensors"); };
+    auto clover_load_metadata = [&](gguf_context * data) {
+        std::vector<std::string> splits;
+        llama_model_loader loader(data, no_clover_tensor_data, nullptr, "", splits, nullptr,
+                clover_params.load_mode, clover_params.check_tensors, clover_params.no_alloc, clover_params.load_mtp, nullptr, nullptr);
+        llama_model_ptr model(llama_model_create(loader, clover_params));
+        model->load_hparams(loader);
+        return model;
+    };
+    const bad_dims clover_cases[] = {
+        {"wrapped-convolution", 1, 1431655766u, 1431655766u, 1431655766u, 2},
+        {"one-tap-wide-convolution", 1, 1431655766u, 1431655766u, 1431655766u, 1},
+        {"kernel-width-overflow", 1, 1, 1, 1, 2147483648u},
+        {"history-signed-width-overflow", 1, 1, 1, 1, uint32_t(INT32_MAX / 3 + 2)},
+        {"history-unsigned-width-overflow", 128, 2, 2, 256, 5592407},
+        {"state-signed-width-overflow", 32768, 3, 1, 98304, 2},
+        {"state-unsigned-width-overflow", 65536, 1, 1, 65536, 4},
+    };
+    auto clover_metadata = get_gguf_ctx(clover, true);
+    for (const auto & d : clover_cases) {
+        kv_writer ms(clover, clover_metadata.get());
+        ms.add_kv(LLM_KV_SSM_STATE_SIZE, d.state);
+        ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, d.rank);
+        ms.add_kv(LLM_KV_SSM_GROUP_COUNT, d.group);
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE, d.inner);
+        ms.add_kv(LLM_KV_SSM_CONV_KERNEL, d.conv);
+        try {
+            auto accepted = clover_load_metadata(clover_metadata.get());
+            fprintf(stderr, "Clover accepted malformed %s: history=%u state=%u\n",
+                    d.name, accepted->hparams.n_embd_r(), accepted->hparams.n_embd_s());
+            if (std::strcmp(d.name, "wrapped-convolution") == 0) {
+                // The signed physical check cannot identify a width that
+                // has already wrapped in the metadata's uint32_t helper.
+                llama_memory_recurrent memory(*accepted, true, GGML_TYPE_F32, GGML_TYPE_F32,
+                        false, 1, 1, 0, false, [](int32_t il) { return il == 0; });
+                fprintf(stderr, "Clover actual noalloc history=%" PRId64 ", required=%" PRIu64 "\n",
+                        memory.r_l[0]->ne[0], uint64_t(3)*d.inner);
+            }
+            ok = false;
+        } catch (const std::runtime_error & err) {
+            GGML_ASSERT(std::strstr(err.what(), "Clover gated delta net") != nullptr);
+            llama_model_ptr rejected(llama_model_init_from_user(clover_metadata.get(), no_clover_tensor_data, nullptr, clover_params));
+            GGML_ASSERT(!rejected);
+            printf("Clover rejected %s before tensor creation\n", d.name);
+        }
+    }
+    {
+        auto boundary = get_gguf_ctx(clover, true);
+        kv_writer ms(clover, boundary.get());
+        ms.add_kv(LLM_KV_SSM_STATE_SIZE, 1u);
+        ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, 1u);
+        ms.add_kv(LLM_KV_SSM_GROUP_COUNT, 1u);
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE, 1u);
+        ms.add_kv(LLM_KV_SSM_CONV_KERNEL, uint32_t(INT32_MAX / 3 + 1));
+        auto model = clover_load_metadata(boundary.get());
+        GGML_ASSERT(model->hparams.n_embd_r() == uint32_t(INT32_MAX / 3 * 3));
+        ms.add_kv(LLM_KV_SSM_CONV_KERNEL, 1u);
+        model = clover_load_metadata(boundary.get());
+        GGML_ASSERT(model->hparams.n_embd_r() == 0 && model->hparams.n_embd_s() == 1);
+    }
+    for (uint32_t rank : {2u, 4u}) {
+        auto normal = get_gguf_ctx(clover, true);
+        kv_writer ms(clover, normal.get());
+        ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, rank);
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE, rank*128);
+        auto [model, ctx] = get_model_and_ctx(normal.get(), nullptr, seed, stdev, {});
+        auto values = get_logits(model.get(), ctx.get(), {1, 2, 3, 4, 5});
+        GGML_ASSERT(!values.empty());
+        uint64_t hash = 1469598103934665603ull;
+        for (float x : values) {
+            GGML_ASSERT(std::isfinite(x));
+            uint32_t bits;
+            std::memcpy(&bits, &x, sizeof(bits));
+            hash = (hash ^ bits)*1099511628211ull;
+        }
+        printf("Clover GDN control rank=%u %zu %016" PRIx64 "\n", rank, values.size(), hash);
+    }
     return ok ? 0 : 1;
 }
 
@@ -2138,7 +2220,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
                         if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_GLM_LOOP ||
-                                 arch == LLM_ARCH_NEMOCHONK || (arch == LLM_ARCH_LFM2 && dc.devs.size() == 1 &&
+                                 arch == LLM_ARCH_NEMOCHONK || ((arch == LLM_ARCH_LFM2 || arch == LLM_ARCH_CLOVER_MOE) && dc.devs.size() == 1 &&
                                  ggml_backend_dev_type(dc.devs[0]) == GGML_BACKEND_DEVICE_TYPE_CPU)) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {
