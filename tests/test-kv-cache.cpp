@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <numeric>
 #include <string>
@@ -51,7 +53,40 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.layers.resize(n_layer);
 }
 
+static void test_relative_position_buckets() {
+    // T5 exact buckets, the logarithmic region, and saturation. Compare with
+    // the original formula where its floating-to-integer conversion is defined.
+    for (const bool bidirectional : {false, true}) {
+        const uint32_t max_count = bidirectional ? 511 : 255;
+        for (uint32_t count = 4; count <= max_count; ++count) {
+            const int n = bidirectional ? count / 2 : count;
+            const int exact = n / 2;
+            for (int delta = -512; delta <= 512; ++delta) {
+                const int distance = bidirectional ? std::abs(delta) : std::max(-delta, 0);
+                const int offset = bidirectional && delta > 0 ? n : 0;
+                int want = distance;
+                if (distance >= exact) {
+                    // Deliberately retain the legacy single-precision product
+                    // and final floorf for the independent compatibility oracle.
+                    const float legacy_product = logf(1.0 * distance / exact) * (n - exact);
+                    want = std::min(n - 1, (int) floorf(exact + legacy_product / log(128.0 / exact)));
+                }
+                GGML_ASSERT(llama_relative_position_bucket(delta + 512, 512, count, bidirectional) == offset + want);
+            }
+        }
+    }
+    const auto lo = std::numeric_limits<llama_pos>::min();
+    const auto hi = std::numeric_limits<llama_pos>::max();
+    GGML_ASSERT(llama_relative_position_bucket(-1, hi, 32, false) == 31);
+    GGML_ASSERT(llama_relative_position_bucket(lo, hi, 32, false) == 31);
+    GGML_ASSERT(llama_relative_position_bucket(hi, lo, 32, false) == 0);
+    GGML_ASSERT(llama_relative_position_bucket(lo, hi, 32, true) == 15);
+    GGML_ASSERT(llama_relative_position_bucket(hi, lo, 32, true) == 31);
+    GGML_ASSERT(llama_relative_position_bucket(hi, hi, 32, true) == 0);
+}
+
 int main() {
+    test_relative_position_buckets();
     for (int bit = 0; bit < 64; ++bit) {
         GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
         GGML_ASSERT(ctz64(UINT64_MAX << bit) == bit);

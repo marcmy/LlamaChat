@@ -200,6 +200,7 @@ static void usage(char ** argv) {
 #ifdef LLAMA_TEST_MODEL_METADATA
     LOG("  --qwen-gdn               Validate Qwen GDN metadata and run small CPU inference controls\n");
     LOG("  --dflash2-metadata       Validate DFlash2 selector lattice metadata\n");
+    LOG("  --t5-bucket-metadata     Validate T5 relative attention buckets\n");
 #endif
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
@@ -2485,6 +2486,99 @@ static bool add_rpc_devices(const std::string & endpoints) {
 }
 
 #ifdef LLAMA_TEST_MODEL_METADATA
+static int test_t5_bucket_metadata() {
+    struct test_case {
+        llm_arch arch;
+        uint32_t buckets;
+        uint32_t decoder_layers;
+        bool valid;
+    };
+    const test_case cases[] = {
+        {LLM_ARCH_T5, 0, 4, false},
+        {LLM_ARCH_T5, 3, 4, false},
+        {LLM_ARCH_T5, 4, 4, true},
+        {LLM_ARCH_T5, 32, 4, true},
+        {LLM_ARCH_T5, 255, 4, true},
+        {LLM_ARCH_T5, 256, 4, false},
+        {LLM_ARCH_T5, 511, 0, true},
+        {LLM_ARCH_T5, 512, 0, false},
+        {LLM_ARCH_T5ENCODER, 3, 0, false},
+        {LLM_ARCH_T5ENCODER, 32, 0, true},
+        {LLM_ARCH_T5ENCODER, 511, 0, true},
+        {LLM_ARCH_T5ENCODER, 512, 0, false},
+        {LLM_ARCH_T5ENCODER, UINT32_MAX, 0, false},
+    };
+    bool ok = true;
+    for (const auto & c : cases) {
+        auto common = get_gguf_ctx(c.arch, false);
+        gguf_context_ptr data(gguf_init_empty());
+        gguf_set_kv(data.get(), common.get());
+        kv_writer ms(c.arch, data.get());
+        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, c.buckets);
+        if (c.arch == LLM_ARCH_T5) {
+            ms.add_kv(LLM_KV_DECODER_BLOCK_COUNT, c.decoder_layers);
+        }
+
+        // Metadata-only file: no large tensors or allocations.
+        const auto close_file = [](FILE * f) { fclose(f); };
+        std::unique_ptr<FILE, decltype(close_file)> file(tmpfile(), close_file);
+        GGML_ASSERT(file && gguf_write_to_file_ptr(data.get(), file.get(), false));
+        std::rewind(file.get());
+        auto params = llama_model_default_params();
+        params.no_alloc = true;
+        params.load_mode = LLAMA_LOAD_MODE_NONE;
+        std::vector<std::string> splits;
+        bool accepted = false;
+        try {
+            llama_model_loader loader(nullptr, nullptr, nullptr, "", splits, file.get(),
+                    params.load_mode, params.check_tensors, params.no_alloc, params.load_mtp, nullptr, nullptr);
+            llama_model_ptr model(llama_model_create(loader, params));
+            model->load_hparams(loader);
+            accepted = true;
+            GGML_ASSERT(model->hparams.n_rel_attn_bkts == c.buckets);
+        } catch (const std::runtime_error & err) {
+            if (std::string(err.what()).find("invalid relative attention bucket count") == std::string::npos) {
+                fprintf(stderr, "unexpected metadata error: %s\n", err.what());
+                return 1;
+            }
+        }
+        const bool pass = accepted == c.valid;
+        printf("T5 relative bucket metadata count=%" PRIu32 " decoder=%" PRIu32 " accepted=%d expected=%d %s\n",
+                c.buckets, c.decoder_layers, accepted, c.valid, pass ? "OK" : "FAIL");
+        ok &= pass;
+    }
+    // Exercise the encoder-only architecture directly; the generic model
+    // comparison does not cover encoder-only embeddings.
+    auto data = get_gguf_ctx(LLM_ARCH_T5ENCODER, false);
+    auto model = get_model(data.get(), nullptr, 1, 0.1f, {}, LLAMA_SPLIT_MODE_LAYER, nullptr);
+    auto params = llama_context_default_params();
+    params.n_ctx = 0;
+    params.n_threads = params.n_threads_batch = 4;
+    params.embeddings = true;
+    params.pooling_type = LLAMA_POOLING_TYPE_NONE;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+    GGML_ASSERT(ctx);
+    const auto tokens = get_tokens(16, 128, 1);
+    common_batch batch(ctx.get());
+    for (int pos = 0; pos < int(tokens.size()); ++pos) {
+        batch.add(tokens[pos], pos, 0, true);
+    }
+    GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_ENCODE, batch.get()) == 0);
+    const size_t width = llama_model_n_embd(model.get());
+    bool nonzero = false;
+    for (int pos = 0; pos < int(tokens.size()); ++pos) {
+        const float * embd = llama_get_embeddings_ith(ctx.get(), pos);
+        GGML_ASSERT(embd);
+        for (size_t j = 0; j < width; ++j) {
+            GGML_ASSERT(std::isfinite(embd[j]));
+            nonzero |= embd[j] != 0.0f;
+        }
+    }
+    GGML_ASSERT(nonzero);
+    printf("T5 encoder-only: %zu finite embedding values OK\n", tokens.size() * width);
+    return ok ? 0 : 1;
+}
+
 static int test_dflash2_metadata() {
     const auto arch = LLM_ARCH_DFLASH;
     struct test_case {
@@ -2573,6 +2667,7 @@ int main(int argc, char ** argv) {
 #ifdef LLAMA_TEST_MODEL_METADATA
     bool qwen_gdn = false;
     bool dflash2_metadata = false;
+    bool t5_bucket_metadata = false;
 #endif
 
     int verbosity = LOG_LEVEL_ERROR;
@@ -2658,6 +2753,8 @@ int main(int argc, char ** argv) {
             qwen_gdn = true;
         } else if (strcmp(argv[i], "--dflash2-metadata") == 0) {
             dflash2_metadata = true;
+        } else if (strcmp(argv[i], "--t5-bucket-metadata") == 0) {
+            t5_bucket_metadata = true;
 #endif
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
@@ -2678,6 +2775,9 @@ int main(int argc, char ** argv) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
         }
 #ifdef LLAMA_TEST_MODEL_METADATA
+        if (t5_bucket_metadata) {
+            return test_t5_bucket_metadata();
+        }
         if (dflash2_metadata) {
             return test_dflash2_metadata();
         }
