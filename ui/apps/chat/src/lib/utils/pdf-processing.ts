@@ -8,13 +8,14 @@ import { MimeTypeApplication, MimeTypeImage } from '#lib/enums/index.ts';
 import { clampPdfDpi, pdfDpiToScale } from '#lib/utils/pdf-dpi.ts';
 import { browser } from '$app/env';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 
-let pdfjsModule: Promise<typeof import('pdfjs-dist')> | undefined;
+let pdfjsModule: Promise<typeof import('pdfjs-dist/legacy/build/pdf.mjs')> | undefined;
 
-// pdf.js and its worker are files of their own, so the app loads them only when it opens a PDF
-function loadPdfjs(): Promise<typeof import('pdfjs-dist')> {
-	pdfjsModule ??= import('pdfjs-dist').then((pdfjs) => {
+// Load PDF.js and its matching worker lazily. The upstream legacy build has the polyfills
+// needed by browsers without the latest Map methods (including our Chromium test target).
+function loadPdfjs(): Promise<typeof import('pdfjs-dist/legacy/build/pdf.mjs')> {
+	pdfjsModule ??= import('pdfjs-dist/legacy/build/pdf.mjs').then((pdfjs) => {
 		pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 		return pdfjs;
@@ -44,6 +45,24 @@ async function getFileAsBuffer(file: File): Promise<ArrayBuffer> {
 		};
 		reader.readAsArrayBuffer(file);
 	});
+}
+
+/**
+ * Keep each PDF's loading task alive only for the conversion. This releases the
+ * dedicated worker and document resources even if decoding or rendering fails.
+ */
+async function withPdfDocument<T>(
+	file: File,
+	convert: (pdf: PDFDocumentProxy) => Promise<T>
+): Promise<T> {
+	const [pdfjs, buffer] = await Promise.all([loadPdfjs(), getFileAsBuffer(file)]);
+	const task = pdfjs.getDocument({ data: buffer });
+
+	try {
+		return await convert(await task.promise);
+	} finally {
+		await task.destroy();
+	}
 }
 
 /** Draws one page to a canvas of its own and hands back the PNG it holds. */
@@ -97,10 +116,7 @@ export async function convertPdfToText(file: File): Promise<string> {
 	}
 
 	try {
-		const [pdfjs, buffer] = await Promise.all([loadPdfjs(), getFileAsBuffer(file)]);
-		const pdf = await pdfjs.getDocument({ data: buffer }).promise;
-
-		return await extractDocumentText(pdf);
+		return await withPdfDocument(file, extractDocumentText);
 	} catch (error) {
 		console.error('Error converting PDF to text:', error);
 
@@ -126,18 +142,16 @@ export async function convertPdfToImage(
 	}
 
 	try {
-		const [pdfjs, buffer] = await Promise.all([loadPdfjs(), getFileAsBuffer(file)]);
-		const doc = await pdfjs.getDocument({ data: buffer }).promise;
-		const pages: Promise<string>[] = [];
-		const scale = pdfDpiToScale(clampPdfDpi(dpi));
+		return await withPdfDocument(file, async (doc) => {
+			const scale = pdfDpiToScale(clampPdfDpi(dpi));
+			const pages = Array.from({ length: doc.numPages }, async (_, index) => {
+				const page = await doc.getPage(index + 1);
 
-		for (let i = 1; i <= doc.numPages; i++) {
-			const page = await doc.getPage(i);
+				return await renderPageToDataUrl(page, scale);
+			});
 
-			pages.push(renderPageToDataUrl(page, scale));
-		}
-
-		return await Promise.all(pages);
+			return await Promise.all(pages);
+		});
 	} catch (error) {
 		console.error('Error converting PDF to images:', error);
 
@@ -176,23 +190,22 @@ export async function convertPdfToTextAndThumbnail(
 	}
 
 	try {
-		const [pdfjs, buffer] = await Promise.all([loadPdfjs(), getFileAsBuffer(file)]);
-		const pdf = await pdfjs.getDocument({ data: buffer }).promise;
+		return await withPdfDocument(file, async (pdf) => {
+			let thumbnail: string | undefined;
 
-		let thumbnail: string | undefined;
+			// the page before the text: hundreds of pages of words should not hold up the thumbnail
+			try {
+				thumbnail = await renderPageToDataUrl(
+					await pdf.getPage(1),
+					pdfDpiToScale(clampPdfDpi(thumbnailDpi))
+				);
+			} catch (drawError) {
+				// a page that will not draw leaves the chip a plain file, text and all
+				console.warn('Failed to draw the first PDF page:', drawError);
+			}
 
-		// the page before the text: hundreds of pages of words should not hold up the thumbnail
-		try {
-			thumbnail = await renderPageToDataUrl(
-				await pdf.getPage(1),
-				pdfDpiToScale(clampPdfDpi(thumbnailDpi))
-			);
-		} catch (drawError) {
-			// a page that will not draw leaves the chip a plain file, text and all
-			console.warn('Failed to draw the first PDF page:', drawError);
-		}
-
-		return { pageCount: pdf.numPages, textContent: await extractDocumentText(pdf), thumbnail };
+			return { pageCount: pdf.numPages, textContent: await extractDocumentText(pdf), thumbnail };
+		});
 	} catch (error) {
 		console.error('Error converting PDF to text and thumbnail:', error);
 

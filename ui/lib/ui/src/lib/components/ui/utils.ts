@@ -1,6 +1,6 @@
 import { type ClassValue, clsx } from 'clsx';
 import { extendTailwindMerge } from 'tailwind-merge';
-import { createTV } from 'tailwind-variants';
+import { createTV } from 'tailwind-variants/config';
 
 // the type, motion, icon and height roles from src/lib/styles/tokens/semantic.css, so text-label is merged as a
 // font size and ease-sheet as an easing rather than dropped or kept twice

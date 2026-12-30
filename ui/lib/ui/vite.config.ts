@@ -32,6 +32,8 @@ export default defineConfig({
   },
   plugins: lazyPlugins(() => [
     tailwindcss(),
+    // MDsveX 1 is a Vite plugin, compiled ahead of SvelteKit.
+    mdsvex({ extensions: [".svx"] }),
     sveltekit({
       compilerOptions: {
         // Force runes mode for the project, except for libraries. Can be removed in svelte 6.
@@ -60,7 +62,7 @@ export default defineConfig({
       },
       // Storybook's content pages are Markdown with Svelte in them (.svx), as in ui/apps/chat
       extensions: [".svelte", ".svx"],
-      preprocess: [vitePreprocess(), mdsvex()],
+      preprocess: vitePreprocess(),
     }),
   ]),
   test: {
