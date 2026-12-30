@@ -1202,7 +1202,7 @@ static int test_qwen_gdn_metadata(size_t seed, float stdev) {
         {"zero-value-heads", 128, 0, 2, 256, 4},
     };
     bool ok = true;
-    for (llm_arch arch : {LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP}) {
+    for (llm_arch arch : {LLM_ARCH_QWEN3NEXT, LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP}) {
         auto metadata = get_gguf_ctx(arch, arch != LLM_ARCH_QWEN35);
         auto params = llama_model_default_params();
         params.no_alloc = true;
@@ -1266,6 +1266,79 @@ static int test_qwen_gdn_metadata(size_t seed, float stdev) {
                         llama_arch_name(arch), rank, layout, values.size(), hash);
             };
             report("separate", logits);
+
+            if (arch == LLM_ARCH_QWEN3NEXT) {
+                // Its legacy QKVZ projection is interleaved by key group,
+                // unlike the directly concatenated Qwen 3.5 projection.
+                ctx.reset();
+                ggml_context_ptr legacy(ggml_init({model->hparams.n_layer()*ggml_tensor_overhead(), nullptr, true}));
+                GGML_ASSERT(legacy);
+                struct projections {
+                    ggml_tensor * dst;
+                    ggml_tensor * qkv;
+                    ggml_tensor * z;
+                    ggml_tensor * original_ssm;
+                    llama_layer * layer;
+                };
+                std::vector<projections> weights;
+                for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+                    if (!model->hparams.is_recr(il)) {
+                        continue;
+                    }
+                    auto & layer = model->layers[il];
+                    GGML_ASSERT(layer.wqkv && layer.wqkv_gate);
+                    auto * qkv = layer.wqkv;
+                    auto * z = layer.wqkv_gate;
+                    GGML_ASSERT(ggml_is_contiguous(qkv) && ggml_is_contiguous(z));
+                    GGML_ASSERT(qkv->type == z->type && qkv->ne[0] == z->ne[0]);
+                    auto * dst = ggml_new_tensor_2d(legacy.get(), qkv->type, qkv->ne[0], qkv->ne[1] + z->ne[1]);
+                    ggml_format_name(dst, "test_qwen3next_legacy_%u", il);
+                    weights.push_back({dst, qkv, z, layer.ssm_in, &layer});
+                }
+                GGML_ASSERT(!weights.empty());
+                ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(legacy.get(), ggml_backend_cpu_buffer_type()));
+                GGML_ASSERT(buffer);
+                ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                const size_t groups = model->hparams.ssm_n_group;
+                const size_t key = model->hparams.ssm_d_state;
+                const size_t value = model->hparams.ssm_d_inner / groups;
+                for (auto & w : weights) {
+                    const size_t row = w.dst->nb[1];
+                    GGML_ASSERT(w.qkv->nb[1] == row && w.z->nb[1] == row);
+                    size_t offset = 0;
+                    auto copy_rows = [&](const ggml_tensor * src, size_t first, size_t count) {
+                        std::vector<uint8_t> bytes(count * row);
+                        ggml_backend_tensor_get(src, bytes.data(), first * row, bytes.size());
+                        ggml_backend_tensor_set(w.dst, bytes.data(), offset, bytes.size());
+                        offset += bytes.size();
+                    };
+                    for (size_t group = 0; group < groups; ++group) {
+                        copy_rows(w.qkv, group * key, key);
+                        copy_rows(w.qkv, (groups + group) * key, key);
+                        copy_rows(w.qkv, 2 * groups * key + group * value, value);
+                        copy_rows(w.z, group * value, value);
+                    }
+                    GGML_ASSERT(offset == ggml_nbytes(w.dst));
+                    w.layer->ssm_in = w.dst;
+                    w.layer->wqkv = nullptr; // select the legacy graph
+                    w.layer->wqkv_gate = nullptr;
+                }
+                auto cparams = llama_context_default_params();
+                cparams.n_threads = cparams.n_threads_batch = 4;
+                cparams.n_ubatch = 64;
+                ctx.reset(llama_init_from_model(model.get(), cparams));
+                GGML_ASSERT(ctx);
+                auto legacy_logits = get_logits(model.get(), ctx.get(), {1, 2, 3, 4, 5});
+                GGML_ASSERT(nmse(logits, legacy_logits) <= 1e-6);
+                report("legacy-interleaved", legacy_logits);
+                ctx.reset();
+                for (auto & w : weights) {
+                    w.layer->ssm_in = w.original_ssm;
+                    w.layer->wqkv = w.qkv;
+                    w.layer->wqkv_gate = w.z;
+                }
+                continue;
+            }
 
             // The synthetic GGUF loader uses separate weights; construct the
             // exact packed [QKV|Z] weight from these same CPU tensors, then
@@ -1347,6 +1420,73 @@ static int test_qwen_gdn_metadata(size_t seed, float stdev) {
             }
             ok = false;
         }
+        if (arch == LLM_ARCH_QWEN4EXP) {
+            continue; // its fixture requires a recurrent PLE layer; it already validates the interval
+        }
+        // Only the interval fallback uses modulo. An explicit recurrent
+        // array must continue to take precedence, even with an unused zero interval.
+        auto interval = get_gguf_ctx(arch, arch != LLM_ARCH_QWEN35);
+        kv_writer iv(arch, interval.get());
+        const std::string recurrent_key = llama_arch_kv_name(arch, LLM_KV_ATTENTION_RECURRENT_LAYERS);
+        gguf_remove_key(interval.get(), recurrent_key.c_str());
+        iv.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, 0u);
+        bool rejected_interval = false;
+        try {
+            auto model = load_metadata(interval.get());
+            (void) model;
+        } catch (const std::runtime_error & err) {
+            GGML_ASSERT(std::string(err.what()).find("full_attention_interval") != std::string::npos);
+            rejected_interval = true;
+        }
+        GGML_ASSERT(rejected_interval);
+        llama_model_ptr rejected(llama_model_init_from_user(interval.get(), no_tensor_data, nullptr, params));
+        GGML_ASSERT(!rejected);
+        iv.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, 1u);
+        auto dense = load_metadata(interval.get());
+        GGML_ASSERT(!dense->hparams.is_recr(0));
+        gguf_remove_key(interval.get(), llama_arch_kv_name(arch, LLM_KV_FULL_ATTENTION_INTERVAL).c_str());
+        auto fallback = load_metadata(interval.get());
+        GGML_ASSERT(fallback->hparams.is_recr(0));
+        iv.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, 0u);
+        std::vector<uint32_t> explicit_pattern(fallback->hparams.n_layer_all, 0);
+        explicit_pattern[0] = 1;
+        iv.add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS, explicit_pattern);
+        auto explicit_model = load_metadata(interval.get());
+        GGML_ASSERT(explicit_model->hparams.is_recr(0));
+        if (arch == LLM_ARCH_QWEN3NEXT) {
+            // Dense-only models never consume recurrent fields. Reaching
+            // tensor creation with huge unused metadata must not perform
+            // signed recurrent projection multiplications or allocate weights.
+            auto dense_metadata = get_gguf_ctx(arch, true);
+            kv_writer dm(arch, dense_metadata.get());
+            dm.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, 1u);
+            dm.add_kv(LLM_KV_SSM_STATE_SIZE, UINT32_MAX);
+            dm.add_kv(LLM_KV_SSM_TIME_STEP_RANK, UINT32_MAX);
+            dm.add_kv(LLM_KV_SSM_GROUP_COUNT, UINT32_MAX);
+            llama_model_ptr dense_noalloc(llama_model_init_from_user(dense_metadata.get(), no_tensor_data, nullptr, params));
+            GGML_ASSERT(dense_noalloc && !dense_noalloc->hparams.is_recr(0));
+
+            // An explicitly recurrent draft layer must not circumvent the
+            // trunk-only layout guard; the NextN graph uses dense attention.
+            iv.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, 1u);
+            explicit_pattern[0] = 0;
+            explicit_pattern.back() = 1;
+            iv.add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS, explicit_pattern);
+            bool rejected_draft = false;
+            try {
+                auto model = load_metadata(interval.get());
+                (void) model;
+            } catch (const std::runtime_error & err) {
+                GGML_ASSERT(std::string(err.what()).find("NextN layers must use full attention") != std::string::npos);
+                rejected_draft = true;
+            }
+            GGML_ASSERT(rejected_draft);
+            explicit_pattern.back() = 0;
+            iv.add_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS, explicit_pattern);
+            auto dense_draft = load_metadata(interval.get());
+            GGML_ASSERT(!dense_draft->hparams.is_recr(dense_draft->hparams.n_layer_all - 1));
+        }
+        printf("Qwen GDN interval controls %s passed\n", llama_arch_name(arch));
     }
     return ok ? 0 : 1;
 }
