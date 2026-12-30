@@ -73,5 +73,8 @@ export function llamaUiPaths(nodeModules) {
 	// the icons sit behind lucide's package exports, which a path mapping does not read
 	paths['@lucide/svelte/icons/*'] = [`${nodeModules}/@lucide/svelte/dist/icons/*`];
 
+	// Like Lucide's icons, the v4 config entry is only exposed through package exports.
+	paths['tailwind-variants/config'] = [`${nodeModules}/tailwind-variants/dist/config-entry.d.ts`];
+
 	return paths;
 }

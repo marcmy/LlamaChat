@@ -45,6 +45,7 @@
 			"tailwind-merge/*": ["./node_modules/tailwind-merge/*"],
 			"tailwind-variants": ["./node_modules/tailwind-variants"],
 			"tailwind-variants/*": ["./node_modules/tailwind-variants/*"],
+			"tailwind-variants/config": ["./node_modules/tailwind-variants/dist/config-entry.d.ts"],
 			"tailwindcss": ["./node_modules/tailwindcss"],
 			"tailwindcss/*": ["./node_modules/tailwindcss/*"],
 			"tw-animate-css": ["./node_modules/tw-animate-css"],
