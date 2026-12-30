@@ -1488,6 +1488,49 @@ MAKE_TEST(test_audio_preprocessor_threads) {
     }
 }
 
+MAKE_TEST(test_audio_nonfinite_mel) {
+    mtmd_model model = {};
+    model.hparams.n_mel_bins = 80;
+    model.hparams.audio_sample_rate = 16000;
+    mtmd_audio_preprocessor_chatterbox_ref preproc(&model, true);
+    preproc.initialize();
+
+    // A finite, non-silent reference; over-unity values are not silently clipped.
+    std::vector<float> pcm(16000);
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        pcm[i] = 2.0f * std::sin(0.15f * float(i));
+    }
+    std::vector<mtmd_audio_mel> out;
+    if (t.assert_true("valid reference accepted", preproc.process(pcm.data(), pcm.size(), out, false))) {
+        t.assert_equal("five reference features", size_t(5), out.size());
+        for (const auto & entry : out) {
+            t.assert_true("reference features finite",
+                          std::all_of(entry.data.begin(), entry.data.end(), [](float v) { return std::isfinite(v); }));
+        }
+    }
+
+    for (float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), 1e20f}) {
+        auto invalid = pcm;
+        invalid[invalid.size()/2] = bad;
+        t.assert_true("invalid reference rejected", !preproc.process(invalid.data(), invalid.size(), out, false));
+    }
+
+    mtmd_audio_cache cache;
+    cache.fill_sin_cos_table(400);
+    cache.fill_hann_window(400, true);
+    cache.fill_mel_filterbank_matrix(80, 400, 16000);
+    std::vector<float> frame(80);
+    t.assert_true("valid stream frame accepted", mtmd_audio_log_mel_frame(cache, pcm.data(), 400, 80, frame.data()));
+    t.assert_true("valid stream frame finite", std::all_of(frame.begin(), frame.end(), [](float v) { return std::isfinite(v); }));
+    for (float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), 1e20f}) {
+        auto invalid = pcm;
+        invalid[200] = bad;
+        const auto before = frame;
+        t.assert_true("invalid stream frame rejected", !mtmd_audio_log_mel_frame(cache, invalid.data(), 400, 80, frame.data()));
+        t.assert_true("output not modified on invalid spectrum", frame == before);
+    }
+}
+
 MAKE_TEST(test_audio_log_mel_precision) {
     const int n_mel    = 80;
     const int n_fft    = 400;
