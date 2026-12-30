@@ -1,4 +1,5 @@
 #include "models.h"
+#include "qwen-gdn-layout.h"
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid-idx.h"
@@ -182,6 +183,10 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         }
     }
 
+    // Clef2 runs the same GDN graph without a recurrent cache, but still
+    // uses n_embd_s() to size its zero-initialized state.
+    qwen_validate_gdn_layout(hparams, arch == LLM_ARCH_QWEN4EXP, true);
+
     switch (hparams.n_layer()) {
         case 40: type = LLM_TYPE_35B_A3B; break;
         case 48: type = LLM_TYPE_A3B; break;
@@ -248,14 +253,6 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / std::max<int64_t>(n_expert_used, 1);
         const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
 
-        const int64_t head_k_dim = hparams.ssm_d_state;
-        const int64_t head_v_dim = hparams.ssm_d_state;
-        const int64_t n_k_heads  = hparams.ssm_n_group;
-        const int64_t n_v_heads  = hparams.ssm_dt_rank;
-        const int64_t key_dim    = head_k_dim * n_k_heads;
-        const int64_t value_dim  = head_v_dim * n_v_heads;
-        const int64_t conv_dim   = key_dim * 2 + value_dim;
-
         // matmuls that read the same input: try the merged [a | b] weight the converter writes, else the separate ones
         auto create_merged = [&](llm_tensor t_merged, llm_tensor t_a, llm_tensor t_b, int64_t n_in, int64_t n_a, int64_t n_b,
                 ggml_tensor *& merged, ggml_tensor *& a, ggml_tensor *& b) {
@@ -297,6 +294,14 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             layer.index_q_norm = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", il), { idx_dim }, flags);
             layer.index_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", il), { idx_dim }, flags);
         } else {
+            const int64_t head_k_dim = hparams.ssm_d_state;
+            const int64_t head_v_dim = hparams.ssm_d_state;
+            const int64_t n_k_heads  = hparams.ssm_n_group;
+            const int64_t n_v_heads  = hparams.ssm_dt_rank;
+            const int64_t key_dim    = head_k_dim * n_k_heads;
+            const int64_t value_dim  = head_v_dim * n_v_heads;
+            const int64_t conv_dim   = key_dim * 2 + value_dim;
+
             create_merged(LLM_TENSOR_ATTN_QKV_GATE, LLM_TENSOR_ATTN_QKV, LLM_TENSOR_ATTN_GATE, n_embd, key_dim * 2 + value_dim, value_dim,
                     layer.wqkv_z, layer.wqkv, layer.wqkv_gate);
             layer.ssm_conv1d = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "weight", il), { hparams.ssm_d_conv, conv_dim }, flags);
@@ -744,7 +749,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
         ggml_tensor * qkvz = build_lora_mm(model.layers[il].wqkv_z, input);
         cb(qkvz, "linear_attn_qkvz", il);
 
-        const int64_t n_z   = hparams.ssm_d_state * hparams.ssm_dt_rank;
+        const int64_t n_z   = hparams.ssm_d_inner; // validated value projection width
         const int64_t n_qkv = qkvz->ne[0] - n_z;
 
         ggml_tensor * qkv_mixed = ggml_view_3d(ctx0, qkvz, n_qkv, n_seq_tokens, n_seqs, qkvz->nb[1], qkvz->nb[1] * n_seq_tokens, 0);

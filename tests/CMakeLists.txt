@@ -240,6 +240,11 @@ endif()
 
 llama_build(test-llama-archs.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+    if (NOT GGML_BACKEND_DL)
+        target_compile_definitions(test-llama-archs PRIVATE LLAMA_TEST_QWEN_GDN_METADATA)
+        llama_test(test-llama-archs NAME test-qwen-gdn-metadata LABEL "main behavior backend"
+            ARGS --qwen-gdn -s 1)
+    endif()
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
     file(MAKE_DIRECTORY "${FP8_MODEL_DIR}")
