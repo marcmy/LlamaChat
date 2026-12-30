@@ -13,6 +13,7 @@ on:
       - "examples/embedding/**"
       - "examples/retrieval/**"
       - "examples/embedding-output-layout.h"
+      - "examples/lookahead/**"
       - "ggml/**"
       - "include/**"
       - "src/**"
@@ -29,6 +30,7 @@ on:
       - "examples/embedding/**"
       - "examples/retrieval/**"
       - "examples/embedding-output-layout.h"
+      - "examples/lookahead/**"
       - "ggml/**"
       - "include/**"
       - "src/**"
@@ -106,6 +108,17 @@ jobs:
         run: |
           cmake --build build --parallel 2 --target llama-embedding llama-retrieval test-example-embedding-layout
           ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-example-embedding-layout$'
+      - name: Build lookahead example and verify n-gram ring layout
+        run: |
+          cmake --build build --parallel 2 --target llama-lookahead test-lookahead-ngram-layout
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-lookahead-ngram-layout$'
+          build/bin/test-lookahead-ngram-layout "$RUNNER_TEMP/lookahead-small.gguf"
+          test -s "$RUNNER_TEMP/lookahead-small.gguf"
+          timeout 30s build/bin/llama-lookahead -m "$RUNNER_TEMP/lookahead-small.gguf" \
+            -ngl 0 -t 2 -c 512 -b 512 --temp 0 -s 1 -n 6 -p '<s>[STREAMING_PAD]' \
+            > "$RUNNER_TEMP/lookahead-small.log" 2>&1 || { cat "$RUNNER_TEMP/lookahead-small.log"; exit 1; }
+          grep -F 'n_predict = 7' "$RUNNER_TEMP/lookahead-small.log"
+          echo "64-token-vocabulary lookahead CLI generated successfully"
       - name: Run CPU repack layout regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-repack$'
       - name: Run model tensor split arithmetic regression
