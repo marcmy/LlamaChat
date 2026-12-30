@@ -315,10 +315,11 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     cb(output, "attn_output", il);
     cb(new_state, "new_state", il);
 
+    // Use the cache tensor's byte stride, not a 32-bit product of cell and row width.
     ggml_build_forward_expand(gf,
             ggml_cpy(ctx0, new_state,
                 ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
-                    kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+                    kv_head * ssm_states_all->nb[1])));
 
     return output;
 }

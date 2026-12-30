@@ -199,6 +199,103 @@ static void test_graph(bool version7, bool fused, bool qrwkv, uint32_t n_embd, u
     }
 }
 
+// Construct the actual delta-net store graph. Large cases use metadata only;
+// the small case also executes on CPU and checks neighboring cache cells.
+static void test_delta_net_store(uint32_t dim, uint32_t heads, uint32_t cache_head, bool compute) {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN35, llama_model_default_params()));
+    auto & hp = model->hparams;
+    hp = {};
+    hp.n_layer_all = 1;
+    hp.n_embd = dim;
+    hp.ssm_d_state = dim;
+    hp.ssm_dt_rank = heads;
+    hp.ssm_n_group = heads;
+    hp.ssm_d_inner = dim * heads;
+    hp.ssm_d_conv = 2;
+    hp.is_recr_impl[0] = true;
+    model->layers.resize(1);
+
+    constexpr uint32_t n_seqs = 2;
+    llama_ubatch ubatch = {};
+    ubatch.n_seq_tokens = 1;
+    ubatch.n_seqs = ubatch.n_seqs_unq = n_seqs;
+    ubatch.n_tokens = n_seqs;
+    llama_memory_recurrent mem(*model, !compute, GGML_TYPE_F32, GGML_TYPE_F32, false,
+                               cache_head + n_seqs + 1, cache_head + n_seqs + 1, 0, false, nullptr);
+    mem.head = cache_head;
+    mem.n = n_seqs;
+    llama_memory_recurrent_context mctx(&mem, {ubatch});
+    llama_adapter_loras loras;
+    llm_graph_result result(1024);
+    llm_graph_params params = {};
+    params.model = model.get();
+    params.ubatch = ubatch;
+    params.mctx = &mctx;
+    params.loras = &loras;
+    params.res = &result;
+
+    llm_build_delta_net_base builder(params);
+    auto * ctx = result.get_ctx();
+    auto * cache = mctx.get_s_l(0);
+    auto * inp = builder.build_rs_inp();
+    auto * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dim, heads, 1, n_seqs);
+    auto * k = ggml_dup_tensor(ctx, q);
+    auto * v = ggml_dup_tensor(ctx, q);
+    auto * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, heads, 1, n_seqs);
+    auto * b = ggml_dup_tensor(ctx, g);
+    auto * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dim, dim, heads, n_seqs);
+    auto * out = builder.build_recurrent_attn(inp, cache, q, k, v, g, b, state, 0);
+    ggml_build_forward_expand(result.get_gf(), out);
+
+    const size_t expected = size_t(cache_head) * cache->nb[1];
+    size_t found = 0;
+    for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->op == GGML_OP_VIEW && t->src[0] == cache) {
+            ++found;
+            // This must identify the actual destination, not merely fit in the backing tensor.
+            GGML_ASSERT(t->view_offs == expected);
+            GGML_ASSERT(t->ne[0] == cache->ne[0] && t->ne[1] == n_seqs);
+        }
+    }
+    GGML_ASSERT(found == 1);
+    std::printf("delta-net cache store offset: %zu bytes, passed\n", expected);
+
+    if (compute) {
+        ggml_backend_ptr backend(ggml_backend_cpu_init());
+        ggml_backend_cpu_set_n_threads(backend.get(), 1);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx, backend.get()));
+        GGML_ASSERT(buffer);
+        for (auto * t : {q, k, v, g, b, state}) {
+            std::vector<float> data(ggml_nelements(t));
+            for (size_t i = 0; i < data.size(); ++i) {
+                data[i] = t == g ? -0.1f : 0.01f * (int(i % 13) - 6);
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+        GGML_ASSERT(ggml_backend_graph_compute(backend.get(), result.get_gf()) == GGML_STATUS_SUCCESS);
+        std::vector<float> values(ggml_nelements(out));
+        ggml_backend_tensor_get(out, values.data(), 0, ggml_nbytes(out));
+        std::vector<float> states(size_t(cache->ne[0]) * n_seqs);
+        ggml_backend_tensor_get(cache, states.data(), expected, states.size() * sizeof(float));
+        std::vector<float> neighbor(cache->ne[0]);
+        for (uint32_t cell : {cache_head - 1, cache_head + n_seqs}) {
+            ggml_backend_tensor_get(cache, neighbor.data(), size_t(cell)*cache->nb[1], cache->nb[1]);
+            GGML_ASSERT(std::all_of(neighbor.begin(), neighbor.end(), [](float x) { return x == 0.0f; }));
+        }
+        uint64_t checksum = 0;
+        for (const auto & data : {values, states}) {
+            GGML_ASSERT(std::all_of(data.begin(), data.end(), [](float x) { return std::isfinite(x); }));
+            GGML_ASSERT(std::any_of(data.begin(), data.end(), [](float x) { return x != 0.0f; }));
+            for (float value : data) {
+                uint32_t bits;
+                std::memcpy(&bits, &value, sizeof(bits));
+                checksum = checksum * 31 + bits;
+            }
+        }
+        std::printf("delta-net CPU output and state checksum: %016" PRIx64 "\n", checksum);
+    }
+}
+
 int main() {
     llama_backend_init();
     for (bool version7 : {false, true}) {
@@ -216,6 +313,12 @@ int main() {
                 }
             }
         }
+    }
+    test_delta_net_store(64, 2, 2, true);
+    if (sizeof(size_t) >= 8) {
+        test_delta_net_store(4096, 16, 15, false);
+        test_delta_net_store(4096, 16, 16, false);
+        test_delta_net_store(4096, 16, 17, false);
     }
     llama_backend_free();
 }
