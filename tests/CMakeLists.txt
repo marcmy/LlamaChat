@@ -170,6 +170,7 @@ if (LLAMA_LLGUIDANCE)
 endif ()
 
 llama_build_and_test(test-embedding-math.cpp LABEL behavior)
+llama_build_and_test(test-example-embedding-layout.cpp LABEL behavior)
 
 # llama_context state tests: KV and recurrent state save, load, copy, rollback
 set(LLAMA_CONTEXT_TEST_SRC

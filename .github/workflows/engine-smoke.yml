@@ -10,6 +10,9 @@ on:
       - "cmake/**"
       - "common/**"
       - "examples/convert-llama2c-to-ggml/**"
+      - "examples/embedding/**"
+      - "examples/retrieval/**"
+      - "examples/embedding-output-layout.h"
       - "ggml/**"
       - "include/**"
       - "src/**"
@@ -23,6 +26,9 @@ on:
       - "cmake/**"
       - "common/**"
       - "examples/convert-llama2c-to-ggml/**"
+      - "examples/embedding/**"
+      - "examples/retrieval/**"
+      - "examples/embedding-output-layout.h"
       - "ggml/**"
       - "include/**"
       - "src/**"
@@ -96,6 +102,10 @@ jobs:
           ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-embedding-math$'
           build/bin/test-embedding-math --require-gradual-underflow | tee build/embedding-math-results.log
           grep -Fx 'Running true-subnormal embedding cases (gradual underflow supported)' build/embedding-math-results.log
+      - name: Build embedding and retrieval examples and verify output layout
+        run: |
+          cmake --build build --parallel 2 --target llama-embedding llama-retrieval test-example-embedding-layout
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-example-embedding-layout$'
       - name: Run CPU repack layout regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-repack$'
       - name: Run model tensor split arithmetic regression
