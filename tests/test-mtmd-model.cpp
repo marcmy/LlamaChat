@@ -8,6 +8,7 @@
 #include "mtmd-helper.h"
 #include "mtmd-impl.h"
 #include "mtmd-subcontext.h"
+#include "debug/mtmd-debug.h"
 
 #include <cinttypes>
 #include <cstdarg>
@@ -5398,7 +5399,78 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+        if (proj == PROJECTOR_TYPE_ULTRAVOX) {
+            mtmd_context_params debug_params = mtmd_context_params_default();
+            debug_params.use_gpu = false;
+            mtmd::context_ptr debug_ctx(mtmd_init_from_file(fname.c_str(), text_model.get(), debug_params));
+            if (!debug_ctx) {
+                ok = false;
+            } else {
+                std::string logs;
+                mtmd_log_set([](ggml_log_level, const char * msg, void * data) {
+                    *static_cast<std::string *>(data) += msg;
+                }, &logs);
+                std::vector<float> samples(64);
+                for (size_t i = 0; i < samples.size(); ++i) {
+                    samples[i] = float(i) / 64.0f;
+                }
+                mtmd_debug_encode_audio(debug_ctx.get(), samples);
+                if (logs.find("=== MTMD_DEBUG_EMBEDDINGS ===") == std::string::npos) {
+                    printf("    CPU: debug audio control did not produce embeddings\n");
+                    ok = false;
+                }
+                printf("    CPU debug audio control: %s\n", logs.c_str());
+                logs.clear();
+                mtmd_debug_encode_audio(debug_ctx.get(), {});
+                mtmd_log_set(quiet_log, nullptr);
+                if (logs.find("invalid debug audio dimensions") == std::string::npos) {
+                    printf("    CPU: expected empty debug audio rejection\n");
+                    ok = false;
+                }
+            }
+        }
         if (proj == PROJECTOR_TYPE_MLP) {
+            size_t count = 0;
+            // Exact arithmetic boundaries without allocating any payloads.
+            if (!mtmd_debug_checked_elements(46341, 46341, SIZE_MAX, count) ||
+                    count != 2147488281ULL ||
+                    mtmd_debug_checked_elements(46341, 46341, INT32_MAX, count) ||
+                    mtmd_debug_checked_elements(SIZE_MAX, 2, SIZE_MAX, count) ||
+                    mtmd_debug_checked_elements(0, 3, SIZE_MAX, count) ||
+                    !mtmd_debug_checked_elements(64, 192, SIZE_MAX, count) || count != 64 * 192) {
+                printf("    CPU: debug element arithmetic mismatch\n");
+                ok = false;
+            }
+            mtmd_context_params debug_params = mtmd_context_params_default();
+            debug_params.use_gpu = false;
+            mtmd::context_ptr debug_ctx(mtmd_init_from_file(fname.c_str(), text_model.get(), debug_params));
+            if (!debug_ctx) {
+                ok = false;
+            } else {
+                std::string logs;
+                mtmd_log_set([](ggml_log_level, const char * msg, void * data) {
+                    *static_cast<std::string *>(data) += msg;
+                }, &logs);
+                mtmd_debug_encode_image(debug_ctx.get(), std::vector<std::vector<float>>(64, std::vector<float>(64 * 3, 0.5f)));
+                if (logs.find("=== MTMD_DEBUG_EMBEDDINGS ===") == std::string::npos) {
+                    printf("    CPU: debug image control did not produce embeddings\n");
+                    ok = false;
+                }
+                printf("    CPU debug control: %s\n", logs.c_str());
+                logs.clear();
+                // Empty rows require only a small outer vector, not an image allocation.
+                bool threw = false;
+                try {
+                    mtmd_debug_encode_image(debug_ctx.get(), std::vector<std::vector<float>>(46341));
+                } catch (const std::exception &) {
+                    threw = true;
+                }
+                mtmd_log_set(quiet_log, nullptr);
+                if (threw || logs.find("invalid square RGB image") == std::string::npos) {
+                    printf("    CPU: expected debug input rejection before allocation\n");
+                    ok = false;
+                }
+            }
             std::filesystem::resize_file(fname, std::filesystem::file_size(fname) - GGUF_DEFAULT_ALIGNMENT);
             mtmd_context_params params = mtmd_context_params_default();
             params.use_gpu = false;

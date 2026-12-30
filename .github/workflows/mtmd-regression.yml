@@ -75,3 +75,15 @@ jobs:
           set -o pipefail
           timeout 120s build-mtmd/bin/test-mtmd-model -p '^youtuvl$' -v | tee build-mtmd/youtuvl-results.log
           grep -Fx '1 OK, 0 FAIL, 0 TODO, 0 not covered' build-mtmd/youtuvl-results.log
+      - name: Run MLP debug input and output arithmetic regression
+        shell: bash
+        run: |
+          set -o pipefail
+          timeout 120s build-mtmd/bin/test-mtmd-model -p '^mlp$' -v | tee build-mtmd/mlp-debug-results.log
+          grep -Fx '1 OK, 0 FAIL, 0 TODO, 0 not covered' build-mtmd/mlp-debug-results.log
+      - name: Run Ultravox debug audio arithmetic regression
+        shell: bash
+        run: |
+          set -o pipefail
+          timeout 120s build-mtmd/bin/test-mtmd-model -p '^ultravox$' -v | tee build-mtmd/ultravox-debug-results.log
+          grep -Fx '1 OK, 0 FAIL, 0 TODO, 0 not covered' build-mtmd/ultravox-debug-results.log

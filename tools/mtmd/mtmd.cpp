@@ -5748,10 +5748,23 @@ struct mtmd_caps mtmd_get_cap_from_file(const char * fname) {
 //
 
 static void mtmd_debug_encode_impl(mtmd_context * ctx, mtmd_subcontext * sctx, mtmd_image_f32 & image) {
+    // n_output_tokens first computes the patch count using int dimensions.
+    const int patch_size = sctx->model.hparams.patch_size;
+    if (patch_size <= 0 || image.nx() <= 0 || image.ny() <= 0 ||
+            (int64_t)(image.nx() / patch_size) * (image.ny() / patch_size) > INT_MAX) {
+        LOG_ERR("%s: invalid debug input patch geometry\n", __func__);
+        return;
+    }
+    const int n_mmproj_embd = sctx->model.n_mmproj_embd();
+    const int n_tokens = sctx->model.n_output_tokens(&image);
+    size_t output_elements;
+    if (n_tokens <= 0 || n_mmproj_embd <= 0 ||
+            !mtmd_debug_checked_elements(n_tokens, n_mmproj_embd, std::vector<float>().max_size(), output_elements)) {
+        LOG_ERR("%s: invalid debug output size\n", __func__);
+        return;
+    }
     sctx->debug_output_embeddings = true;
-    int n_mmproj_embd = sctx->model.n_mmproj_embd();
-    int n_tokens = sctx->model.n_output_tokens(&image);
-    std::vector<float> embd_output(n_tokens * n_mmproj_embd, 0.0f);
+    std::vector<float> embd_output(output_elements, 0.0f);
     bool ok = sctx->encode_image(ctx->n_threads,
         &image,
         embd_output);
@@ -5766,9 +5779,18 @@ void mtmd_debug_encode_image(mtmd_context * ctx, const std::vector<std::vector<f
         LOG_ERR("%s: model does not support vision input\n", __func__);
         return;
     }
-    const int img_sz = (int)image.size();
+    const size_t side = image.size();
     std::vector<float> img_buf;
-    img_buf.reserve(img_sz * img_sz);
+    size_t row_elements, image_elements;
+    if (side > INT_MAX ||
+            !mtmd_debug_checked_elements(side, 3, img_buf.max_size(), row_elements) ||
+            !mtmd_debug_checked_elements(side, row_elements, img_buf.max_size(), image_elements) ||
+            std::any_of(image.begin(), image.end(), [row_elements](const auto & row) { return row.size() != row_elements; })) {
+        LOG_ERR("%s: invalid square RGB image\n", __func__);
+        return;
+    }
+    const int img_sz = static_cast<int>(side);
+    img_buf.reserve(image_elements);
     for (const auto & row : image) {
         img_buf.insert(img_buf.end(), row.begin(), row.end());
     }
@@ -5785,18 +5807,25 @@ void mtmd_debug_encode_audio(mtmd_context * ctx, const std::vector<float> & inpu
         LOG_ERR("%s: model does not support audio input\n", __func__);
         return;
     }
-    int n_mel = ctx->ctx_a->model.hparams.n_mel_bins;
-    const int audio_nx = (int)input.size();
-    std::vector<float> audio_buf(audio_nx * n_mel);
-    for (int i = 0; i < audio_nx; i++) {
-        for (int j = 0; j < n_mel; j++) {
-            audio_buf[j * audio_nx + i] = input[i];
-        }
+    const int n_mel = ctx->ctx_a->model.hparams.n_mel_bins;
+    const size_t audio_nx = input.size();
+    size_t audio_elements;
+    // Audio patch_size is 1: the initial n_output_tokens patch product is
+    // represented as int, even for projectors that later replace this count.
+    if (n_mel <= 0 || audio_nx > INT_MAX ||
+            !mtmd_debug_checked_elements(audio_nx, n_mel,
+                std::min<size_t>(INT_MAX, std::vector<float>().max_size()), audio_elements)) {
+        LOG_ERR("%s: invalid debug audio dimensions\n", __func__);
+        return;
+    }
+    std::vector<float> audio_buf(audio_elements);
+    for (size_t j = 0; j < static_cast<size_t>(n_mel); j++) {
+        std::copy(input.begin(), input.end(), audio_buf.begin() + j * audio_nx);
     }
     mtmd_image_f32 inp_audio;
-    inp_audio.set_size({audio_nx, n_mel}, false, true);
+    inp_audio.set_size({static_cast<int>(audio_nx), n_mel}, false, true);
     inp_audio.cpy_buf(audio_buf);
-    LOG_INF("%s: created input audio with nx=%d, ny=%d\n", __func__, audio_nx, n_mel);
+    LOG_INF("%s: created input audio with nx=%zu, ny=%d\n", __func__, audio_nx, n_mel);
     mtmd_debug_encode_impl(ctx, ctx->ctx_a.get(), inp_audio);
 }
 
