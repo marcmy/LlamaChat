@@ -32,17 +32,17 @@ int main() {
     auto padded = layout::make(1, max);
     check(padded.chunk_count() == 1 && padded.chunk_valid_len(0) == 1, "single padded chunk");
 
-    // Compare all ordinary start/valid lengths against the original loop on
-    // a bounded domain in which its signed multiplication is well defined.
+    // Compare against an independent linear walk of the same bounded
+    // ordinary inputs rather than duplicating the implementation's product.
     int comparisons = 0;
     for (int n : {1, 2, 15, 16, 17, 255, 256, 257, 511, 512, 513, 4096}) {
         for (int c : {1, 2, 7, 16, 128, 256, 512, 4096}) {
             auto current = layout::make(n, c);
             check(current.input_len() == n && current.chunk_size() == c, "ordinary shape");
             int idx = 0;
-            for (; idx * c < n; ++idx) {
-                check(current.chunk_start(idx) == idx * c, "ordinary chunk start");
-                check(current.chunk_valid_len(idx) == std::min(c, n - idx*c), "ordinary valid length");
+            for (int expected_start = 0; expected_start < n; expected_start += c, ++idx) {
+                check(current.chunk_start(idx) == expected_start, "ordinary chunk start");
+                check(current.chunk_valid_len(idx) == std::min(c, n - expected_start), "ordinary valid length");
                 ++comparisons;
             }
             check(current.chunk_count() == idx, "ordinary iteration count");
