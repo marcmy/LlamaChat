@@ -2,6 +2,7 @@
 #include "common.h"
 #include "log.h"
 #include "llama.h"
+#include "../embedding-output-layout.h"
 
 #include <algorithm>
 #include <clocale>
@@ -188,6 +189,14 @@ int main(int argc, char ** argv) {
     const uint64_t n_batch = params.n_batch;
     GGML_ASSERT(params.n_batch >= params.n_ctx);
 
+    const int n_embd_out = llama_model_n_embd_out(model);
+    example_embedding_output_layout output_layout(n_embd_out, std::vector<float>().max_size());
+    if (!output_layout.add_rows(chunks.size()) || output_layout.row_count() == 0) {
+        LOG_ERR("%s: invalid retrieval embedding output dimensions\n", __func__);
+        common_log_flush(common_log_main());
+        return 1;
+    }
+
     // tokenize the prompts and trim
     for (auto & chunk : chunks) {
         auto inp = common_tokenize(ctx, chunk.textdata, true, false);
@@ -216,12 +225,11 @@ int main(int argc, char ** argv) {
     }
 
     // initialize batch
-    const int n_chunks = chunks.size();
+    const int n_chunks = output_layout.row_count();
     common_batch batch(ctx);
 
     // allocate output
-    const int n_embd_out = llama_model_n_embd_out(model);
-    std::vector<float> embeddings(n_chunks * n_embd_out, 0);
+    std::vector<float> embeddings(output_layout.elements(), 0);
     float * emb = embeddings.data();
 
     // break into batches

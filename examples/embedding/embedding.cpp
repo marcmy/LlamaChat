@@ -2,6 +2,7 @@
 #include "common.h"
 #include "log.h"
 #include "llama.h"
+#include "../embedding-output-layout.h"
 
 #include <clocale>
 #include <ctime>
@@ -170,6 +171,15 @@ int main(int argc, char ** argv) {
     // split the prompt into lines
     std::vector<std::string> prompts = split_lines(params.prompt, params.embd_sep);
 
+    const int n_embd_out = llama_model_n_embd_out(model);
+    example_embedding_output_layout output_layout(n_embd_out, std::vector<float>().max_size());
+    if (prompts.size() > INT_MAX ||
+            !output_layout.add_rows(pooling_type == LLAMA_POOLING_TYPE_NONE ? 0 : prompts.size())) {
+        LOG_ERR("%s: embedding output exceeds supported dimensions\n", __func__);
+        common_log_flush(common_log_main());
+        return 1;
+    }
+
     // max batch size
     const uint64_t n_batch = params.n_batch;
 
@@ -216,6 +226,11 @@ int main(int argc, char ** argv) {
                     __func__, (long long int) inp.size(), (long long int) n_batch);
             return 1;
         }
+        if (pooling_type == LLAMA_POOLING_TYPE_NONE && !output_layout.add_rows(inp.size())) {
+            LOG_ERR("%s: embedding output exceeds supported dimensions\n", __func__);
+            common_log_flush(common_log_main());
+            return 1;
+        }
         inputs.push_back(inp);
     }
 
@@ -244,19 +259,15 @@ int main(int argc, char ** argv) {
     const int n_prompts = prompts.size();
     common_batch batch(ctx);
 
-    // count number of embeddings
-    int n_embd_count = 0;
-    if (pooling_type == LLAMA_POOLING_TYPE_NONE) {
-        for (int k = 0; k < n_prompts; k++) {
-            n_embd_count += inputs[k].size();
-        }
-    } else {
-        n_embd_count = n_prompts;
+    const int n_embd_count = output_layout.row_count();
+    if (n_embd_count == 0) {
+        LOG_ERR("%s: no embedding rows to output\n", __func__);
+        common_log_flush(common_log_main());
+        return 1;
     }
 
-    // allocate output
-    const int n_embd_out = llama_model_n_embd_out(model);
-    std::vector<float> embeddings(n_embd_count * n_embd_out, 0);
+    // allocate output (all existing row offsets fit the checked signed domain)
+    std::vector<float> embeddings(output_layout.elements(), 0);
     float * emb = embeddings.data();
 
     // break into batches
