@@ -55,6 +55,27 @@ static void check_cropped_tile() {
     ggml_free(ctx);
 }
 
+// The dispatcher skips empty destinations before the CPU kernel, including
+// an inverse with no source tile data and an empty-channel convolution.
+static void check_empty() {
+    ggml_context * ctx = ggml_init({1 << 20, nullptr, false});
+    GGML_ASSERT(ctx);
+    auto run = [&](ggml_tensor * out) {
+        GGML_ASSERT(ggml_is_empty(out));
+        compute(ctx, out, 2);
+    };
+    auto * image = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 0, 3);
+    auto * part = ggml_win_part(ctx, image, 2);
+    run(part);
+    run(ggml_win_unpart(ctx, part, 0, 3, 2));
+    auto * tile = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 0, 0, 0);
+    run(ggml_win_unpart(ctx, tile, 0, 3, 2));
+    auto * input = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, 1, 1);
+    auto * kernel = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, 0, 1);
+    run(ggml_conv_transpose_2d_p0(ctx, kernel, input, 1));
+    ggml_free(ctx);
+}
+
 static void check_conv(ggml_type type, int stride, int threads) {
     constexpr int iw=3, ih=2, cin=3, batch=2, kw=2, kh=3, cout=2;
     ggml_context * ctx = ggml_init({1 << 20, nullptr, false});
@@ -204,10 +225,11 @@ int main(int argc, char ** argv) {
     check_window(2, 1, 4, 5);
     check_window(7, 3, 1, 1);
     check_cropped_tile();
+    check_empty();
     for (auto type : {GGML_TYPE_F32, GGML_TYPE_F16}) for (int stride : {0, 1, 2, 5}) for (int threads : {1, 3}) {
         check_conv(type, stride, threads);
     }
-    puts("window partition/unpartition and convolution transpose numeric controls passed");
+    puts("window partition/unpartition, empty graph, and convolution transpose numeric controls passed");
     if (boundaries) {
         check_metadata();
         puts("operation layout metadata checks passed");
