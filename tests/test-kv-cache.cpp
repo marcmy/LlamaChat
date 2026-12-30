@@ -219,16 +219,31 @@ int main() {
         init_model(*model, 1);
         model->hparams.n_embd_head_k_full = 64;
         model->hparams.n_embd_head_v_full = 64;
-        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_Q8_0, GGML_TYPE_F16,
-                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
-        auto * rot = kv.get_k_rot()[0];
-        GGML_ASSERT(rot && rot->ne[0] == 64 && rot->ne[1] == 64 && rot->type == GGML_TYPE_F32);
-        std::vector<float> matrix(64*64);
-        ggml_backend_tensor_get(rot, matrix.data(), 0, ggml_nbytes(rot));
-        for (int i = 0; i < 64; ++i) {
-            GGML_ASSERT(matrix[i] == 0.125f);
-            GGML_ASSERT(matrix[64 + i] == (i % 2 == 0 ? 0.125f : -0.125f));
+        for (ggml_type type_v : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+            llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_Q8_0, type_v,
+                    false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            auto * rot = kv.get_k_rot()[0];
+            GGML_ASSERT(rot && rot->ne[0] == 64 && rot->ne[1] == 64 && rot->type == GGML_TYPE_F32);
+            GGML_ASSERT((kv.get_v_rot()[0] != nullptr) == (type_v == GGML_TYPE_Q8_0));
+            std::vector<float> matrix(64*64);
+            ggml_backend_tensor_get(rot, matrix.data(), 0, ggml_nbytes(rot));
+            for (int i = 0; i < 64; ++i) {
+                GGML_ASSERT(matrix[i] == 0.125f);
+                GGML_ASSERT(matrix[64 + i] == (i % 2 == 0 ? 0.125f : -0.125f));
+            }
         }
+
+        // The public context API already rejects a block-quantized V cache
+        // without Flash Attention. Enforce that layout invariant at the
+        // internal cache boundary as well.
+        bool rejected = false;
+        try {
+            llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0,
+                    true, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        GGML_ASSERT(rejected);
     }
 
     // Real host-backed K/V index tensors for two streams, both value layouts.
@@ -279,7 +294,7 @@ int main() {
         init_model(*model, 1);
         model->hparams.n_rel_attn_bkts = 32;
         llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
-                true, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+                true, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
         llama_token tokens[] = { 10, 11, 12, 13 };
         llama_pos positions[] = { 0, 1, 2, 3 };
         int32_t seq_counts[] = { 1, 1, 1, 1 };
@@ -364,6 +379,8 @@ int main() {
         kv_state_io copy;
         kv.state_write(copy);
         GGML_ASSERT(copy.bytes == state.bytes);
+        kv_state_io sequence_state;
+        kv.state_write(sequence_state, 0);
         for (uint32_t row = 0; row < 4; ++row) {
             GGML_ASSERT(values[row*32 + 0] == ggml_fp32_to_fp16(float(100*row + 1)));
             GGML_ASSERT(values[row*32 + 1] == ggml_fp32_to_fp16(float(100*row + 3)));
@@ -374,6 +391,59 @@ int main() {
             GGML_ASSERT(values[row*32 + 0] == 0);
             GGML_ASSERT(values[row*32 + 1] == 0);
             GGML_ASSERT(values[row*32 + 2] == 0);
+        }
+
+        // A mirrored restore can fail because its layout was generated for a
+        // different cache. Invalid indices must never be handed to cleanup.
+        seq_id = 1;
+        ubatch.n_tokens = ubatch.n_seq_tokens = 1;
+        const auto other_slot = kv.find_slot(ubatch, false);
+        GGML_ASSERT(!other_slot.empty());
+        kv.apply_ubatch(other_slot, ubatch);
+        const uint32_t occupied = other_slot.head();
+        for (uint32_t row = 0; row < 4; ++row) {
+            values[row*32 + occupied] = ggml_fp32_to_fp16(float(200 + row));
+        }
+        for (uint32_t invalid_cell : { occupied, uint32_t{32} }) {
+            llama_kv_cache::slot_info mirror{};
+            mirror.strm = { 0 };
+            mirror.idxs = {{ invalid_cell, 1, 2 }};
+            llama_kv_cache::slot_info_vec_t layouts = {mirror};
+            bool rejected = false;
+            sequence_state.cursor = 0;
+            try {
+                kv.state_read_sinfo(sequence_state, 0, 0, nullptr, &layouts);
+            } catch (const std::runtime_error &) {
+                rejected = true;
+            }
+            GGML_ASSERT(rejected);
+            for (uint32_t row = 0; row < 4; ++row) {
+                GGML_ASSERT(values[row*32 + occupied] == ggml_fp32_to_fp16(float(200 + row)));
+            }
+        }
+
+        // A valid scattered mirror remains supported, and does not overwrite
+        // the other sequence. This exercises the same read and clear offsets.
+        llama_kv_cache::slot_info mirror{};
+        mirror.strm = { 0 };
+        mirror.idxs = {{ 1, 3, 5 }};
+        GGML_ASSERT(occupied != 1 && occupied != 3 && occupied != 5);
+        llama_kv_cache::slot_info_vec_t layouts = {mirror};
+        sequence_state.cursor = 0;
+        kv.state_read_sinfo(sequence_state, 0, 0, nullptr, &layouts);
+        GGML_ASSERT(sequence_state.cursor == sequence_state.bytes.size());
+        kv_state_io restored_sequence;
+        kv.state_write(restored_sequence, 0);
+        GGML_ASSERT(restored_sequence.bytes == sequence_state.bytes);
+        for (uint32_t row = 0; row < 4; ++row) {
+            GGML_ASSERT(values[row*32 + 1] == ggml_fp32_to_fp16(float(100*row + 1)));
+            GGML_ASSERT(values[row*32 + 3] == ggml_fp32_to_fp16(float(100*row + 3)));
+            GGML_ASSERT(values[row*32 + 5] == ggml_fp32_to_fp16(float(100*row + 4)));
+        }
+        kv.state_clear(0);
+        for (uint32_t row = 0; row < 4; ++row) {
+            GGML_ASSERT(values[row*32 + 1] == 0 && values[row*32 + 3] == 0 && values[row*32 + 5] == 0);
+            GGML_ASSERT(values[row*32 + occupied] == ggml_fp32_to_fp16(float(200 + row)));
         }
     }
 
