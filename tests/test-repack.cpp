@@ -94,6 +94,14 @@ static void check_layout(ggml_type type, uint64_t expected_digest, bool boundari
     invalid = valid;
     invalid.ne[1] += 1;
     reject(invalid, size);
+    // Empty whole-tensor transfers are no-ops, including when only the
+    // block dimension is zero. Keep the sentinel buffer unchanged.
+    for (int dim : {0, 2}) {
+        t = valid;
+        t.ne[dim] = 0;
+        GGML_ASSERT((ggml::cpu::repack::repack<T, INTER, ROWS>(&t, input.data(), 0) == 0));
+        GGML_ASSERT(std::memcmp(output.data(), before.data(), output.size() * sizeof(T)) == 0);
+    }
 }
 
 static void check_backend() {
@@ -111,6 +119,7 @@ static void check_backend() {
     GGML_ASSERT(ggml_backend_tensor_alloc(buf, t, ggml_backend_buffer_get_base(buf)) == GGML_STATUS_SUCCESS);
     if (t->extra != nullptr) {
         ggml_backend_tensor_set(t, input.data(), 0, size);
+        ggml_backend_tensor_set(t, nullptr, 0, 0); // public empty transfer must not invoke repack
         std::vector<block_q4_0> expected(input.size());
         ggml_tensor direct = *t;
         direct.data = expected.data();
