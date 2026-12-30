@@ -1,0 +1,83 @@
+name: OpenVINO static prefill regression
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/openvino-prefill-regression.yml"
+      - "ggml/src/ggml-openvino/**"
+      - "tests/test-openvino-prefill-chunks.cpp"
+      - "tests/test-openvino-prefill-runtime.cpp"
+      - "tests/test-lookahead-ngram-layout.cpp"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/openvino-prefill-regression.yml"
+      - "ggml/src/ggml-openvino/**"
+      - "tests/test-openvino-prefill-chunks.cpp"
+      - "tests/test-openvino-prefill-runtime.cpp"
+      - "tests/test-lookahead-ngram-layout.cpp"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-cpu:
+    name: OpenVINO SDK forced-static CPU prefill
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install pinned OpenVINO SDK for the CPU plugin
+        run: |
+          printf '%s\n' 'openvino==2026.5.1 --hash=sha256:e5861b1d6cc8ad199fe47700a5fe30b181d33363c8ad01663ee76f414b558d00' > "$RUNNER_TEMP/openvino-requirements.txt"
+          python -m pip install --no-deps --require-hashes --target "$RUNNER_TEMP/openvino-sdk" -r "$RUNNER_TEMP/openvino-requirements.txt"
+          sudo apt-get update
+          sudo apt-get install -y ocl-icd-opencl-dev
+          git clone --depth 1 --branch v2026.12.21 https://github.com/KhronosGroup/OpenCL-Headers.git "$RUNNER_TEMP/opencl-headers"
+          test "$(git -C "$RUNNER_TEMP/opencl-headers" rev-parse HEAD)" = 7bb4d0f409b4f8087e1a978f67f508d6fe9f2e7f
+          git clone --depth 1 --branch v2026.12.21 https://github.com/KhronosGroup/OpenCL-CLHPP.git "$RUNNER_TEMP/opencl-clhpp"
+          test "$(git -C "$RUNNER_TEMP/opencl-clhpp" rev-parse HEAD)" = fc7924e93c2e6e0673c1cb4e49fadd29e47c2a8b
+          cp "$RUNNER_TEMP/opencl-clhpp/include/CL/"*.hpp "$RUNNER_TEMP/opencl-headers/CL/"
+      - name: Build actual OpenVINO backend and host arithmetic test
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_OPENVINO=ON \
+            -DOpenVINO_DIR="$RUNNER_TEMP/openvino-sdk/openvino/cmake" \
+            -DOpenCL_INCLUDE_DIR="$RUNNER_TEMP/opencl-headers" \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_EXAMPLES=ON \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_BUILD_UI=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF
+          cmake --build build --parallel 2 --target ggml-openvino test-openvino-prefill-runtime test-lookahead-ngram-layout test-openvino-prefill-chunks
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-openvino-prefill-chunks$'
+      - name: Run real static prefill on the OpenVINO CPU plugin
+        run: |
+          export GGML_OPENVINO_DEVICE=CPU GGML_OPENVINO_FORCE_STATIC=1 GGML_OPENVINO_PROFILING=1
+          export GGML_OPENVINO_PREFILL_CHUNK_SIZE=4 OMP_NUM_THREADS=2
+          build/bin/test-lookahead-ngram-layout "$RUNNER_TEMP/openvino-small.gguf"
+          timeout 120s build/bin/test-openvino-prefill-runtime "$RUNNER_TEMP/openvino-small.gguf" > "$RUNNER_TEMP/openvino-prefill.log" 2>&1 || { cat "$RUNNER_TEMP/openvino-prefill.log"; exit 1; }
+          for n in 3 8 11; do
+            grep -F "static graph kind=prefill, input_tokens=$n, chunk_size=4" "$RUNNER_TEMP/openvino-prefill.log"
+            grep -F "Verified prefill and decode for $n tokens" "$RUNNER_TEMP/openvino-prefill.log"
+          done
+          grep -F 'prefill chunk 2: valid_len=3, padded_len=4, logical_history=8' "$RUNNER_TEMP/openvino-prefill.log"
+          grep -Fx 'OpenVINO forced-static CPU: 384 finite logits verified' "$RUNNER_TEMP/openvino-prefill.log"
+          test "$(grep -c 'profiling: prefill chunk ' "$RUNNER_TEMP/openvino-prefill.log")" -eq 6
+          echo "Forced-static OpenVINO CPU complete and partial chunks executed"

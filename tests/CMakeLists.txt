@@ -172,6 +172,11 @@ endif ()
 llama_build_and_test(test-embedding-math.cpp LABEL behavior)
 llama_build_and_test(test-example-embedding-layout.cpp LABEL behavior)
 llama_build_and_test(test-lookahead-ngram-layout.cpp LABEL behavior)
+llama_build_and_test(test-openvino-prefill-chunks.cpp LABEL behavior LINK ggml)
+if (GGML_OPENVINO)
+    llama_build(test-openvino-prefill-runtime.cpp LINK llama ggml)
+endif()
+
 
 # llama_context state tests: KV and recurrent state save, load, copy, rollback
 set(LLAMA_CONTEXT_TEST_SRC

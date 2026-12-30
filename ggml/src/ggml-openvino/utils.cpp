@@ -8,6 +8,7 @@
 #include "ggml-openvino/ggml-decoder.h"
 #include "ggml.h"
 #include "model-cache.h"
+#include "prefill-chunk-layout.h"
 #include "openvino/frontend.h"
 #include "openvino/input_model.h"
 #include "openvino/paged_gdn_fusion.h"
@@ -3283,8 +3284,16 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     const auto is_prefill = no_kv_cache ? true : get_is_prefill(cgraph, inp_pos);
     const int64_t input_tokens =
         inp_pos ? get_inp_pos_n_tokens(cgraph, inp_pos) : (c_params.input_len > 0 ? c_params.input_len : 1);
+    // Cacheless/recurrent-only graphs use the entire input as one chunk.
+    // Validate the graph-derived length before narrowing it to the static
+    // decoder's int fields or compiling any chunk model.
+    const bool single_chunk = m_params.n_heads_kv == -1;
+    const auto prefill_layout = is_prefill || single_chunk
+        ? std::optional<ggml_openvino_prefill_chunk_layout>(ggml_openvino_prefill_chunk_layout::make(
+              input_tokens, single_chunk ? input_tokens : prefill_chunk_size))
+        : std::nullopt;
     if (no_kv_cache && c_params.input_len <= 0) {
-        c_params.input_len = static_cast<int>(input_tokens);
+        c_params.input_len = prefill_layout.value().input_len();
     }
     if (ggml_openvino_getenv_int("GGML_OPENVINO_PROFILING")) {
         fprintf(stderr, "GGML OpenVINO profiling: static graph kind=%s, input_tokens=%lld, chunk_size=%d\n",
@@ -3301,8 +3310,8 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     const bool kv_only_prefill = !no_kv_cache && ggml_openvino_kv_only_prefill_enabled() && !g_kv_only_prefill_failed &&
                                  !ggml_openvino_npu_hfa_prefill_enabled() && c_params.output_len <= 1 &&
                                  has_kv_shared_attention(cgraph) && !has_recurrent_state(cgraph);
-    if (m_params.n_heads_kv == -1) {
-        prefill_chunk_size = static_cast<int>(input_tokens);
+    if (single_chunk) {
+        prefill_chunk_size = prefill_layout.value().chunk_size();
     }
     graph_key key(cgraph, is_static);
     static const bool cache_enabled = !ggml_openvino_getenv_int("GGML_OPENVINO_DISABLE_CACHE");
@@ -3544,7 +3553,6 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     }
 
     if (is_prefill) {
-        const int64_t inp_len = input_tokens;
         // Transposed-V HFA prefill outputs each chunk's V^T rows (see set_rows); they are copied into the cache here.
         const bool vt_rows = ggml_openvino_npu_kv_head_major_enabled() && ggml_openvino_npu_hfa_prefill_enabled();
         auto is_vt_rows_output = [&](const std::string & name) {
@@ -3563,9 +3571,10 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
                 }
             }
         }
-        for (int chunk_index = 0; chunk_index * prefill_chunk_size < inp_len; chunk_index++) {
-            const int64_t chunk_start = static_cast<int64_t>(chunk_index) * prefill_chunk_size;
-            const int64_t chunk_valid_len = std::min<int64_t>(prefill_chunk_size, inp_len - chunk_start);
+        const auto & layout = prefill_layout.value();
+        for (int chunk_index = 0; chunk_index < layout.chunk_count(); chunk_index++) {
+            const int64_t chunk_start = layout.chunk_start(chunk_index);
+            const int64_t chunk_valid_len = layout.chunk_valid_len(chunk_index);
             for (size_t i = 0; i < ov_input_names_local.size(); i++) {
                 const auto & param_name = ov_input_names_local[i];
                 auto input_tensor = get_ov_input_tensor_static_prefill(ggml_decoder, param_name, chunk_index);
