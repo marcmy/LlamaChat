@@ -252,6 +252,10 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
             ARGS --qwen-gdn -s 1)
         llama_test(test-llama-archs NAME test-indexer-metadata LABEL "main behavior backend"
             ARGS --indexer-metadata -s 1)
+        llama_test(test-llama-archs NAME test-gemma4-ple-metadata LABEL "main behavior backend"
+            ARGS --gemma4-ple-metadata -s 1)
+        llama_test(test-llama-archs NAME test-gemma4-ple-inference LABEL "main behavior backend"
+            ARGS -a "^gemma4$" -s 1 -b CPU)
         llama_test(test-llama-archs NAME test-kpool-metadata LABEL "main behavior backend"
             ARGS --kpool-metadata -s 1)
         llama_test(test-llama-archs NAME test-dflash2-metadata LABEL "main behavior backend"

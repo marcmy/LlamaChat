@@ -8,11 +8,15 @@ void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     uint32_t n_kv_shared_layers = 0;
     ml.get_key(LLM_KV_ATTENTION_SHARED_KV_LAYERS, n_kv_shared_layers, false);
 
-    hparams.n_layer_kv_from_start = hparams.n_layer_all - (int32_t)n_kv_shared_layers;
+    // The last two owning layers supply KV to the shared layers. Validate
+    // before subtracting or converting the untrusted unsigned count.
+    if (hparams.n_layer_all < 2 || n_kv_shared_layers > hparams.n_layer_all - 2) {
+        throw std::runtime_error("Gemma 4 shared KV layers must leave at least two owning layers");
+    }
+    hparams.n_layer_kv_from_start = hparams.n_layer_all - n_kv_shared_layers;
     hparams.f_attention_scale     = 1.0f; // Gemma4 uses self.scaling = 1.0 (no pre-attn scaling)
 
     // shared layers read the KV of the last layer with own KV and the same SWA type
-    GGML_ASSERT(hparams.n_layer_kv_from_start >= 2);
     for (uint32_t il = hparams.n_layer_kv_from_start; il < hparams.n_layer_all; il++) {
         hparams.kv_source_impl[il] = hparams.n_layer_kv_from_start - (hparams.is_swa(il) ? 2 : 1);
     }
@@ -22,6 +26,12 @@ void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_EMBEDDING_LENGTH_PER_LAYER,  hparams.n_embd_per_layer);
+    // PLE is gathered and projected as a single CPU row before reshaping.
+    // The CPU row-copy and LoRA vector operations use signed int widths.
+    const uint64_t ple_width = uint64_t(hparams.n_embd_per_layer) * hparams.n_layer();
+    if (ple_width > INT32_MAX) {
+        throw std::runtime_error("Gemma 4 PLE row width exceeds supported signed CPU dimensions");
+    }
     ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_SWA,    hparams.n_embd_head_k_swa);
     ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_SWA,  hparams.n_embd_head_v_swa);
     ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING,     hparams.f_final_logit_softcapping, false);
@@ -63,8 +73,9 @@ void llama_model_gemma4::load_arch_tensors(llama_model_loader &) {
     }
 
     if (n_embd_per_layer > 0) {
-        per_layer_tok_embd   = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),    {n_embd_per_layer * n_layer, n_vocab}, TENSOR_READ_LAZY);
-        per_layer_model_proj = create_tensor(tn(LLM_TENSOR_PER_LAYER_MODEL_PROJ, "weight", 0), {n_embd, n_embd_per_layer * n_layer}, 0);
+        const int64_t ple_width = int64_t(n_embd_per_layer) * n_layer;
+        per_layer_tok_embd   = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),    {ple_width, n_vocab}, TENSOR_READ_LAZY);
+        per_layer_model_proj = create_tensor(tn(LLM_TENSOR_PER_LAYER_MODEL_PROJ, "weight", 0), {n_embd, ple_width}, 0);
         per_layer_proj_norm  = create_tensor(tn(LLM_TENSOR_PER_LAYER_PROJ_NORM,  "weight", 0), {n_embd_per_layer}, 0);
     }
 
