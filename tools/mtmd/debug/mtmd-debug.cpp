@@ -10,6 +10,7 @@
 #include "mtmd-helper.h"
 
 #include <vector>
+#include <algorithm>
 #include <cmath>
 #include <limits.h>
 #include <cinttypes>
@@ -70,6 +71,37 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    const int32_t inp_size = params.n_predict;
+    if (params.image.empty()) {
+        LOG_ERR("ERR: At least one of --image or --audio must be specified\n");
+        common_log_flush(common_log_main());
+        return 1;
+    }
+    if (inp_size <= 0) {
+        LOG_ERR("ERR: Invalid size specified with -n, must be greater than 0\n");
+        common_log_flush(common_log_main());
+        return 1;
+    }
+    const std::string input = params.image[0];
+    const bool encode = params.prompt.empty() || params.prompt == "encode";
+    const bool preproc = params.prompt == "preproc";
+    const bool audio = input == "one" || input == "zero" || input == "half" ||
+        (encode && input == "1010") || (preproc && input == "440");
+    size_t row_elements = 0, rgb_elements = 0;
+    if ((encode || preproc) && !audio) {
+        // Do not enlarge the raw RGB preprocessing range beyond the
+        // previously representable signed element count. Encoding uses
+        // the float buffer's capacity and the shared signed area contract.
+        const size_t limit = encode
+            ? std::vector<float>().max_size()
+            : std::min<size_t>(INT_MAX, std::vector<uint8_t>().max_size());
+        if (!mtmd_debug_square_rgb_layout(inp_size, limit, row_elements, rgb_elements)) {
+            LOG_ERR("ERR: Invalid debug RGB image dimensions for -n\n");
+            common_log_flush(common_log_main());
+            return 1;
+        }
+    }
+
     ggml_backend_load_all();
 
     LOG_INF("%s: loading model: %s\n", __func__, params.model.path.c_str());
@@ -103,77 +135,65 @@ int main(int argc, char ** argv) {
         }
     }
 
-    std::string input;
-    int32_t inp_size = params.n_predict;
-    if (params.image.empty()) {
-        LOG_ERR("ERR: At least one of --image or --audio must be specified\n");
-        return 1;
-    }
-    if (inp_size <= 0) {
-        LOG_ERR("ERR: Invalid size specified with -n, must be greater than 0\n");
-        return 1;
-    }
-    input = params.image[0];
-
-    if (params.prompt.empty() || params.prompt == "encode") {
+    if (encode) {
         std::vector<std::vector<float>> image;
         std::vector<float> samples;
 
         if (input == "black") {
             for (int i = 0; i < inp_size; ++i) {
-                auto row = std::vector<float>(inp_size * 3, 0.0f);
+                auto row = std::vector<float>(row_elements, 0.0f);
                 image.push_back(row);
             }
         } else if (input == "white") {
             for (int i = 0; i < inp_size; ++i) {
-                auto row = std::vector<float>(inp_size * 3, 1.0f);
+                auto row = std::vector<float>(row_elements, 1.0f);
                 image.push_back(row);
             }
         } else if (input == "gray") {
             for (int i = 0; i < inp_size; ++i) {
-                auto row = std::vector<float>(inp_size * 3, 0.5f);
+                auto row = std::vector<float>(row_elements, 0.5f);
                 image.push_back(row);
             }
         } else if (input == "cb") {
             for (int i = 0; i < inp_size; ++i) {
-                auto row = std::vector<float>(inp_size * 3, 0.0f);
+                auto row = std::vector<float>(row_elements, 0.0f);
                 image.push_back(row);
             }
             for (int y = 0; y < inp_size; ++y) {
                 for (int x = 0; x < inp_size; ++x) {
                     float v = ((x + y) % 2) ? 0.0f : 1.0f;
-                    image[y][x * 3 + 0] = v;
-                    image[y][x * 3 + 1] = v;
-                    image[y][x * 3 + 2] = v;
+                    image[y][size_t(x) * 3 + 0] = v;
+                    image[y][size_t(x) * 3 + 1] = v;
+                    image[y][size_t(x) * 3 + 2] = v;
                 }
             }
         } else if (input == "red") {
             for (int i = 0; i < inp_size; ++i) {
-                auto row = std::vector<float>(inp_size * 3, 0.0f);
+                auto row = std::vector<float>(row_elements, 0.0f);
                 for (int j = 0; j < inp_size; ++j) {
-                    row[j * 3 + 0] = 1.0f;  // R channel
+                    row[size_t(j) * 3 + 0] = 1.0f;  // R channel
                 }
                 image.push_back(row);
             }
         } else if (input == "green") {
             for (int i = 0; i < inp_size; ++i) {
-                auto row = std::vector<float>(inp_size * 3, 0.0f);
+                auto row = std::vector<float>(row_elements, 0.0f);
                 for (int j = 0; j < inp_size; ++j) {
-                    row[j * 3 + 1] = 1.0f;  // G channel
+                    row[size_t(j) * 3 + 1] = 1.0f;  // G channel
                 }
                 image.push_back(row);
             }
         } else if (input == "blue") {
             for (int i = 0; i < inp_size; ++i) {
-                auto row = std::vector<float>(inp_size * 3, 0.0f);
+                auto row = std::vector<float>(row_elements, 0.0f);
                 for (int j = 0; j < inp_size; ++j) {
-                    row[j * 3 + 2] = 1.0f;  // B channel
+                    row[size_t(j) * 3 + 2] = 1.0f;  // B channel
                 }
                 image.push_back(row);
             }
         } else if (input == "rainbow") {
             for (int i = 0; i < inp_size; ++i) {
-                image.push_back(std::vector<float>(inp_size * 3, 0.0f));
+                image.push_back(std::vector<float>(row_elements, 0.0f));
             }
             float cx = inp_size / 2.0f;
             float cy = inp_size / 2.0f;
@@ -201,9 +221,9 @@ int main(int argc, char ** argv) {
                         case 4: r=t; g=p; b=1; break;
                         default: r=1; g=p; b=q; break;
                     }
-                    image[y][x * 3 + 0] = r;
-                    image[y][x * 3 + 1] = g;
-                    image[y][x * 3 + 2] = b;
+                    image[y][size_t(x) * 3 + 0] = r;
+                    image[y][size_t(x) * 3 + 1] = g;
+                    image[y][size_t(x) * 3 + 2] = b;
                 }
             }
         } else if (input == "one") {
@@ -233,24 +253,25 @@ int main(int argc, char ** argv) {
             mtmd_debug_encode_image(ctx_mtmd.get(), image);
         }
 
-    } else if (params.prompt == "preproc") {
+    } else if (preproc) {
         std::vector<uint8_t> rgb_values;
         std::vector<float> pcm_samples;
 
         if (input == "black") {
-            rgb_values = std::vector<uint8_t>(inp_size * inp_size * 3, 0);
+            rgb_values = std::vector<uint8_t>(rgb_elements, 0);
         } else if (input == "white") {
-            rgb_values = std::vector<uint8_t>(inp_size * inp_size * 3, 255);
+            rgb_values = std::vector<uint8_t>(rgb_elements, 255);
         } else if (input == "gray") {
-            rgb_values = std::vector<uint8_t>(inp_size * inp_size * 3, 128);
+            rgb_values = std::vector<uint8_t>(rgb_elements, 128);
         } else if (input == "cb") {
-            rgb_values.resize(inp_size * inp_size * 3);
+            rgb_values.resize(rgb_elements);
             for (int y = 0; y < inp_size; ++y) {
                 for (int x = 0; x < inp_size; ++x) {
                     uint8_t v = ((x + y) % 2) ? 0 : 255;
-                    rgb_values[(y * inp_size + x) * 3 + 0] = v;
-                    rgb_values[(y * inp_size + x) * 3 + 1] = v;
-                    rgb_values[(y * inp_size + x) * 3 + 2] = v;
+                    const size_t offset = size_t(y) * row_elements + size_t(x) * 3;
+                    rgb_values[offset + 0] = v;
+                    rgb_values[offset + 1] = v;
+                    rgb_values[offset + 2] = v;
                 }
             }
         } else if (input == "one") {

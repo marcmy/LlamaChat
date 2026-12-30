@@ -5512,6 +5512,21 @@ int main(int argc, char ** argv) {
                 printf("    CPU: debug element arithmetic mismatch\n");
                 ok = false;
             }
+            size_t row = 0, rgb = 0;
+            // Only test geometry at large sizes: never allocate these buffers.
+            if (!mtmd_debug_square_rgb_layout(26754, INT32_MAX, row, rgb) ||
+                    row != 80262 || rgb != 2147329548ULL ||
+                    mtmd_debug_square_rgb_layout(26755, INT32_MAX, row, rgb) ||
+                    mtmd_debug_square_rgb_layout(46341, SIZE_MAX, row, rgb) ||
+                    mtmd_debug_square_rgb_layout(INT32_MAX, SIZE_MAX, row, rgb) ||
+                    mtmd_debug_square_rgb_layout(0, SIZE_MAX, row, rgb) ||
+                    mtmd_debug_square_rgb_layout(-1, SIZE_MAX, row, rgb) ||
+                    mtmd_debug_square_rgb_layout(64, 12287, row, rgb) ||
+                    !mtmd_debug_square_rgb_layout(64, 12288, row, rgb) ||
+                    row != 192 || rgb != 12288) {
+                printf("    CPU: debug square RGB layout mismatch\n");
+                ok = false;
+            }
             mtmd_context_params debug_params = mtmd_context_params_default();
             debug_params.use_gpu = false;
             mtmd::context_ptr debug_ctx(mtmd_init_from_file(fname.c_str(), text_model.get(), debug_params));
