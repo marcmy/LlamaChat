@@ -36,7 +36,7 @@ test('redactSensitiveText masks tokens, keys, and passwords without corrupting n
   assert.ok(!res.text.includes('MIIE...'));
 });
 
-test('queryArtifactContent supports range (Unicode-safe), search, bounded regex, json_path, and symbol', () => {
+test('queryArtifactContent supports range (Unicode-safe), search, bounded regex, json_path, and symbol', async () => {
   const hugeText = [
     'line 1 header 🚀',
     'export function computeAlpha(x) {',
@@ -48,29 +48,29 @@ test('queryArtifactContent supports range (Unicode-safe), search, bounded regex,
   ].join('\n');
 
   // Range by lines
-  const lineRange = queryArtifactContent(hugeText, { mode: 'range', startLine: 2, endLine: 4 });
+  const lineRange = await queryArtifactContent(hugeText, { mode: 'range', startLine: 2, endLine: 4 });
   assert.ok(lineRange.content.includes('2: export function computeAlpha(x)'));
   assert.equal(lineRange.startLine, 2);
   assert.equal(lineRange.endLine, 4);
 
   // Range by char offset (Unicode-safe)
-  const charRange = queryArtifactContent('a🚀b', { mode: 'range', offset: 0, limit: 2 });
+  const charRange = await queryArtifactContent('a🚀b', { mode: 'range', offset: 0, limit: 2 });
   assert.equal(charRange.content, 'a');
   assert.equal(charRange.nextOffset, 1);
 
   // Search literal
-  const search = queryArtifactContent(hugeText, { mode: 'search', query: 'needle_marker_xyz', contextLines: 1 });
+  const search = await queryArtifactContent(hugeText, { mode: 'search', query: 'needle_marker_xyz', contextLines: 1 });
   assert.equal(search.matchCount, 1);
   assert.ok(search.content.includes('needle_marker_xyz: found here'));
 
   // Regex valid & ReDoS rejected
-  const rxOk = queryArtifactContent(hugeText, { mode: 'regex', pattern: 'filler_4999:\\s+value_\\d+' });
+  const rxOk = await queryArtifactContent(hugeText, { mode: 'regex', pattern: 'filler_4999:\\s+value_\\d+' });
   assert.equal(rxOk.matchCount, 1);
-  const rxBad = queryArtifactContent(hugeText, { mode: 'regex', pattern: '(a+)+$' });
+  const rxBad = await queryArtifactContent(hugeText, { mode: 'regex', pattern: '(a+)+$' });
   assert.ok(rxBad.error?.includes('nested quantifiers'));
 
   // Symbol lookup
-  const sym = queryArtifactContent(hugeText, { mode: 'symbol', symbol: 'computeAlpha' });
+  const sym = await queryArtifactContent(hugeText, { mode: 'symbol', symbol: 'computeAlpha' });
   assert.equal(sym.matchCount, 1);
   assert.ok(sym.content.includes('return x + 1;'));
 
@@ -82,10 +82,53 @@ test('queryArtifactContent supports range (Unicode-safe), search, bounded regex,
       { id: 3, name: 'three' },
     ],
   });
-  const jpSingle = queryArtifactContent(jsonDoc, { mode: 'json_path', jsonPath: '$.items[2].name' });
+  const jpSingle = await queryArtifactContent(jsonDoc, { mode: 'json_path', jsonPath: '$.items[2].name' });
   assert.equal(jpSingle.content, 'three');
-  const jpWild = queryArtifactContent(jsonDoc, { mode: 'json_path', jsonPath: 'items[*].id' });
+  const jpWild = await queryArtifactContent(jsonDoc, { mode: 'json_path', jsonPath: 'items[*].id' });
   assert.deepEqual(JSON.parse(jpWild.content), [1, 2, 3]);
+});
+
+test('regex queries bound concurrent workers and reclaim slots after cancellation or errors', async () => {
+  const first = new AbortController();
+  const second = new AbortController();
+  const query = { mode: 'regex', pattern: '^match$' } as const;
+  const one = queryArtifactContent('match', query, first.signal);
+  const two = queryArtifactContent('match', query, second.signal);
+  try {
+    const busy = await queryArtifactContent('match', query);
+    assert.match(busy.error ?? '', /busy/i);
+  } finally {
+    first.abort();
+    second.abort();
+  }
+  assert.match((await one).error ?? '', /cancel/i);
+  assert.match((await two).error ?? '', /cancel/i);
+  const invalid = await queryArtifactContent('match', { mode: 'regex', pattern: '[' });
+  assert.match(invalid.error ?? '', /invalid regex/i);
+  const next = await queryArtifactContent('match', query);
+  assert.equal(next.matchCount, 1);
+  assert.equal(next.error, undefined);
+  // Keep JavaScript regex behavior beyond the original simple query.
+  const lookaround = await queryArtifactContent('first\nMARK 123\nmark 456\nlast', {
+    mode: 'regex', pattern: '(?<=MARK )\\d+', caseSensitive: true, contextLines: 0,
+  });
+  assert.equal(lookaround.matchCount, 1);
+  assert.equal(lookaround.content, '> 2: MARK 123');
+  const insensitive = await queryArtifactContent('first\nMARK 123\nmark 456', {
+    mode: 'regex', pattern: '(?<=MARK )\\d+', maxMatches: 1, contextLines: 0,
+  });
+  assert.equal(insensitive.matchCount, 1);
+  assert.equal(insensitive.truncated, true);
+});
+
+test('regex queries reject oversized copies without changing other artifact modes', async () => {
+  const large = 'x'.repeat(8 * 1024 * 1024 + 1);
+  const regex = await queryArtifactContent(large, { mode: 'regex', pattern: '^x' });
+  assert.match(regex.error ?? '', /8 MiB/);
+  assert.equal(regex.totalBytes, large.length);
+  assert.equal(regex.totalLines, 1);
+  const range = await queryArtifactContent(large, { mode: 'range', limit: 3 });
+  assert.equal(range.content, 'xxx');
 });
 
 test('discoverProjectInstructions orders AGENTS.md then CLAUDE.md, stays in root, and warns on escalation', () => {

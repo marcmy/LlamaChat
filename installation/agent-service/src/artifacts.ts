@@ -1,3 +1,6 @@
+import { Worker } from 'node:worker_threads';
+import type { ArtifactRegexWorkerInput, ArtifactRegexWorkerResult } from './artifact-regex-worker.ts';
+
 export type ArtifactQueryMode = 'range' | 'search' | 'regex' | 'json_path' | 'symbol';
 
 export interface ArtifactQuery {
@@ -34,6 +37,11 @@ const MAX_JSON_CHARS = 32_768;
 const DEFAULT_JSON_CHARS = 16_384;
 const MAX_REGEX_LEN = 200;
 const MAX_REGEX_LINES = 50_000;
+// Bound the worker's input copy, wall-clock time and simultaneous isolates.
+const MAX_REGEX_BYTES = 8 * 1024 * 1024;
+const REGEX_TIMEOUT_MS = 1_000;
+const MAX_ACTIVE_REGEX_WORKERS = 2;
+let activeRegexWorkers = 0;
 const MAX_MATCHES_CAP = 100;
 const MAX_CONTEXT_LINES = 20;
 
@@ -157,6 +165,59 @@ function isLikelyUnsafeRegex(pattern: string): string | null {
     return 'Regex rejected: quantified backreferences are not allowed.';
   }
   return null;
+}
+
+function scanRegexLines(
+  input: ArtifactRegexWorkerInput,
+  signal?: AbortSignal
+): Promise<ArtifactRegexWorkerResult> {
+  if (signal?.aborted) return Promise.resolve({ error: 'Regex query cancelled.' });
+  if (activeRegexWorkers >= MAX_ACTIVE_REGEX_WORKERS) {
+    return Promise.resolve({ error: 'Regex queries are busy; retry shortly.' });
+  }
+
+  return new Promise((resolve) => {
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL('./artifact-regex-worker.ts', import.meta.url), {
+        workerData: input,
+        resourceLimits: { maxOldGenerationSizeMb: 96, maxYoungGenerationSizeMb: 16 },
+        // The matcher only needs its explicit input, not service credentials/environment.
+        env: {},
+        execArgv: [],
+      });
+    } catch {
+      resolve({ error: 'Unable to start regex query worker.' });
+      return;
+    }
+    activeRegexWorkers++;
+    let outcome: ArtifactRegexWorkerResult | undefined;
+    const finish = (result: ArtifactRegexWorkerResult) => {
+      if (outcome) return;
+      outcome = result;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      // Release the concurrency slot only after the worker actually exits.
+      void worker.terminate().catch(() => {
+        // The exit handler still owns cleanup and the slot.
+      });
+    };
+    const onAbort = () => finish({ error: 'Regex query cancelled.' });
+    const timer = setTimeout(
+      () => finish({ error: 'Regex query timed out; simplify the expression or use literal search.' }),
+      REGEX_TIMEOUT_MS
+    );
+    worker.once('message', (result: ArtifactRegexWorkerResult) => finish(result));
+    worker.once('error', () => finish({ error: 'Regex query worker failed.' }));
+    worker.once('exit', () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      activeRegexWorkers--;
+      resolve(outcome ?? { error: 'Regex query worker exited without a result.' });
+    });
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+  });
 }
 
 function clampInt(val: number | undefined, fallback: number, min: number, max: number): number {
@@ -294,8 +355,25 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-export function queryArtifactContent(fullText: string, query: ArtifactQuery): ArtifactQueryResult {
+export async function queryArtifactContent(
+  fullText: string,
+  query: ArtifactQuery,
+  signal?: AbortSignal
+): Promise<ArtifactQueryResult> {
   const totalBytes = Buffer.byteLength(fullText, 'utf8');
+  if (query.mode === 'regex' && totalBytes > MAX_REGEX_BYTES) {
+    // Keep the normal response metadata without allocating an oversized line array.
+    let totalLines = 1;
+    for (let i = fullText.indexOf('\n'); i !== -1; i = fullText.indexOf('\n', i + 1)) totalLines++;
+    return {
+      mode: 'regex',
+      content: '',
+      totalBytes,
+      totalLines,
+      matchCount: 0,
+      error: 'Regex query exceeds the 8 MiB artifact limit; use literal search or range instead.',
+    };
+  }
   const normalized = fullText.replace(/\r\n/g, '\n');
   const lines = normalized.split('\n');
   const totalLines = lines.length;
@@ -405,29 +483,19 @@ export function queryArtifactContent(fullText: string, query: ArtifactQuery): Ar
         error: unsafeReason,
       };
     }
-    let rx: RegExp;
-    try {
-      rx = new RegExp(pattern, query.caseSensitive ? '' : 'i');
-    } catch (err) {
-      return {
-        mode: 'regex',
-        content: '',
-        totalBytes,
-        totalLines,
-        matchCount: 0,
-        error: `Invalid regex: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-
     const maxMatches = clampInt(query.maxMatches, 25, 1, MAX_MATCHES_CAP);
     const contextLines = clampInt(query.contextLines, 2, 0, 10);
     const scanLimit = Math.min(lines.length, MAX_REGEX_LINES);
-    const matchIndices: number[] = [];
-    for (let i = 0; i < scanLimit && matchIndices.length < maxMatches; i++) {
-      if (rx.test(lines[i])) {
-        matchIndices.push(i);
-      }
+    const result = await scanRegexLines({
+      pattern,
+      caseSensitive: Boolean(query.caseSensitive),
+      lines: lines.slice(0, scanLimit),
+      maxMatches,
+    }, signal);
+    if ('error' in result) {
+      return { mode: 'regex', content: '', totalBytes, totalLines, matchCount: 0, error: result.error };
     }
+    const { matchIndices } = result;
 
     const { content, truncated } = collectContextHunks(lines, matchIndices, contextLines);
     return {
