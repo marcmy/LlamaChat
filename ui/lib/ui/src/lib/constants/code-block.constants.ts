@@ -33,11 +33,9 @@ export const CODE_BLOCK = {
   // plain-text language (e.g. `text:typescript`). Used by tool-call renderers
   // to recover the underlying highlight.js language.
   TEXT_LANGUAGE_PREFIX_REGEX: /^text:/,
-  // Whitespace-only empty lines (between start of string and first non-empty line).
-  // Used by trimCodePadding to drop leading/trailing phantom blank rows from LLM
-  // payload wrappers without touching internal blank lines.
+  /** @deprecated Use trimCodePadding for linear-time removal of padding from code. */
   TRIM_LEADING_PADDING_REGEX: /^(?:[ \t]*\n)+/,
-
+  /** @deprecated Use trimCodePadding for linear-time removal of padding from code. */
   TRIM_TRAILING_PADDING_REGEX: /(?:\n[ \t]*)+$/,
 } as const;
 

@@ -78,7 +78,11 @@ function scanPartialJson(args: string): Record<string, unknown> | null {
   if (escape) completed += "\\";
 
   if (inString) completed += '"';
-  else completed = completed.replace(/,?\s*$/, "");
+  else {
+    // Trim the suffix in one pass; remove at most one comma, keeping any whitespace before it.
+    completed = completed.trimEnd();
+    if (completed.endsWith(",")) completed = completed.slice(0, -1);
+  }
 
   for (let i = stack.length - 1; i >= 0; i--) completed += stack[i] === "{" ? "}" : "]";
 
