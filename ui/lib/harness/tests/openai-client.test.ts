@@ -66,6 +66,30 @@ describe("createOpenAIClient", () => {
     });
   });
 
+  it("removes only the trailing slashes from the configured server root", async () => {
+    const cases = [
+      ["http://x", "http://x"],
+      ["http://x///", "http://x"],
+      ["http://x/a//b/", "http://x/a//b"],
+      ["http://x/a///\n", "http://x/a///\n"],
+      ["/", ""],
+      ["", ""],
+    ];
+
+    for (const [baseUrl, expected] of cases) {
+      const { calls, fetch } = fakeFetch(sse());
+      await collect(createOpenAIClient({ baseUrl, fetch }).stream({ messages: [] }));
+      expect(calls[0].url).toBe(expected + "/v1/chat/completions");
+    }
+  });
+
+  it("preserves a long interior slash run and strips only the suffix", async () => {
+    const { calls, fetch } = fakeFetch(sse());
+    const baseUrl = "http://x/" + "/".repeat(100_000) + "segment";
+    await collect(createOpenAIClient({ baseUrl: baseUrl + "///", fetch }).stream({ messages: [] }));
+    expect(calls[0].url).toBe(baseUrl + "/v1/chat/completions");
+  });
+
   it("turns the chunks into events", async () => {
     const timings = { predicted_n: 2 };
     const { fetch } = fakeFetch(

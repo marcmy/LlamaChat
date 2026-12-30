@@ -1,5 +1,6 @@
 import { ContextOverflowError } from "./context-overflow.js";
 import { SSE_DATA_PREFIX, SSE_DONE_MARKER } from "./sse.js";
+import { trimTrailingSlashes } from "./trim-trailing-slashes.js";
 import type { InferenceClient, InferenceEvent, PartialToolCall } from "./types.js";
 
 const CHAT_COMPLETIONS_PATH = "/v1/chat/completions";
@@ -77,7 +78,7 @@ async function errorFromResponse(response: Response): Promise<Error> {
  */
 export function createOpenAIClient(options: OpenAIClientOptions): InferenceClient {
   const { apiKey, baseUrl, headers, model, params } = options;
-  const url = baseUrl.replace(/\/+$/, "") + CHAT_COMPLETIONS_PATH;
+  const url = trimTrailingSlashes(baseUrl) + CHAT_COMPLETIONS_PATH;
 
   return {
     async *stream({ messages, signal, tools }): AsyncGenerator<InferenceEvent> {

@@ -1,6 +1,8 @@
 // What the tool calls of a stretch of conversation acted on, kept in code rather than left to a summary: a
 // compaction that replaces those calls with prose would otherwise lose the files a run read and changed.
 
+import { trimTrailingSlashes } from "../trim-trailing-slashes.js";
+
 /** What a stretch of tool calls acted on. */
 export interface ToolActivity {
   /** Paths written or edited, in the order first touched. */
@@ -58,8 +60,8 @@ const HOME_PREFIX = /^~(?=\/|$)/;
  * stands for `home`.
  */
 export function pathUnder(path: string, cwd?: string, home?: string): string {
-  const base = cwd?.replace(/\/+$/, "");
-  const full = home ? path.replace(HOME_PREFIX, home.replace(/\/+$/, "")) : path;
+  const base = cwd ? trimTrailingSlashes(cwd) : cwd;
+  const full = home ? path.replace(HOME_PREFIX, trimTrailingSlashes(home)) : path;
 
   if (!base) return path;
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { pathUnder } from "../src/trace/activity.js";
 import {
   createTracePhraser,
   emptyToolActivity,
@@ -72,6 +73,26 @@ describe("collectToolActivity", () => {
 
     expect(activity.read).toEqual([]);
     expect(activity.modified).toEqual(["a.ts"]);
+  });
+});
+
+describe("pathUnder", () => {
+  it("keeps path and home semantics when removing trailing separators", () => {
+    expect(pathUnder("/work/repo/file", "/work/repo///")).toBe("file");
+    expect(pathUnder("/work/repo", "/work/repo///")).toBe(".");
+    expect(pathUnder("/work/repository/file", "/work/repo///")).toBe("/work/repository/file");
+    expect(pathUnder("~/repo/file", "/home/me/repo//", "/home/me///")).toBe("file");
+    expect(pathUnder("~/notes", "/home/me/repo", "/home/me///")).toBe("~/notes");
+    expect(pathUnder("/file", "/", "/")).toBe("/file");
+    expect(pathUnder("/file", undefined, "/")).toBe("/file");
+    expect(pathUnder("/a//b/file", "/a//b/", undefined)).toBe("file");
+    expect(pathUnder("/a/file", "/a/\n")).toBe("/a/file");
+  });
+  it("preserves long interior slash runs in paths, cwd and home", () => {
+    const home = "/home/" + "/".repeat(100_000) + "me";
+    const cwd = home + "/repo";
+    expect(pathUnder("~/repo/file", cwd + "//", home + "///")).toBe("file");
+    expect(pathUnder(cwd + "/file", cwd + "//")).toBe("file");
   });
 });
 

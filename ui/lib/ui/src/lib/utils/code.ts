@@ -144,9 +144,23 @@ export async function loadHighlightLanguages(
  * the body; internal blank lines stay.
  */
 export function trimCodePadding(code: string): string {
-  return code
-    .replace(CODE_BLOCK.TRIM_LEADING_PADDING_REGEX, "")
-    .replace(CODE_BLOCK.TRIM_TRAILING_PADDING_REGEX, "");
+  // Scan the two ends once, remembering the last/first newline rather than
+  // revisiting a run of blank rows for each possible suffix match.
+  let start = 0;
+  for (let i = 0; i < code.length; i++) {
+    const char = code[i];
+    if (char === "\n") start = i + 1;
+    else if (char !== " " && char !== "\t") break;
+  }
+
+  let end = code.length;
+  for (let i = end - 1; i >= start; i--) {
+    const char = code[i];
+    if (char === "\n") end = i;
+    else if (char !== " " && char !== "\t") break;
+  }
+
+  return code.slice(start, end);
 }
 
 function escapeCode(code: string): string {

@@ -30,6 +30,22 @@ describe("parsePartialJsonArgs", () => {
     expect(parsePartialJsonArgs("[1, 2]")).toBeNull();
   });
 
+  it("closes containers while preserving the previous whitespace and comma rules", () => {
+    expect(parsePartialJsonArgs('{"items":[1, 2, \r\n\t')).toEqual({ items: [1, 2] });
+    expect(parsePartialJsonArgs('{"items":[1, 2\u00a0')).toEqual({ items: [1, 2] });
+    expect(parsePartialJsonArgs('{"items":[1, 2\u00a0, ')).toBeNull();
+    expect(parsePartialJsonArgs('{"items":[1, 2,, ')).toBeNull();
+    expect(parsePartialJsonArgs('{"text":"value,  ')).toEqual({ text: "value,  " });
+    expect(parsePartialJsonArgs('{"items":[1, 2,  x')).toBeNull();
+  });
+
+  it("handles long internal and trailing whitespace in streamed arguments", () => {
+    const whitespace = " ".repeat(100_000);
+    expect(parsePartialJsonArgs('{"items":[1,' + whitespace + '2')).toEqual({ items: [1, 2] });
+    expect(parsePartialJsonArgs('{"items":[1,2,' + whitespace)).toEqual({ items: [1, 2] });
+    expect(parsePartialJsonArgs('{"items":[1,' + whitespace + 'x')).toBeNull();
+  });
+
   it("reads one field of a whole-file argument without parsing it", () => {
     expect(extractToolArgString('{"content": "x\\"y", "path": "a\\\\b.ts"}', ["file_path", "path"])).toBe("a\\b.ts");
   });
