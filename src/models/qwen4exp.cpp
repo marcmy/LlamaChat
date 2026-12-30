@@ -1,4 +1,5 @@
 #include "models.h"
+#include "kpool-layout.h"
 #include "gdn-layout.h"
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
@@ -79,6 +80,9 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     if (hparams.indexer_kpool == 1 || (hparams.indexer_kpool > 0 && hparams.indexer_top_k % hparams.indexer_kpool != 0)) {
         throw std::runtime_error(format("QSA needs a compress ratio above 1 that divides the budget, got %u and %u",
                                         hparams.indexer_kpool, hparams.indexer_top_k));
+    }
+    if (hparams.indexer_kpool != 0) {
+        kpool_validate_metadata(hparams.indexer_kpool, hparams.indexer_top_k);
     }
     // the reference groups the visible tokens in cache order and always keeps the tail
     hparams.indexer_kpool_row         = 2; // raw key | pooled key
@@ -806,9 +810,10 @@ public:
 
         GGML_ASSERT(n_kv >= n_tokens && pool_mask->ne[1] == n_tokens);
 
-        std::vector<int32_t> pidx(kpool*n_pool, n_kv);
-        std::vector<int32_t> tidx((kpool - 1)*n_tokens, n_kv);
-        std::vector<int32_t> ppos(4*n_pool, 0);
+        const size_t tail_stride = kpool - 1;
+        std::vector<int32_t> pidx(kpool_host_count<int32_t>(n_pool, kpool), n_kv);
+        std::vector<int32_t> tidx(kpool_host_count<int32_t>(n_tokens, tail_stride), n_kv);
+        std::vector<int32_t> ppos(kpool_host_count<int32_t>(n_pool, 4), 0);
 
         std::vector<llama_seq_id> pool_seq;
         std::vector<int32_t>      pool_last; // a block is visible from its last member on
@@ -820,7 +825,7 @@ public:
             members.push_back(i);
 
             if ((int64_t) members.size() < kpool) {
-                std::copy(members.begin(), members.end(), tidx.begin() + i*(kpool - 1));
+                std::copy(members.begin(), members.end(), tidx.begin() + kpool_row_offset(uint32_t(i), tail_stride, tidx.size()));
                 continue;
             }
 
@@ -835,7 +840,7 @@ public:
             members.clear();
         }
 
-        std::vector<ggml_fp16_t> mask(n_pool*n_tokens, ggml_fp32_to_fp16(-INFINITY));
+        std::vector<ggml_fp16_t> mask(kpool_host_count<ggml_fp16_t>(n_pool, n_tokens), ggml_fp32_to_fp16(-INFINITY));
         for (int64_t i = 0; i < n_tokens; ++i) {
             for (size_t b = 0; b < pool_seq.size(); ++b) {
                 if (pool_seq[b] == ubatch->seq_id[i][0] && pool_last[b] <= i) {
@@ -881,7 +886,7 @@ public:
     // union of the group's picked blocks plus each token's own tail. a list then takes the same bytes at every group
     // size, so the prompt-size reserve graph covers them all
     static uint32_t n_sel_rows(uint32_t n_sel, uint32_t n_group) {
-        return n_group*GGML_PAD(n_sel, 256);
+        return kpool_group_rows(n_sel, n_group);
     }
 
     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
@@ -921,6 +926,16 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     const uint32_t kpool  = hparams.indexer_kpool;
     const uint32_t n_pool = mctx_hyb->get_n_kpool();
+    const uint32_t n_kv = kpool_cell_count(mctx_idx->get_n_kv());
+    const uint32_t n_new = mctx_hyb->get_n_kpool_new();
+    const uint32_t n_sel = kpool_selection_width(kpool, hparams.indexer_top_k, n_pool, true);
+    const uint32_t n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    const int64_t n_flat = kpool_gather_count(kpool, n_new);
+    if (n_group > 0) {
+        kpool_group_rows(n_sel, n_group);
+    } else if (!cparams.fused_top_k_mask) {
+        kpool_check_float_dump(n_kv, n_sel, false);
+    }
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
@@ -940,20 +955,19 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
-    inp->n_kv  = mctx_idx->get_n_kv();
-    inp->n_new = mctx_hyb->get_n_kpool_new();
-    // the top blocks plus the tail
-    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->n_kv  = n_kv;
+    inp->n_new = n_new;
+    inp->n_sel = n_sel;
+    inp->n_group = n_group;
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
     // one view for all layers: each view of a host input is a separate upload
-    inp->new_pool_flat = ggml_reshape_1d(ctx0, inp->new_pool_idxs, kpool*inp->n_new);
+    inp->new_pool_flat = ggml_reshape_1d(ctx0, inp->new_pool_idxs, n_flat);
     // one scatter row per new pool, each a distinct rep row (see kpool_build_state)
     inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, inp->n_new);
     ggml_set_input(inp->new_pool_rep);
-    inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
+    inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, int64_t(4)*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
@@ -962,22 +976,33 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 // same inputs without memory: one block per kpool tokens, new_pool_pos holds the position of each block
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool_no_mem() {
     const uint32_t kpool  = hparams.indexer_kpool;
+    kpool_validate_metadata(kpool, hparams.indexer_top_k);
+    const uint32_t n_kv = kpool_cell_count((uint64_t(n_tokens) + 255)/256*256);
     const uint32_t n_pool = std::max<uint32_t>(n_tokens / kpool, 1);
+    const uint32_t n_sel = kpool_selection_width(kpool, hparams.indexer_top_k, n_pool, true);
+    kpool_gather_count(kpool, n_pool);
+    kpool_host_count<int32_t>(n_pool, kpool);
+    kpool_host_count<int32_t>(n_tokens, kpool - 1);
+    kpool_host_count<int32_t>(n_pool, 4);
+    kpool_host_count<ggml_fp16_t>(n_pool, n_tokens);
+    if (!cparams.fused_top_k_mask) {
+        kpool_check_float_dump(n_kv, n_sel, false);
+    }
 
     auto inp = std::make_unique<llm_graph_input_kpool>(nullptr, kpool);
 
     inp->pool_idxs    = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
     inp->pool_mask    = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs    = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
-    inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*n_pool);
+    inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, int64_t(4)*n_pool);
     for (ggml_tensor * t : { inp->pool_idxs, inp->pool_mask, inp->tail_idxs, inp->new_pool_pos }) {
         ggml_set_input(t);
         ggml_build_forward_expand(gf, t);
     }
 
     // padded as build_attn_inp_no_cache() does, the padded cells are never selected
-    inp->n_kv  = GGML_PAD(n_tokens, 256);
-    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+    inp->n_kv  = n_kv;
+    inp->n_sel = n_sel;
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }

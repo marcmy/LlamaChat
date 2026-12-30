@@ -1,4 +1,5 @@
 #include "models.h"
+#include "kpool-layout.h"
 #include "llama-memory-hybrid-idx.h"
 
 // GLM5-Next (GLM-5.3-Flash): hybrid KDA (linear) + nope MLA with a k-pool DSA indexer,
@@ -42,7 +43,7 @@ void llama_model_glm5_next::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,             hparams.indexer_top_k);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL,             hparams.indexer_kpool);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, hparams.indexer_kpool_select_tail, false);
-    GGML_ASSERT(hparams.indexer_kpool > 1 && hparams.indexer_top_k % hparams.indexer_kpool == 0);
+    kpool_validate_metadata(hparams.indexer_kpool, hparams.indexer_top_k);
     std::fill(hparams.is_indexer_full_impl.begin(), hparams.is_indexer_full_impl.end(), 1);
     ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), false);
 
@@ -331,6 +332,16 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     // a ubatch that completes no pool still builds one dummy entry, so the graph does not
     // change shape every kpool tokens
     const uint32_t n_new = std::max(mctx_hyb->get_n_kpool_new(), 1u);
+    kpool_cell_count(n_kv);
+    const uint32_t n_sel = kpool_selection_width(kpool, hparams.indexer_top_k, n_pool, hparams.indexer_kpool_select_tail);
+    const int64_t n_flat = kpool_gather_count(kpool, n_new);
+    if (!cparams.fused_top_k_mask) {
+        kpool_check_float_dump(n_kv, n_sel, true);
+        // The fallback casts the sorted pool IDs through float as well.
+        if (n_pool > (uint32_t(1) << 24)) {
+            throw std::runtime_error("k-pool fallback pool IDs exceed exact float index range");
+        }
+    }
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
@@ -353,9 +364,7 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
 
     // selection width: the top pools plus the optional tail, also the sparse attention bound
     {
-        const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-        const int64_t n_sel      = kpool*n_top_pool + (hparams.indexer_kpool_select_tail ? kpool - 1 : 0);
-        inp->n_sel = (uint32_t) n_sel;
+        inp->n_sel = n_sel;
 
         // the scatter maps the dead slots of this mask to dump rows, the fused mask op reads liveness from the scores instead
         if (!cparams.fused_top_k_mask) {
@@ -368,7 +377,7 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
 
     inp->n_new = n_new;
 
-    inp->new_pool_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, kpool*n_new);
+    inp->new_pool_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_flat);
     ggml_set_input(inp->new_pool_idxs);
     // one scatter row per new pool, each a distinct rep row (see kpool_build_state)
     inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new);

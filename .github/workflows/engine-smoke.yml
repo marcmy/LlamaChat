@@ -65,7 +65,7 @@ jobs:
             -DLLAMA_BUILD_UI=OFF \
             -DLLAMA_USE_PREBUILT_UI=OFF
       - name: Build selected CPU test and converter targets
-        run: cmake --build build --parallel 2 --target test-quantize-fns test-rope test-kv-cache llama-convert-llama2c-to-ggml test-rwkv-graph test-repack test-tensor-split test-output-arithmetic test-dsv4-state-arithmetic
+        run: cmake --build build --parallel 2 --target test-quantize-fns test-rope test-kv-cache llama-convert-llama2c-to-ggml test-rwkv-graph test-qsa-pool-layout test-repack test-tensor-split test-output-arithmetic test-dsv4-state-arithmetic
       - name: Build and run CPU wide operation layout regression
         run: |
           cmake --build build --parallel 2 --target test-ops-wide-layout
@@ -78,16 +78,16 @@ jobs:
           ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-http-proxy-config|test-model-resolution)$'
       - name: Run llama2.c checkpoint conversion regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-convert-llama2c-checkpoint$'
-      - name: Run GDN, sparse indexer, DFlash2 and T5 metadata regressions
+      - name: Run GDN, sparse indexer, k-pool, DFlash2 and T5 metadata regressions
         run: |
           cmake --build build --parallel 2 --target test-llama-archs
-          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-qwen-gdn-metadata|test-indexer-metadata|test-dflash2-metadata|test-t5-bucket-metadata|test-t5-bucket-inference)$'
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-qwen-gdn-metadata|test-indexer-metadata|test-kpool-metadata|test-dflash2-metadata|test-t5-bucket-metadata|test-t5-bucket-inference)$'
       - name: Run imatrix chunk range regression
         run: |
           cmake --build build --parallel 2 --target llama-imatrix test-llama-archs
           ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-imatrix-chunk-range$'
-      - name: Run recurrent graph view arithmetic and inference regressions
-        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-rwkv-graph|test-recurrent-store-inference|test-recurrent-rollback-inference)$'
+      - name: Run recurrent and QSA graph view arithmetic and inference regressions
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-rwkv-graph|test-qsa-pool-layout|test-recurrent-store-inference|test-recurrent-rollback-inference)$'
       - name: Run embedding math gradual-underflow regression
         shell: bash
         run: |
