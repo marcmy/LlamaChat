@@ -285,6 +285,21 @@ static std::pair<httplib::Client, common_http_url> common_http_client(const std:
 
     if (!proxy_url.empty() && !common_http_is_loopback(parts.host) &&
         !common_http_proxy_bypass(getenv_s("NO_PROXY", "no_proxy"), parts.host)) {
+        // cpp-httplib supports a plaintext HTTP proxy (including CONNECT for
+        // HTTPS destinations), not TLS to the proxy itself. Reject an explicit
+        // HTTPS proxy before parsing or falling back to a direct connection.
+        const auto proxy_scheme_end = proxy_url.find("://");
+        const auto proxy_scheme_start = proxy_url.find_first_not_of(" \t\r\n");
+        if (proxy_scheme_end != std::string::npos && proxy_scheme_start < proxy_scheme_end) {
+            auto proxy_scheme = proxy_url.substr(proxy_scheme_start, proxy_scheme_end - proxy_scheme_start);
+            std::transform(proxy_scheme.begin(), proxy_scheme.end(), proxy_scheme.begin(), [](char c) {
+                return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
+            });
+            if (proxy_scheme == "https") {
+                throw std::runtime_error("HTTPS proxy URLs are not supported (TLS to the proxy is unavailable); "
+                                         "use http:// only for a trusted plaintext HTTP proxy");
+            }
+        }
         try {
             common_http_url proxy = common_http_parse_url(proxy_url);
             cli.set_proxy(proxy.host, proxy.port);
