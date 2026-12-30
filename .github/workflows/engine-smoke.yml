@@ -68,6 +68,10 @@ jobs:
         run: cmake --build build --parallel 2 --target test-quantize-fns test-rope test-kv-cache llama-convert-llama2c-to-ggml test-rwkv-graph test-repack test-tensor-split test-output-arithmetic test-dsv4-state-arithmetic
       - name: Run synthetic CPU tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-quantize-fns|test-rope|test-kv-cache)$'
+      - name: Run HTTP proxy and model resolution regressions
+        run: |
+          cmake --build build --parallel 2 --target test-http-proxy-config test-model-resolution
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-http-proxy-config|test-model-resolution)$'
       - name: Run llama2.c checkpoint conversion regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-convert-llama2c-checkpoint$'
       - name: Run RWKV graph view arithmetic regression
