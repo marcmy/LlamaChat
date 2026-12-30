@@ -93,6 +93,20 @@ void mtmd_image_f32::resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image
     }
 }
 
+mtmd_image_filter_layout mtmd_image_filter_layout::make(int out_size, double support) {
+    const double radius = std::ceil(support);
+    if (out_size <= 0 || !(radius >= 0 && radius <= (std::numeric_limits<int>::max() - 1) / 2)) {
+        throw std::runtime_error("image filter kernel is out of range");
+    }
+    const int ksize = static_cast<int>(radius) * 2 + 1;
+    // Temporary floating-point and final integer coefficient tables have the same number of elements.
+    const size_t limit = std::min(std::vector<double>().max_size(), std::vector<int32_t>().max_size());
+    if (size_t(out_size) > limit / size_t(ksize)) {
+        throw std::runtime_error("image filter coefficient count is out of range");
+    }
+    return {ksize, size_t(out_size) * ksize};
+}
+
 // set of tools to manipulate images
 // in the future, we can have HW acceleration by allowing this struct to access 3rd party lib like imagick or opencv
 struct img_tool {
@@ -370,13 +384,13 @@ private:
         //   weights - [OUTPUT] Array of size outSize*ksize storing fixed-point filter weights:
         //             kk[xx*ksize + x] = weight for input pixel x contributing to output pixel xx
         //
-        // Returns: kernel size (ksize) - number of input pixels that contribute to each output pixel
+        // Returns: checked kernel size and coefficient table layout
         auto precompute_weights = [&](int inSize, int outSize,
-                                     std::vector<int> & bounds, std::vector<int32_t> & weights) -> int {
+                                     std::vector<int> & bounds, std::vector<int32_t> & weights) -> mtmd_image_filter_layout {
             GGML_ASSERT(inSize > 0 && outSize > 0);
             double support, scale, filterscale;
             double center, ww, ss;
-            int xx, x, ksize, xmin, xmax;
+            int xx, x, xmin, xmax;
 
             // Calculate scaling factor: ratio of input range to output size
             filterscale = scale = static_cast<double>(inSize) / outSize;
@@ -388,9 +402,9 @@ private:
 
             // Determine filter support radius and kernel size
             support = filter_support * filterscale;  // Widen filter when downsampling
-            ksize = static_cast<int>(std::ceil(support)) * 2 + 1;  // Total pixels in kernel
-
-            std::vector<double> pre_weights((size_t) outSize * ksize);  // Temporary weights
+            const auto layout = mtmd_image_filter_layout::make(outSize, support);
+            const int ksize = layout.ksize;
+            std::vector<double> pre_weights(layout.count);  // Temporary weights
             bounds.resize((size_t) outSize * 2);
 
 
@@ -402,15 +416,9 @@ private:
                 ss = 1.0 / filterscale;  // Scale factor for filter function
 
                 // Determine the range of input pixels that contribute to this output pixel
-                xmin = static_cast<int>(center - support + 0.5);
-                if (xmin < 0) {
-                    xmin = 0;
-                }
-
-                xmax = static_cast<int>(center + support + 0.5);
-                if (xmax > inSize) {
-                    xmax = inSize;
-                }
+                // Clamp in floating point, before narrowing to the source index type.
+                xmin = static_cast<int>(std::max(0.0, center - support + 0.5));
+                xmax = static_cast<int>(std::min(double(inSize), center + support + 0.5));
 
                 xmax -= xmin;
 
@@ -418,20 +426,20 @@ private:
                 for (x = 0; x < xmax; x++) {
                     // Distance from input pixel center to output pixel center in input space
                     double w = resample_filter((x + xmin - center + 0.5) * ss);
-                    pre_weights[(size_t) xx * ksize + x] = w;
+                    pre_weights[layout.offset(xx) + x] = w;
                     ww += w;  // Accumulate for normalization
                 }
 
                 // Normalize weights to sum to 1.0 (preserves brightness)
                 for (x = 0; x < xmax; x++) {
                     if (ww != 0.0) {
-                        pre_weights[(size_t) xx * ksize + x] /= ww;
+                        pre_weights[layout.offset(xx) + x] /= ww;
                     }
                 }
 
                 // Zero-pad remaining kernel positions
                 for (; x < ksize; x++) {
-                    pre_weights[(size_t) xx * ksize + x] = 0;
+                    pre_weights[layout.offset(xx) + x] = 0;
                 }
 
                 // Store input pixel range for this output pixel
@@ -441,7 +449,7 @@ private:
 
             // Convert floating-point coefficients to fixed-point integers
             // Formula: int32 = round(float * 2^PRECISION_BITS)
-            weights.resize((size_t) outSize * ksize);
+            weights.resize(layout.count);
 
             // torchvision rounds the weights to int16, with as many fractional bits as the largest weight allows;
             // scaled back to PRECISION_BITS, they give the same output in the passes below
@@ -457,20 +465,20 @@ private:
 
             const double fxp_scale = std::ldexp(1.0, precision); // 1.0 * 2^precision
 
-            for (size_t i = 0; i < (size_t) outSize * ksize; i++) {
+            for (size_t i = 0; i < layout.count; i++) {
                 // Pillow adds +/- 0.5 then truncates toward zero; std::round would round twice
                 const double rounded = pre_weights[i] * fxp_scale + (pre_weights[i] < 0 ? -0.5 : 0.5);
                 weights[i] = static_cast<int32_t>(rounded) * (1 << (PRECISION_BITS - precision));
             }
 
-            return ksize;
+            return layout;
         };
 
         // Horizontal resampling pass
         // Resizes width from src to out_nx, preserving height
         auto resample_horizontal = [&](const uint8_t * src, int in_nx, int in_ny,
                                        int out_nx,
-                                       int ksize, const std::vector<int> & bounds, const std::vector<int32_t> & weights) {
+                                       const mtmd_image_filter_layout & layout, const std::vector<int> & bounds, const std::vector<int32_t> & weights) {
             std::vector<uint8_t> out((size_t) out_nx * in_ny * 3);
 
             // Process each row independently
@@ -482,7 +490,7 @@ private:
                 for (int xx = 0; xx < out_nx; xx++) {
                     const int xmin = bounds[xx * 2 + 0];  // First input pixel index
                     const int xcnt = bounds[xx * 2 + 1];  // Number of input pixels
-                    const int32_t * k = &weights[xx * ksize];
+                    const int32_t * k = &weights[layout.offset(xx)];
                     const uint8_t * p = src_row + (size_t) xmin * 3;
 
                     // Accumulators for RGB channels, with rounding bias (0.5 in fixed-point)
@@ -513,7 +521,7 @@ private:
         // Accumulates whole rows at once (contiguous access, auto-vectorizes well)
         auto resample_vertical = [&](const uint8_t * src, int in_nx,
                                      int out_ny,
-                                     int ksize, const std::vector<int> & bounds, const std::vector<int32_t> & weight) {
+                                     const mtmd_image_filter_layout & layout, const std::vector<int> & bounds, const std::vector<int32_t> & weight) {
             const size_t row_elems = (size_t) in_nx * 3;
             std::vector<uint8_t> out(row_elems * out_ny);
             std::vector<int32_t> acc(row_elems);
@@ -522,7 +530,7 @@ private:
             for (int yy = 0; yy < out_ny; yy++) {
                 const int ymin = bounds[yy * 2 + 0];  // First input row index
                 const int ycnt = bounds[yy * 2 + 1];  // Number of input rows
-                const int32_t * k = &weight[yy * ksize];
+                const int32_t * k = &weight[layout.offset(yy)];
 
                 // Rounding bias (0.5 in fixed-point)
                 std::fill(acc.begin(), acc.end(), 1 << (PRECISION_BITS - 1));
@@ -557,34 +565,51 @@ private:
                                      " is out of range (max " + std::to_string(max_resize_dim) + ")");
         }
 
+        // Source dimensions are not limited by the target resize cap (raw RGB callers are supported).
+        auto rgb_bytes = [](int width, int height) {
+            const size_t limit = std::vector<uint8_t>().max_size();
+            if (width <= 0 || height <= 0 || size_t(width) > limit / 3 / size_t(height)) {
+                throw std::runtime_error("image resize buffer size is out of range");
+            }
+            return size_t(width) * height * 3;
+        };
+        if (img.get_ro_buf().size() != rgb_bytes(src_width, src_height)) {
+            throw std::runtime_error("image resize source buffer does not match dimensions");
+        }
+        (void) rgb_bytes(target_width, src_height); // horizontal intermediate
+        (void) rgb_bytes(target_width, target_height); // final output
+        if (target_height != src_height && size_t(target_width) > std::vector<int32_t>().max_size() / 3) {
+            throw std::runtime_error("image resize accumulator size is out of range");
+        }
+
         bool need_horizontal = (target_width != src_width);
         bool need_vertical = (target_height != src_height);
 
         // Precompute filter coefficients for both dimensions
         std::vector<int> bounds_horiz, bounds_vert;
         std::vector<int32_t> weights_horiz, weights_vert;
-        int ksize_horiz = 0, ksize_vert = 0;
+        mtmd_image_filter_layout layout_horiz, layout_vert;
 
         if (need_horizontal) {
-            ksize_horiz = precompute_weights(src_width, target_width, bounds_horiz, weights_horiz);
+            layout_horiz = precompute_weights(src_width, target_width, bounds_horiz, weights_horiz);
         }
 
         if (need_vertical) {
-            ksize_vert = precompute_weights(src_height, target_height, bounds_vert, weights_vert);
+            layout_vert = precompute_weights(src_height, target_height, bounds_vert, weights_vert);
         }
 
         // Perform two-pass resampling
         const uint8_t * src = img.get_ro_buf().data();
         if (need_horizontal && need_vertical) {
-            auto temp = resample_horizontal(src, src_width, src_height, target_width, ksize_horiz, bounds_horiz, weights_horiz);
+            auto temp = resample_horizontal(src, src_width, src_height, target_width, layout_horiz, bounds_horiz, weights_horiz);
             dst.set_size({target_width, target_height}, false);
-            dst.cpy_buf(resample_vertical(temp.data(), target_width, target_height, ksize_vert, bounds_vert, weights_vert));
+            dst.cpy_buf(resample_vertical(temp.data(), target_width, target_height, layout_vert, bounds_vert, weights_vert));
         } else if (need_horizontal) {
             dst.set_size({target_width, src_height}, false);
-            dst.cpy_buf(resample_horizontal(src, src_width, src_height, target_width, ksize_horiz, bounds_horiz, weights_horiz));
+            dst.cpy_buf(resample_horizontal(src, src_width, src_height, target_width, layout_horiz, bounds_horiz, weights_horiz));
         } else if (need_vertical) {
             dst.set_size({src_width, target_height}, false);
-            dst.cpy_buf(resample_vertical(src, src_width, target_height, ksize_vert, bounds_vert, weights_vert));
+            dst.cpy_buf(resample_vertical(src, src_width, target_height, layout_vert, bounds_vert, weights_vert));
         } else {
             // No resizing needed - direct copy
             dst.set_size(img.get_size(), false);
@@ -1041,13 +1066,17 @@ mtmd_image_size mtmd_image_preprocessor_lfm3vl::target_size(const mtmd_image_siz
 // The canvas is ceil-aligned to patch_size*n_merge and fitted to the token budget.
 // Only rescaled to meet the budget and sits top-left, with black padding on the right and bottom
 mtmd_image_preproc_out mtmd_image_preprocessor_glm5v::preprocess(const mtmd_image_u8 & img) const {
-    GGML_ASSERT(hparams.image_min_pixels > 0 && hparams.image_max_pixels > 0);
-
-    const int64_t factor  = hparams.patch_size * hparams.n_merge;
+    const int64_t factor  = int64_t(hparams.patch_size) * hparams.n_merge;
     const int64_t min_px  = hparams.image_min_pixels; // single-frame pixel counts
     const int64_t max_px  = hparams.image_max_pixels;
     const int64_t height  = img.get_size().height;
     const int64_t width   = img.get_size().width;
+    // At least one merged patch must fit. This also bounds the alignment and
+    // guarantees the final canvas dimensions fit in int (max_px is int32_t).
+    if (hparams.patch_size <= 0 || hparams.n_merge <= 0 || height <= 0 || width <= 0 ||
+            min_px <= 0 || max_px < min_px || factor > max_px / factor) {
+        throw std::runtime_error("GLM5V image geometry or pixel budget is out of range");
+    }
 
     auto align = [factor](int64_t v) { return (v + factor - 1) / factor * factor; };
 
@@ -1080,6 +1109,13 @@ mtmd_image_preproc_out mtmd_image_preprocessor_glm5v::preprocess(const mtmd_imag
         }
         canvas_h = best_h;
         canvas_w = best_w;
+    }
+
+    // The RGB byte canvas and normalized float image both use three elements
+    // per pixel; their element counts must also be representable on 32-bit hosts.
+    const size_t canvas_limit = std::min(std::vector<uint8_t>().max_size(), std::vector<float>().max_size());
+    if (!img.is_placeholder() && uint64_t(canvas_h * canvas_w) > canvas_limit / 3) {
+        throw std::runtime_error("GLM5V image canvas is out of range");
     }
 
     // Scaled to fit the canvas, and never upscaled, unless below the min budget

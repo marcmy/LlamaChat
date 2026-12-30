@@ -972,6 +972,15 @@ struct mtmd_model_loader {
                         get_f32(KEY_SWIGLU_CLAMP, hparams.swiglu_clamp, true);
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
+                        // The legacy token-budget helpers below use int products for
+                        // merged patch area and pixel counts. Validate before either.
+                        const int64_t factor = int64_t(hparams.patch_size) * hparams.n_merge;
+                        const int max_tokens = std::max(hparams.custom_image_min_tokens,
+                                hparams.custom_image_max_tokens > 0 ? hparams.custom_image_max_tokens : 46*46);
+                        const int64_t max_patch_area = std::numeric_limits<int>::max() / max_tokens;
+                        if (hparams.patch_size <= 0 || hparams.n_merge <= 0 || factor > max_patch_area / factor) {
+                            throw std::runtime_error("GLM5V patch geometry or token budget is out of range");
+                        }
                         hparams.set_limit_image_tokens();
                         hparams.set_default_max_tokens(46*46);
                     } break;
