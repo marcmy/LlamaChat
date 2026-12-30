@@ -45,10 +45,22 @@ export const LLAMA_UI_DEPENDENCIES = Object.keys({
 }).sort();
 
 /** The entry points as Vite aliases. */
-export const LLAMA_UI_ALIASES = LLAMA_UI_EXPORTS.map(([specifier, path]) => ({
-	find: new RegExp(`^${specifier.replace(/[.]/g, '\\.').replace('*', '(.+)')}$`),
-	replacement: path.replace('*', '$1')
-}));
+export const LLAMA_UI_ALIASES = LLAMA_UI_EXPORTS.map(([specifier, path]) => {
+	// Match literal segments, with at most one wildcard in the export template.
+	// The checkout's absolute path is not part of the template: a directory
+	// can itself contain "*" or replacement-string metacharacters like "$&".
+	const specifierParts = specifier.split('*');
+	const targetParts = path.slice(source.length).split('*');
+	if (specifierParts.length > 2 || specifierParts.length !== targetParts.length) {
+		throw new Error(`Invalid Llama UI alias template: ${specifier}`);
+	}
+
+	targetParts[0] = source + targetParts[0];
+	return {
+		find: new RegExp(`^${specifierParts.map((part) => RegExp.escape(part)).join('(.+)')}$`),
+		replacement: targetParts.map((part) => part.replace(/\$/g, '$$$$')).join('$1')
+	};
+});
 
 /**
  * The entry points and the dependencies as TypeScript paths.
