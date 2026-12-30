@@ -200,6 +200,7 @@ static void usage(char ** argv) {
 #ifdef LLAMA_TEST_MODEL_METADATA
     LOG("  --qwen-gdn               Validate Qwen GDN metadata and run small CPU inference controls\n");
     LOG("  --indexer-metadata        Validate sparse indexer projection metadata\n");
+    LOG("  --kpool-metadata          Validate QSA and GLM k-pool metadata\n");
     LOG("  --dflash2-metadata       Validate DFlash2 selector lattice metadata\n");
     LOG("  --t5-bucket-metadata     Validate T5 relative attention buckets\n");
 #endif
@@ -1708,6 +1709,74 @@ static int test_indexer_metadata(size_t seed, float stdev) {
     return ok ? 0 : 1;
 }
 
+static int test_kpool_metadata(size_t seed, float stdev) {
+    bool ok = true;
+    for (llm_arch arch : {LLM_ARCH_QWEN4EXP, LLM_ARCH_GLM5_NEXT}) {
+        auto params = llama_model_default_params();
+        params.no_alloc = true;
+        auto no_data = [](ggml_tensor *, void *) { GGML_ABORT("metadata test must not allocate tensors"); };
+        auto load_metadata = [&](gguf_context * data) {
+            std::vector<std::string> splits;
+            llama_model_loader loader(data, no_data, nullptr, "", splits, nullptr,
+                    params.load_mode, params.check_tensors, params.no_alloc, params.load_mtp, nullptr, nullptr);
+            llama_model_ptr model(llama_model_create(loader, params));
+            model->load_hparams(loader);
+            return model;
+        };
+        auto ordinary = get_gguf_ctx(arch, true);
+        auto normal = load_metadata(ordinary.get());
+        const uint32_t n_layer = normal->hparams.n_layer_all;
+        auto set_ratio = [&](gguf_context * data, uint32_t ratio, uint32_t budget) {
+            kv_writer ms(arch, data);
+            if (arch == LLM_ARCH_QWEN4EXP) {
+                ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>(n_layer, ratio));
+            } else {
+                ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL, ratio);
+            }
+            ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, budget);
+        };
+        auto bad = get_gguf_ctx(arch, true);
+        set_ratio(bad.get(), 2147483649u, 2147483649u);
+        try {
+            auto accepted = load_metadata(bad.get());
+            fprintf(stderr, "%s accepted k-pool ratio beyond signed positions\n", llama_arch_name(arch));
+            ok = false;
+        } catch (const std::runtime_error & err) {
+            GGML_ASSERT(std::strstr(err.what(), "k-pool") != nullptr);
+            llama_model_ptr rejected(llama_model_init_from_user(bad.get(), no_data, nullptr, params));
+            GGML_ASSERT(!rejected);
+            printf("%s rejected oversized k-pool ratio before tensor creation\n", llama_arch_name(arch));
+        }
+        auto broad = get_gguf_ctx(arch, true);
+        set_ratio(broad.get(), 4, UINT32_MAX - 3);
+        auto accepted = load_metadata(broad.get());
+        GGML_ASSERT(accepted->hparams.indexer_top_k == UINT32_MAX - 3);
+        if (arch == LLM_ARCH_QWEN4EXP) {
+            auto unused = get_gguf_ctx(arch, true);
+            set_ratio(unused.get(), 0, 4);
+            auto disabled = load_metadata(unused.get());
+            GGML_ASSERT(disabled->hparams.indexer_kpool == 0);
+        }
+        // Actual CPU graph with ordinary metadata; includes the real cached QSA/DSA pool path.
+        auto [model, ctx] = get_model_and_ctx(ordinary.get(), nullptr, seed, stdev, {});
+        const auto logits = get_logits(model.get(), ctx.get(), {1, 2, 3, 4, 5, 6, 7});
+        GGML_ASSERT(!logits.empty());
+        uint64_t hash = 1469598103934665603ull;
+        for (float x : logits) {
+            GGML_ASSERT(std::isfinite(x));
+            uint32_t bits;
+            std::memcpy(&bits, &x, sizeof(bits));
+            hash = (hash ^ bits)*1099511628211ull;
+        }
+        printf("K-pool control %s %zu %016" PRIx64 "\n", llama_arch_name(arch), logits.size(), hash);
+        auto [wide_model, wide_ctx] = get_model_and_ctx(broad.get(), nullptr, seed, stdev, {});
+        const auto wide_logits = get_logits(wide_model.get(), wide_ctx.get(), {1, 2, 3, 4, 5, 6, 7});
+        GGML_ASSERT(wide_logits == logits);
+        printf("K-pool control %s large configured budget clamped to identical output\n", llama_arch_name(arch));
+    }
+    return ok ? 0 : 1;
+}
+
 #endif
 
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
@@ -3025,6 +3094,7 @@ int main(int argc, char ** argv) {
 #ifdef LLAMA_TEST_MODEL_METADATA
     bool qwen_gdn = false;
     bool indexer_metadata = false;
+    bool kpool_metadata = false;
     bool dflash2_metadata = false;
     bool t5_bucket_metadata = false;
 #endif
@@ -3112,6 +3182,8 @@ int main(int argc, char ** argv) {
             qwen_gdn = true;
         } else if (strcmp(argv[i], "--indexer-metadata") == 0) {
             indexer_metadata = true;
+        } else if (strcmp(argv[i], "--kpool-metadata") == 0) {
+            kpool_metadata = true;
         } else if (strcmp(argv[i], "--dflash2-metadata") == 0) {
             dflash2_metadata = true;
         } else if (strcmp(argv[i], "--t5-bucket-metadata") == 0) {
@@ -3147,6 +3219,9 @@ int main(int argc, char ** argv) {
         }
         if (indexer_metadata) {
             return test_indexer_metadata(seed, stdev);
+        }
+        if (kpool_metadata) {
+            return test_kpool_metadata(seed, stdev);
         }
 #endif
         if (kv_shift) {

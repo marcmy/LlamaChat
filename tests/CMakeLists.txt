@@ -199,6 +199,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         target_include_directories(test-dsv4-state-arithmetic PRIVATE ${PROJECT_SOURCE_DIR}/src)
         llama_build_and_test(test-rwkv-graph.cpp LABEL behavior LINK llama)
         target_include_directories(test-rwkv-graph PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        llama_build_and_test(test-qsa-pool-layout.cpp LABEL behavior LINK llama)
+        target_include_directories(test-qsa-pool-layout PRIVATE ${PROJECT_SOURCE_DIR}/src)
         llama_build_and_test(test-output-arithmetic.cpp LABEL behavior LINK llama)
         target_include_directories(test-output-arithmetic PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
     endif()
@@ -250,6 +252,8 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
             ARGS --qwen-gdn -s 1)
         llama_test(test-llama-archs NAME test-indexer-metadata LABEL "main behavior backend"
             ARGS --indexer-metadata -s 1)
+        llama_test(test-llama-archs NAME test-kpool-metadata LABEL "main behavior backend"
+            ARGS --kpool-metadata -s 1)
         llama_test(test-llama-archs NAME test-dflash2-metadata LABEL "main behavior backend"
             ARGS --dflash2-metadata -s 1)
         llama_test(test-llama-archs NAME test-t5-bucket-metadata LABEL "main behavior backend"
@@ -259,7 +263,7 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
         llama_test(test-llama-archs NAME test-recurrent-store-inference LABEL "main behavior backend"
             ARGS -a "^(qwen3next|qwen35|kimi-linear|minimax-01)$" -s 1 -b CPU)
         llama_test(test-llama-archs NAME test-recurrent-rollback-inference LABEL "main behavior backend"
-            ARGS -a "^(qwen4exp|lfm2|clover_moe)$" -s 1 -b CPU)
+            ARGS -a "^(qwen4exp|glm5-next|lfm2|clover_moe)$" -s 1 -b CPU)
     endif()
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
