@@ -1251,6 +1251,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     size_t image_elements = 0;
     size_t vision_mask_elements = 0;
     size_t qwen_position_elements = 0;
+    constexpr int qwen_window_merge_ratio = 2;
+    int qwen_grid_window = 0;
     const bool qwen_window_attn =
         ((model.proj_type == PROJECTOR_TYPE_QWEN25VL || model.proj_type == PROJECTOR_TYPE_EXAONE4_5) && hparams.n_wa_pattern > 0) ||
         (model.proj_type == PROJECTOR_TYPE_YOUTUVL && !hparams.wa_layer_indexes.empty());
@@ -1264,6 +1266,15 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         const bool minicpm_window_attn = hparams.n_merge != 2 &&
             (model.proj_type == PROJECTOR_TYPE_MINICPMV4_6 || model.proj_type == PROJECTOR_TYPE_MINICPMV4_7 ||
              model.proj_type == PROJECTOR_TYPE_MINICPM_OCR_1_0);
+        if (qwen_window_attn) {
+            const int attn_window_size = hparams.attn_window_size > 0 ? hparams.attn_window_size : 112;
+            qwen_grid_window = attn_window_size / patch_size / qwen_window_merge_ratio;
+            if (qwen_grid_window <= 0) {
+                LOG_ERR("%s: attention window must cover a merged patch (window=%d, patch=%d)\n",
+                        __func__, attn_window_size, patch_size);
+                return false;
+            }
+        }
         if (minicpm_window_attn || qwen_window_attn) {
             const size_t mask_dim = static_cast<size_t>(patch_count + (minicpm_window_attn ? class_pos : 0));
             if (!checked_element_product(mask_dim, mask_dim, max_elements, vision_mask_elements)) {
@@ -1973,7 +1984,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 // pw * ph = number of tokens output by ViT after apply patch merger
                 // num_patches = number of vision tokens processed inside ViT
                 const bool use_window_attn = qwen_window_attn;
-                const int merge_ratio = 2;
+                const int merge_ratio = qwen_window_merge_ratio;
                 const int pw  = image_size_width  / patch_size / merge_ratio;
                 const int ph  = image_size_height / patch_size / merge_ratio;
                 // The merged grid is smaller than the validated patch grid.
@@ -1982,8 +1993,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 std::vector<int> inv_idx(merged_count);
 
                 if (use_window_attn) {
-                    const int attn_window_size = hparams.attn_window_size > 0 ? hparams.attn_window_size : 112;
-                    const int grid_window = attn_window_size / patch_size / merge_ratio;
+                    const int grid_window = qwen_grid_window;
                     int dst = 0;
                     // [num_vision_tokens, num_vision_tokens] attention mask tensor
                     std::vector<float> mask(vision_mask_elements, std::numeric_limits<float>::lowest());

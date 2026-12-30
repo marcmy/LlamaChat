@@ -5247,6 +5247,41 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+        if (proj == PROJECTOR_TYPE_YOUTUVL) {
+            // Window attention must make progress over the 2x2 merged grid.
+            // The tiny malformed metadata case uses a real model and RGB buffer,
+            // but must be rejected before graph reservation or mask generation.
+            w.kv(KEY_ATTN_WINDOW_SIZE, uint32_t(1));
+            gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
+            auto models = mtmd_model_load(fname.c_str(), {},
+                ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)));
+            mtmd_backends cpu(nullptr, 1, models.v->max_nodes, nullptr, nullptr);
+            mtmd_subcontext subctx(*models.v, cpu, {MTMD_FLASH_ATTN_TYPE_DISABLED, false});
+            mtmd_image_f32 img;
+            const int side = 2 * models.v->hparams.patch_size;
+            img.set_size({side, side}, false, false);
+            mtmd_image_f32_batch batch;
+            batch.entries.push_back(std::move(img));
+            std::vector<float> out;
+            std::string errors;
+            mtmd_log_set([](ggml_log_level level, const char * text, void * user_data) {
+                if (level == GGML_LOG_LEVEL_ERROR) {
+                    *static_cast<std::string *>(user_data) += text;
+                }
+            }, &errors);
+            printf("    CPU: checking invalid attention window\n");
+            bool rejected = false;
+            try {
+                rejected = !subctx.encode_batch(1, &batch, out) && !subctx.is_allocated;
+            } catch (const std::exception &) {
+                // Requiring the explicit diagnostic also rules out unrelated failures.
+            }
+            mtmd_log_set(quiet_log, nullptr);
+            if (!rejected || errors.find("attention window must cover a merged patch") == std::string::npos) {
+                printf("    CPU: expected invalid attention window rejection before graph allocation, got: %s\n", errors.c_str());
+                ok = false;
+            }
+        }
         if (proj == PROJECTOR_TYPE_GRANITE4_VISION) {
             // Exercise the native encoder boundary directly. The image metadata is
             // independent of the backing buffer, so none of the rejected shapes
