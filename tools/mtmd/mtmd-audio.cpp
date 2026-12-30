@@ -330,7 +330,22 @@ bool mtmd_audio_preprocessor::compute(mtmd_audio_preproc_out & out) const {
     return true;
 }
 
-void mtmd_audio_log_mel_frame(const mtmd_audio_cache & cache, const float * samples, int n_fft, int n_mel, float * out) {
+// Keep the existing single-precision FFT/power calculation. Reject audio
+// whose spectrum is not finite before it can reach mel features or inference.
+static bool mtmd_audio_fft_power(const mtmd_audio_cache & cache, const float * in, int n_fft, float * out, bool magnitude) {
+    fft(cache, in, n_fft, out);
+    for (int k = 0; k < n_fft / 2 + 1; k++) {
+        const float p = out[2 * k + 0] * out[2 * k + 0] + out[2 * k + 1] * out[2 * k + 1];
+        if (!std::isfinite(p)) {
+            LOG_ERR("%s: non-finite audio spectrum\n", __func__);
+            return false;
+        }
+        out[k] = magnitude ? sqrtf(p + 1e-9f) : p;
+    }
+    return true;
+}
+
+bool mtmd_audio_log_mel_frame(const mtmd_audio_cache & cache, const float * samples, int n_fft, int n_mel, float * out) {
     const int n_fft_bins = n_fft / 2 + 1;
     GGML_ASSERT((int) cache.hann_window.size() == n_fft);
     GGML_ASSERT(cache.filters.n_mel == n_mel && cache.filters.n_fft == n_fft);
@@ -340,10 +355,8 @@ void mtmd_audio_log_mel_frame(const mtmd_audio_cache & cache, const float * samp
     for (int j = 0; j < n_fft; j++) {
         fft_in[j] = cache.hann_window[j] * samples[j];
     }
-    fft(cache, fft_in.data(), n_fft, fft_out.data());
-
-    for (int j = 0; j < n_fft_bins; j++) {
-        fft_out[j] = fft_out[2 * j + 0] * fft_out[2 * j + 0] + fft_out[2 * j + 1] * fft_out[2 * j + 1];
+    if (!mtmd_audio_fft_power(cache, fft_in.data(), n_fft, fft_out.data(), false)) {
+        return false;
     }
 
     for (int j = 0; j < n_mel; j++) {
@@ -353,6 +366,7 @@ void mtmd_audio_log_mel_frame(const mtmd_audio_cache & cache, const float * samp
         }
         out[j] = log10(std::max(sum, 1e-10));
     }
+    return true;
 }
 
 // ref: https://github.com/openai/whisper/blob/main/whisper/audio.py#L110-L157
@@ -1020,14 +1034,12 @@ static void mtmd_audio_reflect_frame(const float * x, int n, int start, const st
 }
 
 // mel energies of the frame in fft_in: power (or magnitude) spectrum through cache.filters
-static void mtmd_audio_mel_energies(const mtmd_audio_cache & cache, std::vector<float> & fft_in, std::vector<float> & fft_out,
+static bool mtmd_audio_mel_energies(const mtmd_audio_cache & cache, std::vector<float> & fft_in, std::vector<float> & fft_out,
                                     bool magnitude, std::vector<double> & mel) {
     const int n_fft  = (int) cache.filters.n_fft;
     const int n_bins = n_fft / 2 + 1;
-    fft(cache, fft_in.data(), n_fft, fft_out.data());
-    for (int k = 0; k < n_bins; k++) {
-        const float p = fft_out[2 * k + 0] * fft_out[2 * k + 0] + fft_out[2 * k + 1] * fft_out[2 * k + 1];
-        fft_out[k] = magnitude ? sqrtf(p + 1e-9f) : p;
+    if (!mtmd_audio_fft_power(cache, fft_in.data(), n_fft, fft_out.data(), magnitude)) {
+        return false;
     }
     mel.assign(cache.filters.n_mel, 0.0);
     for (int64_t m = 0; m < cache.filters.n_mel; m++) {
@@ -1036,6 +1048,7 @@ static void mtmd_audio_mel_energies(const mtmd_audio_cache & cache, std::vector<
             mel[(size_t) m] += w[k] * fft_out[k];
         }
     }
+    return true;
 }
 
 // whisper style log-mel of the chatterbox s3 tokenizer (s3tokenizer.py), mel major
@@ -1056,7 +1069,9 @@ static bool mtmd_audio_s3tok_log_mel(const mtmd_audio_cache & cache, const float
     std::vector<double> mel((size_t) n_mel * n_frames);
     for (int fr = 0; fr < n_frames; fr++) {
         mtmd_audio_reflect_frame(samples, n, fr * hop - n_fft / 2, cache.hann_window, fft_in);
-        mtmd_audio_mel_energies(cache, fft_in, fft_out, false, e);
+        if (!mtmd_audio_mel_energies(cache, fft_in, fft_out, false, e)) {
+            return false;
+        }
         for (int m = 0; m < n_mel; m++) {
             mel[(size_t) m * n_frames + fr] = log10(std::max(e[(size_t) m], 1e-10));
         }
@@ -1112,7 +1127,9 @@ static bool mtmd_audio_matcha_log_mel(const mtmd_audio_cache & cache, const floa
     out.resize((size_t) n_mel * n_frames);
     for (int fr = 0; fr < n_frames; fr++) {
         mtmd_audio_reflect_frame(samples, n, fr * hop - pad, cache.hann_window, fft_in);
-        mtmd_audio_mel_energies(cache, fft_in, fft_out, true, e);
+        if (!mtmd_audio_mel_energies(cache, fft_in, fft_out, true, e)) {
+            return false;
+        }
         for (int m = 0; m < n_mel; m++) {
             out[(size_t) fr * n_mel + m] = logf(std::max((float) e[(size_t) m], 1e-5f));
         }
@@ -1178,7 +1195,9 @@ static bool mtmd_audio_ve_mel(const mtmd_audio_cache & cache, const float * samp
     out.resize((size_t) n_mel * n_frames);
     for (int fr = 0; fr < n_frames; fr++) {
         mtmd_audio_reflect_frame(samples, n, fr * hop - n_fft / 2, cache.hann_window, fft_in);
-        mtmd_audio_mel_energies(cache, fft_in, fft_out, false, e);
+        if (!mtmd_audio_mel_energies(cache, fft_in, fft_out, false, e)) {
+            return false;
+        }
         for (int m = 0; m < n_mel; m++) {
             out[(size_t) fr * n_mel + m] = (float) e[(size_t) m];
         }
@@ -1345,7 +1364,9 @@ static bool mtmd_audio_kaldi_fbank(const mtmd_audio_cache & cache, const float *
         for (int i = 1; i < kaldi_frame_len; i++) {
             fft_in[(size_t) i] = (float) (((x[i] - mean) - 0.97 * (x[i - 1] - mean)) * win[(size_t) i]);
         }
-        mtmd_audio_mel_energies(cache, fft_in, fft_out, false, e);
+        if (!mtmd_audio_mel_energies(cache, fft_in, fft_out, false, e)) {
+            return false;
+        }
         for (int m = 0; m < n_mel; m++) {
             out.data[(size_t) m * n_frames + fr] = (float) log(std::max(e[(size_t) m], (double) FLT_EPSILON));
         }
