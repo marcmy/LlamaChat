@@ -982,26 +982,35 @@ export async function startHttpServer(params: {
             const n = Number.parseInt(v, 10);
             return Number.isFinite(n) ? n : undefined;
           };
-          const queryRes = queryArtifactContent(loaded.content, {
-            mode: modeParam as ArtifactQueryMode,
-            startLine: parseOptInt('startLine'),
-            endLine: parseOptInt('endLine'),
-            offset: parseOptInt('offset'),
-            limit: parseOptInt('limit'),
-            query: parsedUrl.searchParams.get('query') ?? undefined,
-            pattern: parsedUrl.searchParams.get('pattern') ?? undefined,
-            jsonPath: parsedUrl.searchParams.get('jsonPath') ?? undefined,
-            symbol: parsedUrl.searchParams.get('symbol') ?? undefined,
-            caseSensitive: parsedUrl.searchParams.get('caseSensitive') === '1',
-            contextLines: parseOptInt('contextLines'),
-            maxMatches: parseOptInt('maxMatches'),
-          });
-          if (queryRes.error) {
-            sendJson(res, 400, { artifact: loaded.artifact, ...queryRes });
+          const aborter = new AbortController();
+          const onClose = () => aborter.abort();
+          res.once('close', onClose);
+          try {
+            if (res.destroyed) return;
+            const queryRes = await queryArtifactContent(loaded.content, {
+              mode: modeParam as ArtifactQueryMode,
+              startLine: parseOptInt('startLine'),
+              endLine: parseOptInt('endLine'),
+              offset: parseOptInt('offset'),
+              limit: parseOptInt('limit'),
+              query: parsedUrl.searchParams.get('query') ?? undefined,
+              pattern: parsedUrl.searchParams.get('pattern') ?? undefined,
+              jsonPath: parsedUrl.searchParams.get('jsonPath') ?? undefined,
+              symbol: parsedUrl.searchParams.get('symbol') ?? undefined,
+              caseSensitive: parsedUrl.searchParams.get('caseSensitive') === '1',
+              contextLines: parseOptInt('contextLines'),
+              maxMatches: parseOptInt('maxMatches'),
+            }, aborter.signal);
+            if (res.destroyed) return;
+            if (queryRes.error) {
+              sendJson(res, 400, { artifact: loaded.artifact, ...queryRes });
+              return;
+            }
+            sendJson(res, 200, { artifact: loaded.artifact, ...queryRes });
             return;
+          } finally {
+            res.removeListener('close', onClose);
           }
-          sendJson(res, 200, { artifact: loaded.artifact, ...queryRes });
-          return;
         }
       }
 

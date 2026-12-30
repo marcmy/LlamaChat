@@ -125,7 +125,7 @@ async function spawnService(dataDir: string, llamaUrl: string, extraEnv: Record<
   };
 }
 
-async function api(svc: RunningService, method: string, route: string, body?: unknown) {
+async function api(svc: RunningService, method: string, route: string, body?: unknown, signal?: AbortSignal) {
   const resp = await fetch(`${svc.url}${route}`, {
     method,
     headers: {
@@ -133,6 +133,7 @@ async function api(svc: RunningService, method: string, route: string, body?: un
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
   const text = await resp.text();
   return { status: resp.status, data: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
@@ -141,13 +142,14 @@ async function api(svc: RunningService, method: string, route: string, body?: un
 async function waitForStatus(svc: RunningService, runId: string, targets: string[], timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const r = await api(svc, 'GET', `/api/v1/runs/${runId}`);
+    // An unresponsive service is itself a failing test, not an indefinite polling wait.
+    const r = await api(svc, 'GET', `/api/v1/runs/${runId}`, undefined, AbortSignal.timeout(5000));
     if (r.status === 200 && targets.includes((r.data.run as { status: string }).status)) {
       return r.data;
     }
     await new Promise((res) => setTimeout(res, 70));
   }
-  const last = await api(svc, 'GET', `/api/v1/runs/${runId}`);
+  const last = await api(svc, 'GET', `/api/v1/runs/${runId}`, undefined, AbortSignal.timeout(5000));
   throw new Error(`Timed out waiting for ${targets.join('|')}, got ${JSON.stringify(last.data.run)}`);
 }
 
@@ -164,12 +166,15 @@ test('Phase 3-4 Test 1: 200K artifact is redacted, survives restart, supports qu
     'export function targetHelper() { return 42; }',
     ...Array.from({ length: 4500 }, (_, i) => `row_${i}: ${'x'.repeat(40)}`),
     'FINAL_MARKER_98765: ok',
+    'q'.repeat(45) + '!', // Small synthetic text for a bounded regex timeout regression.
   ];
   fs.writeFileSync(path.join(wsA, 'huge.txt'), bigLines.join('\n'), 'utf8');
 
   const llm = await startFakeLlm();
   let artifactId = '';
   let inspectedText = '';
+  let regexInspectedText = '';
+  let regexTimeoutText = '';
   let crossWorkspaceMsg = '';
 
   llm.setHandler((body, res) => {
@@ -243,8 +248,30 @@ test('Phase 3-4 Test 1: 200K artifact is redacted, survives restart, supports qu
           },
         ],
       });
+    } else if (toolMsgs.length === 2 || toolMsgs.length === 3) {
+      const slow = toolMsgs.length === 3;
+      if (slow) regexInspectedText = String(toolMsgs[2].content);
+      else inspectedText = String(toolMsgs[1].content);
+      writeSseChunk(res, {
+        choices: [{
+          delta: { tool_calls: [{
+            index: 0,
+            id: slow ? 'call_regex_timeout' : 'call_regex_control',
+            type: 'function',
+            function: {
+              name: 'artifact_inspect',
+              arguments: JSON.stringify({
+                artifact_id: artifactId,
+                mode: 'regex',
+                pattern: slow ? ': (?:q|qq)+$' : 'FINAL_MARKER_\\d+: ok',
+              }),
+            },
+          }] },
+          finish_reason: 'tool_calls',
+        }],
+      });
     } else {
-      inspectedText = String(toolMsgs[1].content);
+      regexTimeoutText = String(toolMsgs[3].content);
       writeSseChunk(res, { choices: [{ delta: { content: 'done a' }, finish_reason: 'stop' }] });
     }
     res.write('data: [DONE]\n\n');
@@ -258,6 +285,8 @@ test('Phase 3-4 Test 1: 200K artifact is redacted, survives restart, supports qu
     await waitForStatus(svc, runAId, ['completed']);
     assert.ok(artifactId.startsWith('art_'));
     assert.ok(inspectedText.includes('targetHelper'));
+    assert.ok(regexInspectedText.includes('FINAL_MARKER_98765'));
+    assert.match(regexTimeoutText, /Artifact inspect error.*timed out/i);
 
     // Restart service and verify artifact still queryable & secret redacted
     await svc.stop();
@@ -270,6 +299,31 @@ test('Phase 3-4 Test 1: 200K artifact is redacted, survives restart, supports qu
     );
     assert.equal(qRes.status, 200);
     assert.ok(String(qRes.data.content).includes('FINAL_MARKER_98765'));
+
+    const regexRoute = `/api/v1/runs/${runAId}/artifacts/${artifactId}?mode=regex&pattern=`;
+    const regexControl = await api(svc, 'GET', regexRoute + encodeURIComponent('FINAL_MARKER_\\d+: ok'));
+    assert.equal(regexControl.status, 200);
+    assert.equal(regexControl.data.matchCount, 1);
+
+    const slowRequest = fetch(svc.url + regexRoute + encodeURIComponent(': (?:q|qq)+$'), {
+      headers: { Authorization: `Bearer ${svc.token}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    // A different authenticated request must complete before the slow regex's deadline.
+    const statusRequest = new Promise<void>((resolve) => setTimeout(resolve, 100))
+      .then(() => api(svc, 'GET', `/api/v1/runs/${runAId}`));
+    const firstResult = await Promise.race([
+      slowRequest.then(() => 'regex'),
+      statusRequest.then(() => 'status'),
+    ]);
+    assert.equal(firstResult, 'status');
+    assert.equal((await statusRequest).status, 200);
+    const slowResponse = await slowRequest;
+    assert.equal(slowResponse.status, 400);
+    assert.match(String((await slowResponse.json()).error), /timed out/i);
+    const recovered = await api(svc, 'GET', regexRoute + encodeURIComponent('FINAL_MARKER_\\d+: ok'));
+    assert.equal(recovered.status, 200);
+    assert.equal(recovered.data.matchCount, 1);
 
     const headRes = await api(svc, 'GET', `/api/v1/runs/${runAId}/artifacts/${artifactId}?mode=range&startLine=1&endLine=3`);
     assert.ok(!String(headRes.data.content).includes('sk-1234567890'));

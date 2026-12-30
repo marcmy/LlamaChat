@@ -1170,7 +1170,7 @@ export async function executeServiceTool(
         summary: `Artifact missing (${artifactId})`,
       };
     }
-    const result = queryArtifactContent(loaded.content, {
+    const result = await queryArtifactContent(loaded.content, {
       mode: modeRaw as ArtifactQueryMode,
       startLine: typeof args.start_line === 'number' ? args.start_line : undefined,
       endLine: typeof args.end_line === 'number' ? args.end_line : undefined,
@@ -1183,7 +1183,7 @@ export async function executeServiceTool(
       caseSensitive: Boolean(args.case_sensitive),
       contextLines: typeof args.context_lines === 'number' ? args.context_lines : undefined,
       maxMatches: typeof args.max_matches === 'number' ? args.max_matches : undefined,
-    });
+    }, ctx.signal);
     if (result.error) {
       return {
         content: `Artifact inspect error (${loaded.artifact.id}): ${result.error}`,
