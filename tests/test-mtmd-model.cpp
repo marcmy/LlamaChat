@@ -248,6 +248,8 @@ struct test_model {
     bool     test_decode = false;
     bool     test_batch = false;
     bool     test_batch_shapes = false;
+    bool     test_invalid_reference = false;
+    bool     test_invalid_stream = false;
 
     // optional overrides of the inputs, see make_inputs()
     std::vector<std::pair<int, int>> image_sizes;
@@ -5069,6 +5071,47 @@ static void run_stream(run_ctx & rc, const test_model & tm) {
     rc.check(name, std::move(out), n_rows);
 }
 
+// A malformed raw PCM reference must fail before submitting features to the speaker/tokenizer graphs.
+static void run_invalid_reference(run_ctx & rc) {
+    const int sample_rate = mtmd_get_audio_sample_rate(rc.ctx);
+    std::vector<float> pcm(sample_rate);
+    for (size_t i = 0; i < pcm.size(); i++) {
+        pcm[i] = 0.3f * sinf(2.0f * TEST_PI * 440.0f * i / sample_rate);
+    }
+    pcm[pcm.size()/2] = std::numeric_limits<float>::quiet_NaN();
+    mtmd::bitmap audio(mtmd_bitmap_init_from_audio(pcm.size(), pcm.data()));
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    const std::string text = mtmd_default_marker();
+    const mtmd_input_text txt = { text.c_str(), text.size(), false, true };
+    const mtmd_bitmap * bmp = audio.ptr.get();
+    if (mtmd_tokenize(rc.ctx, chunks.ptr.get(), &txt, &bmp, 1) != 2) {
+        rc.fail("malformed reference", "expected a recoverable preprocessing error");
+    }
+}
+
+// A nonfinite spectrum must not produce decoder rows from a streaming session.
+static void run_invalid_stream(run_ctx & rc) {
+    const int sample_rate = mtmd_get_audio_sample_rate(rc.ctx);
+    for (float bad : {std::numeric_limits<float>::quiet_NaN(), 1e20f}) {
+        mtmd::audio_stream_ptr stream(mtmd_audio_stream_init(rc.ctx, mtmd_audio_stream_params_default()));
+        std::vector<float> pcm(sample_rate, 0.1f);
+        pcm[pcm.size()/2] = bad;
+        if (!stream || mtmd_audio_stream_push(stream.get(), pcm.data(), pcm.size()) != 0 ||
+                mtmd_audio_stream_step(stream.get(), 0) != -2) {
+            rc.fail("malformed stream", "expected a recoverable preprocessing error");
+            continue;
+        }
+        // No successful rows may leak from prior valid frames on retry, even
+        // after a flush adds new silence and the pending-flush flag is consumed.
+        if (mtmd_audio_stream_step(stream.get(), 0) != -2 ||
+                mtmd_audio_stream_flush(stream.get(), false) != 0 ||
+                mtmd_audio_stream_step(stream.get(), 0) != -2 ||
+                mtmd_audio_stream_step(stream.get(), 0) != -2) {
+            rc.fail("malformed stream", "retry unexpectedly skipped the invalid frame");
+        }
+    }
+}
+
 // returns false on error, if an output is not finite, or if a step grows the compute buffers
 static bool run_model(const std::string & fname, llama_model * text_model, const test_model & tm,
         const backend_config & bc, std::vector<std::vector<float>> & outputs) {
@@ -5110,6 +5153,12 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     }
     if (tm.test_batch_shapes) {
         run_batch_shapes(rc, tm);
+    }
+    if (tm.test_invalid_reference) {
+        run_invalid_reference(rc);
+    }
+    if (tm.test_invalid_stream) {
+        run_invalid_stream(rc);
     }
     return rc.ok;
 }
@@ -5194,6 +5243,8 @@ int main(int argc, char ** argv) {
             n_skip++;
             continue;
         }
+        tm.test_invalid_reference = proj == PROJECTOR_TYPE_CHATTERBOX_SPKENC;
+        tm.test_invalid_stream = proj == PROJECTOR_TYPE_VOXTRAL_RT;
         tm.test_batch = proj == PROJECTOR_TYPE_INTERNVL;
         tm.test_batch_shapes = proj == PROJECTOR_TYPE_GEMMA4V || proj == PROJECTOR_TYPE_INTERNVL || proj == PROJECTOR_TYPE_DEEPSEEKOCR || proj == PROJECTOR_TYPE_DEEPSEEKOCR2;
         tm.test_decode = tm.test_batch || proj == PROJECTOR_TYPE_MLP || proj == PROJECTOR_TYPE_QWEN2VL || proj == PROJECTOR_TYPE_QWEN3VL || proj == PROJECTOR_TYPE_QWEN2A;
