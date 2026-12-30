@@ -27,4 +27,19 @@ describe("tsconfig.json's Llama UI paths", () => {
 			expect(actual[specifier], specifier).toEqual(targets);
 		}
 	});
+	it('resolves the Tailwind Variants config export from the app install', () => {
+		const tsconfig = JSON.parse(readFileSync(resolve(APP_DIR, 'tsconfig.json'), 'utf8'));
+		const packageJson = JSON.parse(
+			readFileSync(resolve(APP_DIR, 'node_modules/tailwind-variants/package.json'), 'utf8')
+		);
+		const declaration = resolve(
+			APP_DIR,
+			'node_modules/tailwind-variants',
+			packageJson.exports['./config'].import.types
+		);
+
+		expect(absolute(tsconfig.compilerOptions.paths)['tailwind-variants/config']).toEqual([
+			declaration
+		]);
+	});
 });

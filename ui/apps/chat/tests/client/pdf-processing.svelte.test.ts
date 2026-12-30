@@ -6,7 +6,7 @@ import {
 	convertPdfToText,
 	convertPdfToTextAndThumbnail
 } from '#lib/utils/pdf-processing.ts';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 function imageDimensions(dataUrl: string): Promise<{ width: number; height: number }> {
 	return new Promise((resolve, reject) => {
@@ -23,6 +23,30 @@ describe('pdf-processing', () => {
 		const text = await convertPdfToText(pdfWithText('Hello from a PDF'));
 
 		expect(text).toContain('Hello from a PDF');
+	});
+
+	it('releases its dedicated PDF worker after conversion', async () => {
+		const terminate = vi.spyOn(Worker.prototype, 'terminate');
+
+		try {
+			expect(await convertPdfToText(pdfWithText('Worker cleanup'))).toContain('Worker cleanup');
+			expect(terminate).toHaveBeenCalled();
+		} finally {
+			terminate.mockRestore();
+		}
+	});
+
+	it('also releases the PDF worker when opening an invalid file fails', async () => {
+		const terminate = vi.spyOn(Worker.prototype, 'terminate');
+
+		try {
+			const invalid = new File(['not a PDF'], 'invalid.pdf', { type: 'application/pdf' });
+
+			await expect(convertPdfToText(invalid)).rejects.toThrow('Failed to convert PDF to text:');
+			expect(terminate).toHaveBeenCalled();
+		} finally {
+			terminate.mockRestore();
+		}
 	});
 
 	it('draws each page of a PDF as a PNG', async () => {
