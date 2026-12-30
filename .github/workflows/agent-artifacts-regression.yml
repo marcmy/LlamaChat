@@ -54,3 +54,16 @@ jobs:
           node --check src/http-server.ts
           node --check src/tools.ts
           node --test tests/phase34.unit.test.ts tests/phase34.integration.test.ts
+      - name: Check offline provider fixture routing and adapter endpoints
+        working-directory: installation/agent-service
+        shell: bash
+        run: |
+          set -euo pipefail
+          result="$(mktemp)"
+          trap 'rm -f "$result"' EXIT
+          node --test --test-reporter=tap \
+            --test-name-pattern='Provider fixture routing only matches the expected HTTPS origin and path|Provider adapters reach exact fixture endpoints and health probes|Permission boundaries keep ' \
+            tests/agent8.providers.test.ts | tee "$result"
+          grep -Eq '^ok [0-9]+ - Provider fixture routing only matches the expected HTTPS origin and path$' "$result"
+          grep -Eq '^ok [0-9]+ - Provider adapters reach exact fixture endpoints and health probes$' "$result"
+          grep -Eq '^ok [0-9]+ - Permission boundaries keep sympy_compute, run_workspace_tests, and browser_\* out of safe reads and Plan Mode$' "$result"
