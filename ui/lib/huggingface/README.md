@@ -76,6 +76,10 @@ restore session storage. Choose **Remember sign-in on this browser** explicitly 
 credentials in local storage between sessions; uncheck it while signed in to remove the
 remembered credentials and keep only the current session. Other tabs may also need to sign in again.
 Sign out removes stored credentials when browser storage is accessible.
+An independent session-only sign-in does not erase a different tab's remembered account. A
+deliberate remember choice may replace the known saved browser account; if another tab saved
+a newer identity while authorization was pending, the local sign-in falls back to session-only
+instead of deleting or overwriting the newer remembered credentials.
 Existing credentials from earlier builds are downgraded into the current tab on first use and
 removed from persistent storage; public client registration and non-credential dataset preferences
 can still be retained. A later new tab may require signing in again.

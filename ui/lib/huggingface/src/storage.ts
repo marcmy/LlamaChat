@@ -65,3 +65,35 @@ export function parseJson(value: string | null): unknown {
 		return null;
 	}
 }
+
+/** A nonsecret remembered account identity suitable for a pending flow snapshot. */
+export interface RememberedIdentity {
+	id: string;
+	version: string | null;
+}
+
+export function sameIdentity(a: RememberedIdentity | null, b: RememberedIdentity | null): boolean {
+	return a?.id === b?.id && a?.version === b?.version;
+}
+
+function identityOf(raw: string | null): RememberedIdentity | null {
+	const record = parseJson(raw) as RememberedIdentity | null;
+	return typeof record?.id === 'string' ? { id: record.id, version: record.version } : null;
+}
+
+export function rememberedIdentity(key?: string): RememberedIdentity | null {
+	return key ? identityOf(readStorage(rememberedKey(key))) : null;
+}
+
+/** Best-effort compare before removal; never intentionally remove a newer identity. */
+export function removeRemembered(
+	key: string | undefined,
+	expected: RememberedIdentity | null
+): void {
+	if (!key || !expected) return;
+	const storageKey = rememberedKey(key);
+	const raw = readStorage(storageKey);
+	if (sameIdentity(identityOf(raw), expected) && readStorage(storageKey) === raw) {
+		writeStorage(storageKey, null);
+	}
+}

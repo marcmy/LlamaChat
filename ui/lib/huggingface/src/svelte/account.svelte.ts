@@ -26,12 +26,17 @@ import { HfNotWritableError } from '../errors.js';
 import { listDatasets, uploadTrace, whoAmI } from '../hub.js';
 import { HF_MESSAGE } from '../messages.js';
 import { HfOAuthSignIn } from '../sign-in.js';
+import { createRandomString } from '../client.js';
 import {
 	parseJson,
 	readJsonStorage,
 	readSession,
 	readStorage,
 	rememberedKey,
+	rememberedIdentity,
+	removeRemembered,
+	sameIdentity,
+	type RememberedIdentity,
 	writeJsonStorage,
 	writeSession,
 	writeStorage
@@ -60,7 +65,7 @@ function readDatasetsByAccount(key: string): Record<string, string[]> {
 	);
 }
 
-type PastedCredential = { token: string; version: string | null };
+type PastedCredential = RememberedIdentity & { token: string };
 
 export class HfAccount {
 	/** Datasets of the account a share can go to, most recently changed first. */
@@ -104,6 +109,7 @@ export class HfAccount {
 	#sharedKey: string;
 	#shareScope: string | undefined;
 	#tokenKey: string;
+	#oauthKey: string;
 
 	constructor(options: HfAccountOptions) {
 		const { defaultDatasetName, shareScope, storagePrefix, ...signIn } = options;
@@ -111,6 +117,7 @@ export class HfAccount {
 
 		this.#datasetKey = key(HF_STORAGE_KEY_DATASET);
 		this.#tokenKey = key(HF_STORAGE_KEY_TOKEN);
+		this.#oauthKey = key(HF_STORAGE_KEY_OAUTH);
 		this.#sharedKey = key(HF_STORAGE_KEY_SHARED_DATASETS);
 		this.#refusedKey = key(HF_STORAGE_KEY_REFUSED_DATASETS);
 		this.#defaultDatasetName = defaultDatasetName;
@@ -132,7 +139,7 @@ export class HfAccount {
 				this.#invalidated();
 			},
 			pastedTokenKey: this.#tokenKey,
-			storageKey: key(HF_STORAGE_KEY_OAUTH)
+			storageKey: this.#oauthKey
 		});
 		const legacy = readStorage(this.#tokenKey);
 		const saved = parseJson(readSession(this.#tokenKey)) as PastedCredential | null;
@@ -140,7 +147,10 @@ export class HfAccount {
 		this.#pastedToken = saved?.version === version ? saved.token : legacy;
 		this.#pastedVersion = version;
 		if (legacy !== null) {
-			writeSession(this.#tokenKey, JSON.stringify({ token: this.#pastedToken, version }));
+			writeSession(
+				this.#tokenKey,
+				JSON.stringify({ token: this.#pastedToken, version, id: createRandomString() })
+			);
 			writeStorage(this.#tokenKey, null);
 		}
 		this.#rememberedPasted = this.#storedPasted();
@@ -186,7 +196,10 @@ export class HfAccount {
 
 	#storedPasted(): PastedCredential | null {
 		const record = parseJson(readStorage(rememberedKey(this.#tokenKey))) as PastedCredential | null;
-		return record?.token && record.version !== null && record.version === this.#oauth.version
+		return record?.token &&
+			record.id &&
+			record.version !== null &&
+			record.version === this.#oauth.version
 			? record
 			: null;
 	}
@@ -196,8 +209,15 @@ export class HfAccount {
 			return this.#pastedVersion === this.#oauth.version ? this.#pastedToken : null;
 		const saved = this.#storedPasted();
 		return saved?.token === this.#rememberedPasted?.token &&
-			saved?.version === this.#rememberedPasted?.version
+			sameIdentity(saved, this.#rememberedPasted)
 			? (saved?.token ?? null)
+			: null;
+	}
+
+	#heldPastedIdentity(): RememberedIdentity | null {
+		const remembered = this.#rememberedPasted;
+		return !this.#pastedToken && this.#activePastedToken && remembered
+			? { id: remembered.id, version: remembered.version }
 			: null;
 	}
 
@@ -212,35 +232,56 @@ export class HfAccount {
 		if (remember === this.remembersSignIn) return;
 		this.#revision++;
 		if (token) {
+			const pastedBefore = rememberedIdentity(this.#tokenKey);
+			const oauthBefore = rememberedIdentity(this.#oauthKey);
 			const version = remember ? this.#oauth.version : this.#oauth.invalidate();
-			if (!this.#storePasted(token, remember, version)) this.#invalidated();
+			if (!this.#storePasted(token, remember, version, pastedBefore, oauthBefore))
+				this.#invalidated();
 		} else if (!this.#hasPasted()) {
 			this.#oauth.setRemember(remember);
 		}
 		this.#updateRemember();
 	}
 
-	#storePasted(token: string, remember: boolean, expectedVersion: string | null): boolean {
+	#storePasted(
+		token: string,
+		remember: boolean,
+		expectedVersion: string | null,
+		pastedBefore: RememberedIdentity | null,
+		oauthBefore: RememberedIdentity | null
+	): boolean {
 		if (expectedVersion !== this.#oauth.version) return false;
 		writeStorage(this.#tokenKey, null);
 		const key = rememberedKey(this.#tokenKey);
-		const record = { token, version: expectedVersion };
+		const record = { token, version: expectedVersion, id: createRandomString() };
 		const serialized = JSON.stringify(record);
-		if (remember && expectedVersion !== null) {
+		if (
+			remember &&
+			expectedVersion !== null &&
+			sameIdentity(rememberedIdentity(this.#tokenKey), pastedBefore) &&
+			sameIdentity(rememberedIdentity(this.#oauthKey), oauthBefore)
+		) {
 			writeStorage(key, serialized);
 			if (expectedVersion !== this.#oauth.version) {
 				if (readStorage(key) === serialized) writeStorage(key, null);
 				return false;
 			}
 			if (readStorage(key) === serialized) {
-				this.#rememberedPasted = record;
-				this.#pastedToken = null;
-				writeSession(this.#tokenKey, null);
-				return true;
+				if (sameIdentity(rememberedIdentity(this.#oauthKey), oauthBefore)) {
+					removeRemembered(this.#oauthKey, oauthBefore);
+					this.#rememberedPasted = record;
+					this.#pastedToken = null;
+					writeSession(this.#tokenKey, null);
+					return true;
+				}
+				if (readStorage(key) === serialized) writeStorage(key, null);
 			}
 		}
 		if (expectedVersion !== this.#oauth.version) return false;
-		writeStorage(key, null);
+		if (!remember) {
+			removeRemembered(this.#tokenKey, pastedBefore);
+			removeRemembered(this.#oauthKey, oauthBefore);
+		}
 		this.#rememberedPasted = null;
 		this.#pastedToken = token;
 		this.#pastedVersion = expectedVersion;
@@ -441,6 +482,12 @@ export class HfAccount {
 		const trimmed = token.trim();
 		const revision = ++this.#revision;
 		const version = this.#oauth.version;
+		const pastedBefore = remember ? rememberedIdentity(this.#tokenKey) : this.#heldPastedIdentity();
+		const oauthBefore = remember
+			? rememberedIdentity(this.#oauthKey)
+			: this.#hasPasted()
+				? null
+				: this.#oauth.heldRememberedIdentity;
 		this.#oauth.cancel();
 		this.isSigningInWithHf = false;
 
@@ -456,7 +503,7 @@ export class HfAccount {
 			this.#oauth.signOut(false);
 			this.#forgetRefused();
 			this.hasListedDatasets = false;
-			if (!this.#storePasted(trimmed, remember, version)) return;
+			if (!this.#storePasted(trimmed, remember, version, pastedBefore, oauthBefore)) return;
 			this.#updateRemember();
 			this.user = user;
 		} finally {
@@ -477,7 +524,12 @@ export class HfAccount {
 		this.isSigningInWithHf = true;
 
 		try {
-			await this.#oauth.start(popup, remember);
+			await this.#oauth.start(
+				popup,
+				remember,
+				this.#heldPastedIdentity(),
+				this.#hasPasted() ? null : this.#oauth.heldRememberedIdentity
+			);
 		} catch (error) {
 			this.#settle({ error: errorMessage(error), ok: false });
 		}
@@ -495,9 +547,11 @@ export class HfAccount {
 	}
 
 	signOut(): void {
-		this.#forgetAccount();
-		this.#forgetRefused();
+		// Invalidate first so an in-flight PAT write from another tab can reject
+		// its old epoch before (or immediately after) persistent cleanup.
 		this.#oauth.signOut();
+		this.#forgetAccount(true);
+		this.#forgetRefused();
 		this.isSigningInWithHf = false;
 		this.remembersSignIn = false;
 		// the next account has its own datasets
@@ -560,7 +614,7 @@ export class HfAccount {
 	}
 
 	/** Forgets who is signed in, their datasets and the pasted token, but not the sign-in's tokens. */
-	#forgetAccount(): void {
+	#forgetAccount(global = false): void {
 		this.user = null;
 		this.datasets = [];
 		this.hasListedDatasets = false;
@@ -570,7 +624,7 @@ export class HfAccount {
 		this.#rememberedPasted = null;
 		writeSession(this.#tokenKey, null);
 		writeStorage(this.#tokenKey, null);
-		writeStorage(rememberedKey(this.#tokenKey), null);
+		if (global) writeStorage(rememberedKey(this.#tokenKey), null);
 	}
 
 	/** Another sign-in may reach what the last one could not: its refusals are forgotten. */

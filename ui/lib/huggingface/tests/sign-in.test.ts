@@ -146,6 +146,31 @@ describe('HfOAuthSignIn', () => {
 		expect(createSignIn().accessToken).toBeNull();
 	});
 
+	it.each([false, true])(
+		'newer remembered OAuth survives a pending local sign-in (remember=%s)',
+		async (remember) => {
+			const signIn = createSignIn();
+			const callback = await start(signIn, fakePopup(), remember);
+			const key = STORAGE_KEY + '.remembered';
+			const newer = JSON.stringify({
+				clientId: 'other-client',
+				redirectUrl: APP_URL,
+				scope: SCOPE,
+				id: 'newer-identity',
+				version: signIn.version,
+				tokens: { accessToken: 'hf_other' }
+			});
+			tokenResponse = () => {
+				storage.set(key, newer);
+				return json({ access_token: 'hf_local', scope: SCOPE });
+			};
+			expect((await signIn.complete(callback))?.result?.ok).toBe(true);
+			expect(signIn.accessToken).toBe('hf_local');
+			expect(signIn.remembersSignIn).toBe(false);
+			expect(storage.get(key)).toBe(newer);
+		}
+	);
+
 	it('never adopts a different remembered sign-in before its storage notification', async () => {
 		const signIn = createSignIn();
 		await signIn.complete(await start(signIn, fakePopup(), true));

@@ -35,6 +35,10 @@ import {
 	readSession,
 	readStorage,
 	rememberedKey,
+	rememberedIdentity,
+	removeRemembered,
+	sameIdentity,
+	type RememberedIdentity,
 	writeJsonStorage,
 	writeSession,
 	writeStorage
@@ -65,6 +69,8 @@ type Flow = HfOAuthPendingFlow & {
 	remember: boolean;
 	receiver: boolean;
 	version: string | null;
+	rememberedBefore: RememberedIdentity | null;
+	pastedBefore: RememberedIdentity | null;
 };
 
 function clientOf(record: HfOAuthRecord): Client {
@@ -191,13 +197,20 @@ export class HfOAuthSignIn {
 		return this.#session?.version !== this.version && this.#read() !== null;
 	}
 
+	get heldRememberedIdentity(): RememberedIdentity | null {
+		const record = this.remembersSignIn ? this.#read() : null;
+		return record ? { id: record.id, version: record.version ?? null } : null;
+	}
+
 	setRemember(remember: boolean): void {
 		const record = this.#read();
 		if (!record || remember === this.remembersSignIn) return;
+		const rememberedBefore = rememberedIdentity(this.#options.storageKey);
+		const pastedBefore = rememberedIdentity(this.#options.pastedTokenKey);
 		const version = remember ? this.version : this.invalidate();
 		if (remember) this.#revision++;
 		this.#sanitizeRegistration();
-		this.#write(record, remember, version);
+		this.#write(record, remember, version, rememberedBefore, pastedBefore);
 	}
 
 	#validFlow(flow: Flow): boolean {
@@ -246,7 +259,11 @@ export class HfOAuthSignIn {
 			const record = data.credential;
 			if (result.ok && (!record?.tokens?.accessToken || record.clientId !== flow.client.clientId))
 				return;
-			if (result.ok && record && !this.#write(record, flow.remember, flow.version)) {
+			if (
+				result.ok &&
+				record &&
+				!this.#write(record, flow.remember, flow.version, flow.rememberedBefore, flow.pastedBefore)
+			) {
 				result = { ok: false, error: HF_MESSAGE.SIGN_IN_CANCELLED };
 			}
 			channel.postMessage({ accepted: true, state: flow.state, result } satisfies Ack);
@@ -354,7 +371,13 @@ export class HfOAuthSignIn {
 			if (
 				result.ok &&
 				exchanged.credential &&
-				!this.#write(exchanged.credential, pending.remember, pending.version)
+				!this.#write(
+					exchanged.credential,
+					pending.remember,
+					pending.version,
+					pending.rememberedBefore,
+					pending.pastedBefore
+				)
 			) {
 				result = { ok: false, error: HF_MESSAGE.SIGN_IN_CANCELLED };
 			}
@@ -388,6 +411,7 @@ export class HfOAuthSignIn {
 		const revision = this.#revision;
 		const version = this.version;
 		const remember = this.remembersSignIn;
+		const rememberedBefore = remember ? this.heldRememberedIdentity : null;
 		const currentRecord = () => {
 			const current = this.#read();
 			return revision === this.#revision && version === this.version && current?.id === record.id
@@ -403,7 +427,14 @@ export class HfOAuthSignIn {
 				current.tokens.refreshToken !== tokens.refreshToken
 			)
 				return current.tokens.accessToken;
-			return this.#write({ ...record, tokens: renewed }, remember, version)
+			return this.#write(
+				{ ...record, tokens: renewed },
+				remember,
+				version,
+				rememberedBefore,
+				null,
+				false
+			)
 				? renewed.accessToken
 				: null;
 		} catch (error) {
@@ -428,7 +459,9 @@ export class HfOAuthSignIn {
 		this.cancel();
 		this.#clearSession();
 		this.#rememberedId = null;
-		writeStorage(rememberedKey(this.#options.storageKey), null);
+		// A credential switch clears only this tab here. The validated replacement
+		// conditionally retires the captured remembered identity, if still current.
+		if (notify) writeStorage(rememberedKey(this.#options.storageKey), null);
 		this.#sanitizeRegistration();
 	}
 
@@ -452,11 +485,18 @@ export class HfOAuthSignIn {
 	 * authorization page.
 	 * @throws When Hugging Face will not register the app; the popup is closed
 	 */
-	async start(popup: Window | null, remember = false): Promise<void> {
+	async start(
+		popup: Window | null,
+		remember = false,
+		pastedHeld: RememberedIdentity | null = null,
+		oauthHeld: RememberedIdentity | null = this.heldRememberedIdentity
+	): Promise<void> {
 		this.cancel();
 		this.#isCallbackReceiver = false;
 		const revision = this.#revision;
 		const version = this.version;
+		const rememberedBefore = remember ? rememberedIdentity(this.#options.storageKey) : oauthHeld;
+		const pastedBefore = remember ? rememberedIdentity(this.#options.pastedTokenKey) : pastedHeld;
 		if (popup && typeof BroadcastChannel === 'undefined') {
 			popup.close();
 			popup = null;
@@ -487,6 +527,8 @@ export class HfOAuthSignIn {
 				remember,
 				receiver: false,
 				version,
+				rememberedBefore,
+				pastedBefore,
 				mode: popup ? HfOAuthFlowMode.POPUP : HfOAuthFlowMode.REDIRECT,
 				returnUrl: window.location.href,
 				startedAt: Date.now(),
@@ -567,29 +609,51 @@ export class HfOAuthSignIn {
 		return remembered?.id === this.#rememberedId ? remembered : null;
 	}
 
-	#write(record: Credential, remember: boolean, expectedVersion: string | null): boolean {
+	#write(
+		record: Credential,
+		remember: boolean,
+		expectedVersion: string | null,
+		rememberedBefore: RememberedIdentity | null,
+		pastedBefore: RememberedIdentity | null,
+		switchMethod = true
+	): boolean {
 		if (expectedVersion !== this.version) return false;
-		const key = rememberedKey(this.#options.storageKey);
+		const ownKey = this.#options.storageKey;
+		const otherKey = switchMethod ? this.#options.pastedTokenKey : undefined;
+		const key = rememberedKey(ownKey);
 		record = { ...record, version: expectedVersion };
 		const serialized = JSON.stringify(record);
-		if (remember && expectedVersion !== null) {
+		if (
+			remember &&
+			expectedVersion !== null &&
+			sameIdentity(rememberedIdentity(ownKey), rememberedBefore) &&
+			sameIdentity(rememberedIdentity(otherKey), pastedBefore)
+		) {
 			writeStorage(key, serialized);
 			if (expectedVersion !== this.version) {
-				// The record remains epoch-invalid even if storage prevents cleanup.
 				if (readStorage(key) === serialized) writeStorage(key, null);
 				return false;
 			}
 			if (readStorage(key) === serialized) {
-				this.#rememberedId = record.id;
-				this.#clearSession();
-				return true;
+				if (sameIdentity(rememberedIdentity(otherKey), pastedBefore)) {
+					removeRemembered(otherKey, pastedBefore);
+					this.#rememberedId = record.id;
+					this.#clearSession();
+					return true;
+				}
+				// Another tab established a different remembered method during this
+				// write. Do not erase it; fall back to this tab's session.
+				if (readStorage(key) === serialized) writeStorage(key, null);
 			}
 		}
 		if (expectedVersion !== this.version) return false;
-		writeStorage(key, null);
+		if (!remember) {
+			removeRemembered(ownKey, rememberedBefore);
+			removeRemembered(otherKey, pastedBefore);
+		}
 		this.#rememberedId = null;
 		this.#session = record;
-		writeSession(this.#options.storageKey, serialized);
+		writeSession(ownKey, serialized);
 		if (expectedVersion !== this.version) {
 			this.#clearSession();
 			return false;
