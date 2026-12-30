@@ -88,6 +88,11 @@ struct block_q4_1x32x256 {
     uint8_t       zps[32 * 8];
 };
 
+// The 256-value variants divide the output-group size by eight source
+// blocks. Verify the exact packed sizes, not merely divisibility.
+static_assert(sizeof(block_q4_0x32x256) == 8 * sizeof(block_q4_0x32));
+static_assert(sizeof(block_q4_1x32x256) == 8 * sizeof(block_q4_1x32));
+
 static block_q4_0x16 make_block_q4_0x16(block_q4_0 * in, unsigned int blck_size_interleave) {
     block_q4_0x16 out;
     GGML_ASSERT(QK4_0 / blck_size_interleave == 2);
