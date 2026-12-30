@@ -5099,6 +5099,15 @@ static void run_invalid_stream(run_ctx & rc) {
         if (!stream || mtmd_audio_stream_push(stream.get(), pcm.data(), pcm.size()) != 0 ||
                 mtmd_audio_stream_step(stream.get(), 0) != -2) {
             rc.fail("malformed stream", "expected a recoverable preprocessing error");
+            continue;
+        }
+        // No successful rows may leak from prior valid frames on retry, even
+        // after a flush adds new silence and the pending-flush flag is consumed.
+        if (mtmd_audio_stream_step(stream.get(), 0) != -2 ||
+                mtmd_audio_stream_flush(stream.get(), false) != 0 ||
+                mtmd_audio_stream_step(stream.get(), 0) != -2 ||
+                mtmd_audio_stream_step(stream.get(), 0) != -2) {
+            rc.fail("malformed stream", "retry unexpectedly skipped the invalid frame");
         }
     }
 }

@@ -1489,6 +1489,15 @@ MAKE_TEST(test_audio_preprocessor_threads) {
 }
 
 MAKE_TEST(test_audio_nonfinite_mel) {
+    // Do not use std::isfinite in this regression: fast-math may fold it to true.
+    auto finite = [](float v) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, sizeof(bits));
+        return (bits & 0x7f800000u) != 0x7f800000u;
+    };
+    // Runtime IEEE bit patterns prevent folding the invalid inputs at compile time.
+    volatile uint32_t bad_bits[] = {0x7fc00000u, 0x7f800000u, 0xff800000u, 0x60ad78ecu};
+
     mtmd_model model = {};
     model.hparams.n_mel_bins = 80;
     model.hparams.audio_sample_rate = 16000;
@@ -1505,11 +1514,14 @@ MAKE_TEST(test_audio_nonfinite_mel) {
         t.assert_equal("five reference features", size_t(5), out.size());
         for (const auto & entry : out) {
             t.assert_true("reference features finite",
-                          std::all_of(entry.data.begin(), entry.data.end(), [](float v) { return std::isfinite(v); }));
+                          std::all_of(entry.data.begin(), entry.data.end(), finite));
         }
     }
 
-    for (float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), 1e20f}) {
+    for (const auto & raw : bad_bits) {
+        const uint32_t bits = raw;
+        float bad;
+        std::memcpy(&bad, &bits, sizeof(bad));
         auto invalid = pcm;
         invalid[invalid.size()/2] = bad;
         t.assert_true("invalid reference rejected", !preproc.process(invalid.data(), invalid.size(), out, false));
@@ -1521,13 +1533,17 @@ MAKE_TEST(test_audio_nonfinite_mel) {
     cache.fill_mel_filterbank_matrix(80, 400, 16000);
     std::vector<float> frame(80);
     t.assert_true("valid stream frame accepted", mtmd_audio_log_mel_frame(cache, pcm.data(), 400, 80, frame.data()));
-    t.assert_true("valid stream frame finite", std::all_of(frame.begin(), frame.end(), [](float v) { return std::isfinite(v); }));
-    for (float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), 1e20f}) {
+    t.assert_true("valid stream frame finite", std::all_of(frame.begin(), frame.end(), finite));
+    for (const auto & raw : bad_bits) {
+        const uint32_t bits = raw;
+        float bad;
+        std::memcpy(&bad, &bits, sizeof(bad));
         auto invalid = pcm;
         invalid[200] = bad;
         const auto before = frame;
         t.assert_true("invalid stream frame rejected", !mtmd_audio_log_mel_frame(cache, invalid.data(), 400, 80, frame.data()));
-        t.assert_true("output not modified on invalid spectrum", frame == before);
+        t.assert_true("output not modified on invalid spectrum",
+                      std::memcmp(frame.data(), before.data(), frame.size() * sizeof(float)) == 0);
     }
 }
 
