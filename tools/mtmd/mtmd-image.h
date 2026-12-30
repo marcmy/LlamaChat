@@ -26,6 +26,15 @@ struct mtmd_image_preproc_out {
     }
 };
 
+// Checked allocation/index geometry for the separable image filter.
+struct mtmd_image_filter_layout {
+    int ksize = 0;
+    size_t count = 0;
+
+    static mtmd_image_filter_layout make(int out_size, double support);
+    size_t offset(int index) const { return size_t(index) * ksize; }
+};
+
 // base class, models must inherit from this class
 struct mtmd_image_preprocessor {
     const mtmd_hparams & hparams;

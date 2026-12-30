@@ -68,6 +68,120 @@ struct test_registry {
 // mtmd_image
 //
 
+MAKE_TEST(test_image_filter_layout_bounds) {
+    const auto small = mtmd_image_filter_layout::make(7, 2.25);
+    t.assert_equal("small kernel", 7, small.ksize);
+    t.assert_equal("small coefficient count", size_t(49), small.count);
+    t.assert_equal("small last offset", size_t(42), small.offset(6));
+
+    // Exercise the same table layout used by both resampling passes, without
+    // allocating billions of coefficients or an oversized image.
+    const int out = 65536;
+    const double support = 3.0 * 400000000 / out;
+    const int kernel = 36623;
+    const uint64_t count = uint64_t(out) * kernel;
+    const bool representable = count <= std::min(std::vector<double>().max_size(),
+                                                 std::vector<int32_t>().max_size());
+    bool rejected = false;
+    try {
+        const auto large = mtmd_image_filter_layout::make(out, support);
+        t.assert_equal("large kernel", kernel, large.ksize);
+        t.assert_equal("large coefficient count", count, uint64_t(large.count));
+        t.assert_equal("large last offset", uint64_t(out - 1) * kernel, uint64_t(large.offset(out - 1)));
+        t.assert_true("large offset exceeds signed int range", large.offset(out - 1) > size_t(INT_MAX));
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    t.assert_equal("large layout representability", !representable, rejected);
+
+    rejected = false;
+    try {
+        (void) mtmd_image_filter_layout::make(1, double(INT_MAX));
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    t.assert_true("unrepresentable kernel rejected", rejected);
+}
+
+MAKE_TEST(test_glm5v_rejects_invalid_alignment) {
+    for (const auto & [patch, merge, width, height, min_px, max_px] :
+            std::vector<std::tuple<int, int, int, int, int, int>>{
+                {65536, 65536, 8, 8, 4, 4096},
+                {0, 2, 8, 8, 4, 4096},
+                {16, 0, 8, 8, 4, 4096},
+                {16, 2, 0, 8, 4, 4096},
+                {16, 2, 8, 8, 4, 512},
+                {16, 2, 8, 8, 4096, 2048},
+            }) {
+        mtmd_model model = {};
+        model.hparams.patch_size = patch;
+        model.hparams.n_merge = merge;
+        model.hparams.image_min_pixels = min_px;
+        model.hparams.image_max_pixels = max_px;
+        mtmd_image_u8 img;
+        img.set_size({width, height}, true);
+        mtmd_image_preprocessor_glm5v preproc(&model);
+        std::string err;
+        try {
+            (void) preproc.preprocess(img);
+        } catch (const std::runtime_error & e) {
+            err = e.what();
+        }
+        t.assert_true("invalid GLM5V alignment rejected before resize", err.find("GLM5V") != std::string::npos);
+    }
+}
+
+MAKE_TEST(test_glm5v_loader_rejects_invalid_alignment) {
+    gguf_context_ptr gguf(gguf_init_empty());
+    gguf_set_val_str (gguf.get(), "general.architecture", "clip");
+    gguf_set_val_bool(gguf.get(), KEY_HAS_VISION_ENC, true);
+    gguf_set_val_str (gguf.get(), KEY_PROJ_TYPE, "glm5v");
+    gguf_set_val_u32 (gguf.get(), "clip.vision.embedding_length", 32);
+    gguf_set_val_u32 (gguf.get(), "clip.vision.attention.head_count", 2);
+    gguf_set_val_u32 (gguf.get(), "clip.vision.feed_forward_length", 64);
+    gguf_set_val_u32 (gguf.get(), "clip.vision.block_count", 1);
+    gguf_set_val_u32 (gguf.get(), "clip.vision.projection_dim", 32);
+    gguf_set_val_f32 (gguf.get(), "clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    gguf_set_val_u32 (gguf.get(), KEY_IMAGE_SIZE, 64);
+    gguf_set_val_bool(gguf.get(), KEY_USE_SILU, true);
+    gguf_set_val_f32 (gguf.get(), KEY_SWIGLU_CLAMP, 7.0f);
+    gguf_set_val_u32 (gguf.get(), KEY_IMAGE_MIN_PIXELS, 3136);
+    gguf_set_val_u32 (gguf.get(), KEY_IMAGE_MAX_PIXELS, 802816);
+    const std::array<float, 3> mean = {0.0f, 0.0f, 0.0f};
+    const std::array<float, 3> stdv = {1.0f, 1.0f, 1.0f};
+    gguf_set_arr_data(gguf.get(), KEY_IMAGE_MEAN, GGUF_TYPE_FLOAT32, mean.data(), mean.size());
+    gguf_set_arr_data(gguf.get(), KEY_IMAGE_STD, GGUF_TYPE_FLOAT32, stdv.data(), stdv.size());
+
+    const auto path = std::filesystem::temp_directory_path() / "llama_test_glm5v_invalid_alignment.gguf";
+    struct temp_file_guard {
+        std::filesystem::path path;
+        ~temp_file_guard() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } guard{path};
+
+    for (const auto & [patch, merge, max_tokens] :
+            std::vector<std::tuple<uint32_t, uint32_t, int>>{
+                {65536, 65536, -1}, {65536, 1, -1}, {0, 2, -1},
+                {14, 0, -1}, {1024, 2, -1}, {14, 2, INT_MAX}
+            }) {
+        gguf_set_val_u32(gguf.get(), KEY_PATCH_SIZE, patch);
+        gguf_set_val_u32(gguf.get(), KEY_SPATIAL_MERGE_SIZE, merge);
+        if (!t.assert_true("write metadata-only fixture", gguf_write_to_file(gguf.get(), path.string().c_str(), false))) {
+            continue;
+        }
+        std::string err;
+        try {
+            mtmd_model_params params;
+            params.no_alloc = true;
+            params.image_max_tokens = max_tokens;
+            (void) mtmd_model_load(path.string().c_str(), params, ggml_backend_cpu_buffer_type());
+        } catch (const std::runtime_error & e) {
+            err = e.what();
+        }
+        t.assert_true("invalid GLM5V budget rejected by loader (got: " + err + ")",
+                      err.find("GLM5V patch geometry or token budget") != std::string::npos);
+    }
+}
+
 MAKE_TEST(test_image_preprocessor_longest_edge) {
     mtmd_hparams hparams;
     hparams.image_longest_edge = 1540;
@@ -876,6 +990,26 @@ MAKE_TEST(test_video_sequence_lfm3_omni) {
     t.assert_equal("sequence",
         std::string("<0.2 seconds>[0][1]{100}<1.2 seconds>[2][3]{100}<2.2 seconds>[4][5]{100}<3.2 seconds>[6][7]{100}<4.0 seconds>[8]{50}"),
         video_sequence_to_str(t, video));
+}
+
+MAKE_TEST(test_video_soundtrack_group_bound) {
+    const mtmd_helper_video_stream_info src = { 2, 2, 2.0f, 1000, -1.0f, 0, 0 };
+    const auto cfg = mtmd_video_config_init(MTMD_VIDEO_TEMPLATE_LFM3_OMNI, nullptr, src.width, src.height, src.n_frames, src.fps);
+    t.assert_equal("LFM3 Omni cap", 384, cfg.n_frames);
+    test_video_source video(src.n_frames);
+    video.configure(cfg, src, 0.0f);
+    t.assert_equal("bounded frame index count", size_t(384), video.frame_indices.size());
+    const std::vector<float> pcm(5000, 0.0f);
+    video.set_soundtrack(pcm.data(), pcm.size(), 10);
+    size_t samples = 0;
+    for (int32_t idx = 1; idx < cfg.n_frames; idx += 2) {
+        auto * slice = video.soundtrack_slice(idx);
+        if (t.assert_true("group has audio", slice != nullptr)) {
+            samples += mtmd_bitmap_get_nx(slice);
+            mtmd_bitmap_free(slice);
+        }
+    }
+    t.assert_equal("all bounded audio groups partition soundtrack", pcm.size(), samples);
 }
 
 // a source that gives every frame: the frames of fps_target are picked by index
