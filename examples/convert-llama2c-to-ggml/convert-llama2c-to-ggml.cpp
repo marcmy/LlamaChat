@@ -12,6 +12,7 @@
 #include <clocale>
 #include <cstdarg>
 #include <cstring>
+#include <new>
 #include <ctime>
 #include <unordered_map>
 #include <vector>
@@ -106,55 +107,104 @@ struct TransformerWeights {
     std::vector<float> wcls;
 };
 
-static void alloc_weights(TransformerWeights * w, const Config * p, bool shared_weights) {
-    const int n_multiqueries = p->n_kv_heads <= 0 || p->n_kv_heads >= p->n_heads ? 1 : p->n_heads / p->n_kv_heads;
-    try {
-        w->token_embedding_table.resize(p->vocab_size * p->dim);
-        LOG_INF("%s: Allocating [%d] x [%d] = [%d] float space for w->token_embedding_table\n",__func__,p->vocab_size , p->dim, p->vocab_size * p->dim);
-
-        w->rms_att_weight.resize(p->n_layers * p->dim);
-        LOG_INF("%s: Allocating [%d] x [%d] = [%d] float space for w->rms_att_weight\n",__func__,p->n_layers, p->dim, p->n_layers * p->dim);
-
-        w->rms_ffn_weight.resize(p->n_layers * p->dim);
-        LOG_INF("%s: Allocating [%d] x [%d] = [%d] float space for w->rms_ffn_weight\n",__func__,p->n_layers , p->dim, p->n_layers * p->dim);
-
-        w->wq.resize(p->n_layers * p->dim * p->dim);
-        LOG_INF("%s: Allocating [%d] x [%d] x [%d] = [%d] float space for w->wq\n",__func__,p->n_layers, p->dim, p->dim, p->n_layers * p->dim * p->dim);
-
-        w->wk.resize(p->n_layers * p->dim * p->dim / n_multiqueries);
-        LOG_INF("%s: Allocating [%d] x [%d] x [%d] = [%d] float space for w->wk\n",__func__,p->n_layers, p->dim, p->dim / n_multiqueries, p->n_layers * p->dim * p->dim / n_multiqueries);
-
-        w->wv.resize(p->n_layers * p->dim * p->dim / n_multiqueries);
-        LOG_INF("%s: Allocating [%d] x [%d] x [%d] = [%d] float space for w->wv\n",__func__, p->n_layers, p->dim, p->dim / n_multiqueries, p->n_layers * p->dim * p->dim / n_multiqueries);
-
-        w->wo.resize(p->n_layers * p->dim * p->dim);
-        LOG_INF("%s: Allocating [%d] x [%d] x [%d] = [%d] float space for w->wo\n",__func__,p->n_layers, p->dim, p->dim, p->n_layers * p->dim * p->dim);
-
-        w->w1.resize(p->n_layers * p->hidden_dim * p->dim);
-        LOG_INF("%s: Allocating [%d] x [%d] x [%d] = [%d] float space for w->w1\n",__func__,p->n_layers, p->hidden_dim, p->dim, p->n_layers * p->hidden_dim * p->dim);
-
-        w->w2.resize(p->n_layers * p->hidden_dim * p->dim);
-        LOG_INF("%s: Allocating [%d] x [%d] x [%d] = [%d] float space for w->w2\n",__func__,p->n_layers, p->dim, p->hidden_dim, p->n_layers * p->hidden_dim * p->dim);
-
-        w->w3.resize(p->n_layers * p->hidden_dim * p->dim);
-        LOG_INF("%s: Allocating [%d] x [%d] x [%d] = [%d] float space for w->w3\n",__func__,p->n_layers, p->hidden_dim, p->dim, p->n_layers * p->hidden_dim * p->dim);
-
-        w->rms_final_weight.resize(p->dim);
-        LOG_INF("%s: Allocating [%d] float space for w->rms_final_weight\n",__func__,p->dim);
-
-        if (shared_weights) {
-            w->wcls = {};
-        } else {
-            w->wcls.resize(p->vocab_size * p->dim);
-            LOG_INF("%s: Allocating [%d] x [%d] = [%d] float space for w->wcls\n",__func__,p->vocab_size , p->dim, p->vocab_size * p->dim);
-        }
+// Check the file-supplied dimensions before converting them to unsigned sizes.
+// Use the same checked layout for allocation, file offsets and tensor slicing.
+static size_t checked_mul(size_t a, size_t b) {
+    if (b != 0 && a > SIZE_MAX / b) {
+        die("Invalid checkpoint configuration: weight size overflow");
     }
-    catch (std::length_error &) {
+    return a * b;
+}
+
+static size_t checked_add(size_t a, size_t b) {
+    if (a > SIZE_MAX - b) {
+        die("Invalid checkpoint configuration: weight size overflow");
+    }
+    return a + b;
+}
+
+struct WeightLayout {
+    size_t embedding;
+    size_t norm;
+    size_t attention;
+    size_t kv;
+    size_t ff;
+    size_t layers;
+    size_t rope_bytes;
+    size_t checkpoint_bytes;
+    size_t arena_bytes;
+};
+
+static WeightLayout checkpoint_layout(const Config & p, bool shared_weights) {
+    if (p.dim <= 0 || p.hidden_dim <= 0 || p.n_layers <= 0 || p.n_heads <= 0 ||
+        p.n_kv_heads <= 0 || p.n_kv_heads > p.n_heads || p.vocab_size <= 0 || p.seq_len <= 0 ||
+        p.dim % p.n_heads != 0 || p.n_heads % p.n_kv_heads != 0) {
+        die("Invalid checkpoint configuration: dimensions or attention heads");
+    }
+
+    const size_t dim = static_cast<size_t>(p.dim);
+    const size_t kv_dim = dim / static_cast<size_t>(p.n_heads / p.n_kv_heads);
+    WeightLayout layout{};
+    layout.embedding = checked_mul(static_cast<size_t>(p.vocab_size), dim);
+    layout.norm = dim;
+    layout.attention = checked_mul(dim, dim);
+    layout.kv = checked_mul(dim, kv_dim);
+    layout.ff = checked_mul(static_cast<size_t>(p.hidden_dim), dim);
+    layout.layers = static_cast<size_t>(p.n_layers);
+    layout.rope_bytes = checked_mul(checked_mul(static_cast<size_t>(p.seq_len),
+                                               dim / static_cast<size_t>(p.n_heads)), sizeof(float));
+
+    const auto layer_elements = checked_add(checked_add(checked_mul(2, layout.norm), checked_mul(2, layout.attention)),
+                                            checked_add(checked_mul(2, layout.kv), checked_mul(3, layout.ff)));
+    const auto checkpoint_elements = checked_add(checked_add(checked_mul(shared_weights ? 1 : 2, layout.embedding),
+                                                               layout.norm), checked_mul(layout.layers, layer_elements));
+    layout.checkpoint_bytes = checked_add(checked_add(sizeof(Config), checked_mul(checkpoint_elements, sizeof(float))),
+                                          layout.rope_bytes);
+
+    // Each ggml tensor has a header and aligned data. The output embedding is
+    // always allocated separately, including when the checkpoint shares it.
+    const auto tensor_bytes = [](size_t elements) {
+        const auto bytes = checked_mul(elements, sizeof(float));
+        const auto aligned = checked_add(bytes, GGML_MEM_ALIGN - 1) / GGML_MEM_ALIGN * GGML_MEM_ALIGN;
+        return checked_add(ggml_tensor_overhead(), aligned);
+    };
+    const auto layer_bytes = checked_add(checked_add(checked_mul(2, tensor_bytes(layout.norm)),
+                                                      checked_mul(2, tensor_bytes(layout.attention))),
+                                          checked_add(checked_mul(2, tensor_bytes(layout.kv)),
+                                                      checked_mul(3, tensor_bytes(layout.ff))));
+    layout.arena_bytes = checked_add(checked_add(checked_mul(2, tensor_bytes(layout.embedding)), tensor_bytes(layout.norm)),
+                                     checked_mul(layout.layers, layer_bytes));
+    return layout;
+}
+
+static void alloc_weights(TransformerWeights * w, const WeightLayout & layout, bool shared_weights) {
+    const auto allocate = [](std::vector<float> & weights, size_t count, const char * name) {
+        LOG_INF("Allocating [%zu] float space for %s\n", count, name);
+        weights.resize(count);
+    };
+    try {
+        allocate(w->token_embedding_table, layout.embedding, "w->token_embedding_table");
+        allocate(w->rms_att_weight, checked_mul(layout.layers, layout.norm), "w->rms_att_weight");
+        allocate(w->rms_ffn_weight, checked_mul(layout.layers, layout.norm), "w->rms_ffn_weight");
+        allocate(w->wq, checked_mul(layout.layers, layout.attention), "w->wq");
+        allocate(w->wk, checked_mul(layout.layers, layout.kv), "w->wk");
+        allocate(w->wv, checked_mul(layout.layers, layout.kv), "w->wv");
+        allocate(w->wo, checked_mul(layout.layers, layout.attention), "w->wo");
+        allocate(w->w1, checked_mul(layout.layers, layout.ff), "w->w1");
+        allocate(w->w2, checked_mul(layout.layers, layout.ff), "w->w2");
+        allocate(w->w3, checked_mul(layout.layers, layout.ff), "w->w3");
+        allocate(w->rms_final_weight, layout.norm, "w->rms_final_weight");
+        if (!shared_weights) {
+            allocate(w->wcls, layout.embedding, "w->wcls");
+        }
+    } catch (const std::length_error &) {
         die("Invalid configuration. Failed to allocate memory for weights");
+    } catch (const std::bad_alloc &) {
+        die("Failed to allocate memory for weights");
     }
 }
 
-static int checkpoint_init_weights(TransformerWeights * w, const Config * p, FILE * f, bool shared_weights) {
+static int checkpoint_init_weights(TransformerWeights * w, const WeightLayout & layout, FILE * f, bool shared_weights) {
     if (fread(w->token_embedding_table.data(), sizeof(float), w->token_embedding_table.size(), f) != w->token_embedding_table.size()) return 1;
     if (fread(w->rms_att_weight.data(), sizeof(float), w->rms_att_weight.size(), f) != w->rms_att_weight.size()) return 1;
     if (fread(w->wq.data(), sizeof(float), w->wq.size(), f) != w->wq.size()) return 1;
@@ -167,18 +217,18 @@ static int checkpoint_init_weights(TransformerWeights * w, const Config * p, FIL
     if (fread(w->w3.data(), sizeof(float), w->w3.size(), f) != w->w3.size()) return 1;
     if (fread(w->rms_final_weight.data(), sizeof(float), w->rms_final_weight.size(), f) != w->rms_final_weight.size()) return 1;
 
-    // Skip freq_cis_real & freq_cis_imag
-    int head_size = p->dim / p->n_heads;
-    fseek(f, p->seq_len * head_size * sizeof(float), SEEK_CUR);
+    // Skip freq_cis_real & freq_cis_imag. The offset is checked against the
+    // checkpoint's measured size before any weights are allocated.
+#ifdef _WIN32
+    if (_fseeki64(f, static_cast<__int64>(layout.rope_bytes), SEEK_CUR) != 0) return 1;
+#else
+    if (std::fseek(f, static_cast<long>(layout.rope_bytes), SEEK_CUR) != 0) return 1;
+#endif
 
     if (!shared_weights && fread(w->wcls.data(), sizeof(float), w->wcls.size(), f) != w->wcls.size()) return 1;
 
-    // Check we didn't forget to read anything
-    auto curr = ftell(f);
-    fseek(f, 0, SEEK_END);
-    auto end = ftell(f);
-    if (curr != end) {
-        LOG_ERR("%s: Error: failed to read the checkpoint file to the end (curr = %ld, end =  %ld)\n", __func__, curr, end);
+    if (fgetc(f) != EOF || ferror(f)) {
+        LOG_ERR("%s: Error: failed to read the checkpoint file to the end\n", __func__);
         return 1;
     }
 
@@ -460,8 +510,10 @@ struct my_llama_file {
 #else
         long ret = std::ftell(fp);
 #endif
-        GGML_ASSERT(ret != -1); // this really shouldn't fail
-        return (size_t) ret;
+        if (ret < 0 || static_cast<uint64_t>(ret) > SIZE_MAX) {
+            die("Unable to determine file size");
+        }
+        return static_cast<size_t>(ret);
     }
 
     void seek(size_t offset, int whence) {
@@ -470,7 +522,9 @@ struct my_llama_file {
 #else
         int ret = std::fseek(fp, (long) offset, whence);
 #endif
-        GGML_ASSERT(ret == 0); // same
+        if (ret != 0) {
+            die("Unable to seek file");
+        }
     }
 
     void read_raw(void * ptr, size_t size) {
@@ -635,53 +689,45 @@ static void load_vocab(const char * filename, const Config * config, struct my_l
     }
 }
 
-static void convert_weights_ak_to_gg(struct ggml_tensor * gg_weights, const float * karpathy_weights) {
-    int size = 1;
-    for (int dim = 0; dim < ggml_n_dims(gg_weights); ++dim) {
-        size *= gg_weights->ne[dim];
+static void convert_weights_ak_to_gg(struct ggml_tensor * gg_weights, const std::vector<float> & karpathy_weights,
+                                     size_t offset = 0) {
+    const int64_t count = ggml_nelements(gg_weights);
+    if (count <= 0 || offset > karpathy_weights.size() ||
+        static_cast<uint64_t>(count) > karpathy_weights.size() - offset) {
+        die("Invalid checkpoint configuration: tensor slice outside weight buffer");
     }
-    for (int ct = 0; ct < size; ++ct) {
+    for (int64_t ct = 0; ct < count; ++ct) {
         int64_t i0 = 0; int64_t i1 = 0;
         int64_t i2 = 0; int64_t i3 = 0;
         ggml_unravel_index(gg_weights, ct, &i0, &i1, &i2, &i3);
-        ggml_set_f32_nd(gg_weights, i0, i1, i2, i3, karpathy_weights[ct]);
+        ggml_set_f32_nd(gg_weights, i0, i1, i2, i3, karpathy_weights[offset + static_cast<size_t>(ct)]);
     }
 }
 
 static void save_as_llama_model(
-    struct my_llama_vocab * vocab, struct my_llama_model * model, TransformerWeights* w, const char * filename
+    struct my_llama_vocab * vocab, struct my_llama_model * model, TransformerWeights* w, const WeightLayout & layout,
+    const char * filename
 ) {
-    // convert AK weights into GG weights one by one.
-    // w->token_embedding_table -> model->tok_embeddings
-    // float*                   -> struct ggml_tensor
-    convert_weights_ak_to_gg(model->tok_embeddings, w->token_embedding_table.data());
-    convert_weights_ak_to_gg(model->output, !w->wcls.empty() ? w->wcls.data() : w->token_embedding_table.data());
+    convert_weights_ak_to_gg(model->tok_embeddings, w->token_embedding_table);
+    convert_weights_ak_to_gg(model->output, !w->wcls.empty() ? w->wcls : w->token_embedding_table);
+    convert_weights_ak_to_gg(model->norm, w->rms_final_weight);
 
-    convert_weights_ak_to_gg(model->norm, w->rms_final_weight.data());
-    //print_row(model->norm, 0);
-
-    // for rms-att-weight
-    int row_length = model->hparams.n_embd;
-    int n_ff = model->hparams.n_ff;
-
-    const uint32_t n_multiqueries = model->hparams.n_head_kv <= 0 || model->hparams.n_head_kv >= model->hparams.n_head ? 1 : model->hparams.n_head / model->hparams.n_head_kv;
-
-    for (uint32_t i = 0; i < model->hparams.n_layer; ++i){
+    // Per-layer strides were checked when validating the checkpoint layout.
+    for (size_t i = 0; i < layout.layers; ++i) {
         auto & layer = model->layers[i];
-        // 1d
-        convert_weights_ak_to_gg(layer.attention_norm, &w->rms_att_weight[i*row_length]);
-        convert_weights_ak_to_gg(layer.ffn_norm      , &w->rms_ffn_weight[i*row_length]);
-
-        // from 3d matrix layer x dim x dim to 2d matrix dim x dim
-        convert_weights_ak_to_gg(layer.wq            , &w->wq[i*row_length*row_length]);
-        convert_weights_ak_to_gg(layer.wo            , &w->wo[i*row_length*row_length]);
-        // from 3d matrix layer x dim x dim to 2d matrix dim x dim / n_multiqueries
-        convert_weights_ak_to_gg(layer.wk            , &w->wk[i*row_length*row_length/n_multiqueries]);
-        convert_weights_ak_to_gg(layer.wv            , &w->wv[i*row_length*row_length/n_multiqueries]);
-
-        convert_weights_ak_to_gg(layer.w1            , &w->w1[i*row_length*n_ff]);
-        convert_weights_ak_to_gg(layer.w2            , &w->w2[i*n_ff*row_length]);
-        convert_weights_ak_to_gg(layer.w3            , &w->w3[i*row_length*n_ff]);
+        const size_t norm_offset = checked_mul(i, layout.norm);
+        const size_t attention_offset = checked_mul(i, layout.attention);
+        const size_t kv_offset = checked_mul(i, layout.kv);
+        const size_t ff_offset = checked_mul(i, layout.ff);
+        convert_weights_ak_to_gg(layer.attention_norm, w->rms_att_weight, norm_offset);
+        convert_weights_ak_to_gg(layer.ffn_norm, w->rms_ffn_weight, norm_offset);
+        convert_weights_ak_to_gg(layer.wq, w->wq, attention_offset);
+        convert_weights_ak_to_gg(layer.wo, w->wo, attention_offset);
+        convert_weights_ak_to_gg(layer.wk, w->wk, kv_offset);
+        convert_weights_ak_to_gg(layer.wv, w->wv, kv_offset);
+        convert_weights_ak_to_gg(layer.w1, w->w1, ff_offset);
+        convert_weights_ak_to_gg(layer.w2, w->w2, ff_offset);
+        convert_weights_ak_to_gg(layer.w3, w->w3, ff_offset);
     }
 
     struct gguf_context * ctx = gguf_init_empty();
@@ -900,29 +946,48 @@ int main(int argc, char ** argv) {
     }
 
     Config config;
+    WeightLayout layout{};
     TransformerWeights weights = {};
     {
         LOG_INF("%s: Loading llama2c model from %s\n", __func__, params.fn_llama2c_model);
-        FILE * file = fopen(params.fn_llama2c_model, "rb");
-        if (!file) {
+        my_llama_file file(params.fn_llama2c_model, "rb");
+        if (!file.fp) {
             LOG_ERR("%s: Unable to open the checkpoint file %s!\n", __func__, params.fn_llama2c_model);
             return 1;
         }
         // read in the config header
-        if (fread(&config, sizeof(Config), 1, file) != 1) {
-            LOG_ERR("%s: Unable to read llama2c config from %s!\n",__func__,params.fn_llama2c_model);
-            return 1;
+        if (fread(&config, sizeof(Config), 1, file.fp) != 1) {
+            die_fmt("Unable to read llama2c config from %s", params.fn_llama2c_model);
         }
         auto shared_weights = config.vocab_size > 0;
+        if (config.vocab_size == INT_MIN) {
+            die("Invalid checkpoint configuration: vocabulary size");
+        }
         config.vocab_size = abs(config.vocab_size);
+        layout = checkpoint_layout(config, shared_weights);
+        if (layout.checkpoint_bytes != file.size) {
+            die("Invalid checkpoint configuration: file size does not match weights");
+        }
+        // Enforce the converter's existing arena budget before allocating
+        // checkpoint vectors; avoid aborting in ggml_new_tensor on oversized data.
+        const size_t arena_budget = checked_mul(static_cast<size_t>(params.mem_model_gb), 1024ull * 1024 * 1024);
+        if (layout.arena_bytes > arena_budget) {
+            die("Invalid checkpoint configuration: model exceeds converter arena size");
+        }
 
         // read in the Transformer weights
-        alloc_weights(&weights, &config, shared_weights);
-        if (checkpoint_init_weights(&weights, &config, file, shared_weights)) {
+        alloc_weights(&weights, layout, shared_weights);
+        if (checkpoint_init_weights(&weights, layout, file.fp, shared_weights)) {
             LOG_ERR("%s: Unable to initialize transformer weights from %s!",__func__,params.fn_llama2c_model);
             return 1;
         }
-        fclose(file);
+        // Seeking past EOF can succeed, so check that the file did not change
+        // size while loading it (including the skipped RoPE section).
+        const size_t checkpoint_end = file.tell();
+        file.seek(0, SEEK_END);
+        if (checkpoint_end != layout.checkpoint_bytes || file.tell() != checkpoint_end) {
+            die("Invalid checkpoint configuration: file size changed while loading weights");
+        }
     }
 
     struct my_llama_vocab vocab;
@@ -942,7 +1007,7 @@ int main(int argc, char ** argv) {
     print_params(&model.hparams);
 
     struct ggml_init_params lcparams;
-    lcparams.mem_size   = 1024ll*1024ll*1024ll*((size_t) params.mem_model_gb);
+    lcparams.mem_size   = layout.arena_bytes;
     lcparams.mem_buffer = NULL;
     lcparams.no_alloc   = false;
 
@@ -950,7 +1015,7 @@ int main(int argc, char ** argv) {
 
     init_model(&model);
     model.name = basename(params.fn_llama2c_model);
-    save_as_llama_model(&vocab, &model, &weights, params.fn_llama2c_output_model);
+    save_as_llama_model(&vocab, &model, &weights, layout, params.fn_llama2c_output_model);
 
     LOG_INF("%s: Saving llama.c model file %s in ggml format at %s\n", __func__, params.fn_llama2c_model, params.fn_llama2c_output_model);
 
