@@ -1,0 +1,46 @@
+name: WASM static server checks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/wasm-static-server.yml"
+      - "scripts/serve-static.js"
+      - "scripts/serve-static.test.js"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/wasm-static-server.yml"
+      - "scripts/serve-static.js"
+      - "scripts/serve-static.test.js"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-server:
+    name: Static server regression (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+      - name: Check static server syntax and HTTP behavior
+        run: |
+          node --check scripts/serve-static.js
+          node --check scripts/serve-static.test.js
+          node --test scripts/serve-static.test.js
