@@ -119,6 +119,10 @@ jobs:
             > "$RUNNER_TEMP/lookahead-small.log" 2>&1 || { cat "$RUNNER_TEMP/lookahead-small.log"; exit 1; }
           grep -F 'n_predict = 7' "$RUNNER_TEMP/lookahead-small.log"
           echo "64-token-vocabulary lookahead CLI generated successfully"
+      - name: Run Jinja JSON indentation regression
+        run: |
+          cmake --build build --parallel 2 --target test-jinja
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-jinja$'
       - name: Run CPU repack layout regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-repack$'
       - name: Run model tensor split arithmetic regression
