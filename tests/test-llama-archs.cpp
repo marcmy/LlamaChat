@@ -1191,6 +1191,8 @@ static int test_qwen_gdn_metadata(size_t seed, float stdev) {
     const bad_dims cases[] = {
         {"value-width-overflow", 65537, 65536, 1, 65536, 4},
         {"conv-width-overflow", 1, 2147483648u, 2147483648u, 2147483648u, 2},
+        {"zero-history-channel-overflow", 1, 1431655766u, 1431655766u, 1431655766u, 1},
+        {"kernel-width-overflow", 1, 1, 1, 1, 2147483648u},
         {"history-width-overflow", 128, 2, 2, 256, 5592407},
         {"state-width-overflow", 65536, 1, 1, 65536, 4},
         {"mismatched-value-width", 128, 2, 2, 384, 4},
@@ -1215,6 +1217,16 @@ static int test_qwen_gdn_metadata(size_t seed, float stdev) {
             auto model = load_metadata(metadata.get());
             GGML_ASSERT(model);
             GGML_ASSERT(model->hparams.n_embd_r() == 2304);
+            GGML_ASSERT(model->hparams.n_embd_s() == 32768);
+        }
+        // A one-tap convolution does not need a history row. This is a
+        // valid metadata layout; replay of a one-tap window is separate.
+        {
+            auto no_history = get_gguf_ctx(arch, arch != LLM_ARCH_QWEN35);
+            kv_writer ms(arch, no_history.get());
+            ms.add_kv(LLM_KV_SSM_CONV_KERNEL, 1u);
+            auto model = load_metadata(no_history.get());
+            GGML_ASSERT(model->hparams.n_embd_r() == 0);
             GGML_ASSERT(model->hparams.n_embd_s() == 32768);
         }
         // The cache row representation accepts its exact uint32_t limit

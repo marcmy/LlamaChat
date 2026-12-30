@@ -27,6 +27,14 @@ static inline void qwen_validate_gdn_layout(const llama_hparams & hp, bool uses_
     // following sum fits uint64_t. The history and recurrent row helpers
     // return uint32_t; multiplication in those helpers must be exact.
     const uint64_t conv_channels = uint64_t(2) * hp.ssm_d_state * hp.ssm_n_group + hp.ssm_d_inner;
+
+    // The CPU SSM-conv kernel converts both channel count and filter width
+    // from tensor dimensions to int. A one-tap convolution has no history
+    // row, but its projected channel count still reaches that kernel.
+    if (conv_channels > INT32_MAX || hp.ssm_d_conv > INT32_MAX) {
+        throw std::runtime_error("Qwen gated delta net convolution dimension exceeds int range");
+    }
+
     const uint32_t history = hp.ssm_d_conv - 1;
     if (uses_recurrent_cache && history != 0 && conv_channels > UINT32_MAX / history) {
         throw std::runtime_error("Qwen gated delta net convolution cache row width overflow");
