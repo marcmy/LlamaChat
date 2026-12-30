@@ -78,10 +78,10 @@ jobs:
           ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-http-proxy-config|test-model-resolution)$'
       - name: Run llama2.c checkpoint conversion regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-convert-llama2c-checkpoint$'
-      - name: Run GDN, DFlash2 and T5 metadata regressions
+      - name: Run GDN, sparse indexer, DFlash2 and T5 metadata regressions
         run: |
           cmake --build build --parallel 2 --target test-llama-archs
-          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-qwen-gdn-metadata|test-dflash2-metadata|test-t5-bucket-metadata|test-t5-bucket-inference)$'
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-qwen-gdn-metadata|test-indexer-metadata|test-dflash2-metadata|test-t5-bucket-metadata|test-t5-bucket-inference)$'
       - name: Run imatrix chunk range regression
         run: |
           cmake --build build --parallel 2 --target llama-imatrix test-llama-archs

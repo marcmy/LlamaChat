@@ -1,4 +1,5 @@
 #include "models.h"
+#include "indexer-layout.h"
 #include "llama-kv-cache-msa.h"
 #include <cmath>
 #include <vector>
@@ -29,6 +30,14 @@ void llama_model_minimax_m3::load_arch_hparams(llama_model_loader & ml) {
         hparams.is_indexer_full_impl[il] = il >= hparams.n_layer_dense_lead;
     }
     ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), false);
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (hparams.is_indexer_full(il)) {
+            indexer_projection_width(hparams, hparams.n_rot(il));
+            if (hparams.indexer_n_head != hparams.n_head_kv(il)) {
+                throw std::runtime_error("MiniMax-M3 indexer requires one head per GQA group");
+            }
+        }
+    }
 
     msa_p = {
         /*.blk          =*/ (int) hparams.indexer_block_size,
@@ -88,7 +97,7 @@ void llama_model_minimax_m3::load_arch_tensors(llama_model_loader &) {
         }
 
         if (hparams.is_indexer_full(i)) {
-            layer.index_q_proj = create_tensor(tn(LLM_TENSOR_INDEXER_Q_PROJ, "weight", i), {n_embd, hparams.indexer_n_head * hparams.indexer_head_size}, 0);
+            layer.index_q_proj = create_tensor(tn(LLM_TENSOR_INDEXER_Q_PROJ, "weight", i), {n_embd, indexer_projection_width(hparams, hparams.n_rot(i))}, 0);
             layer.index_k_proj = create_tensor(tn(LLM_TENSOR_INDEXER_K_PROJ, "weight", i), {n_embd, hparams.indexer_head_size}, 0);
             layer.index_q_norm = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", i), {hparams.indexer_head_size}, 0);
             layer.index_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", i), {hparams.indexer_head_size}, 0);

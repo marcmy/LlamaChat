@@ -1,4 +1,5 @@
 #include "models.h"
+#include "indexer-layout.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-dsa.h"
@@ -39,6 +40,12 @@ void llama_model_dots3note::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
     ml.get_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl);
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (hparams.is_indexer_full(il)) {
+            indexer_projection_width(hparams, hparams.n_rot());
+            break;
+        }
+    }
 
     switch (hparams.n_layer()) {
         case 46: type = LLM_TYPE_288B_A19B; break;
@@ -112,7 +119,7 @@ void llama_model_dots3note::load_arch_tensors(llama_model_loader & ml) {
             layer.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "bias",   i), {hparams.indexer_head_size}, flags);
             layer.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", i), {n_embd, hparams.indexer_n_head}, flags);
             layer.indexer_attn_k   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", i), {n_embd, hparams.indexer_head_size}, flags);
-            layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {q_lora_rank, hparams.indexer_n_head * hparams.indexer_head_size}, flags);
+            layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {q_lora_rank, indexer_projection_width(hparams, hparams.n_rot())}, flags);
         }
 
         if (is_mtp || i < (int) hparams.n_layer_dense_lead) {
