@@ -11,3 +11,12 @@ if (CMAKE_SYSTEM_NAME MATCHES "AIX")
     # AIX's flock() function comes from libbsd.a
     target_link_libraries(${TARGET} PRIVATE -lbsd)
 endif()
+
+if (LLAMA_BUILD_TESTS AND GGML_CPU AND TARGET test-llama-archs)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if (Python3_Interpreter_FOUND)
+        add_test(NAME test-imatrix-chunk-range
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-chunk-range.py
+                $<TARGET_FILE:${TARGET}> $<TARGET_FILE:test-llama-archs>)
+    endif()
+endif()
