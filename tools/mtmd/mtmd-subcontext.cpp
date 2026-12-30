@@ -1213,9 +1213,106 @@ bool mtmd_subcontext::encode_gen_wav_pieces(mtmd_subctx_encode_params * params, 
     return true;
 }
 
+// Check the element count against the destination container's limit before
+// multiplying. This also accounts for the element's byte size on 32-bit hosts.
+static bool checked_element_product(size_t a, size_t b, size_t limit, size_t & count) {
+    if (a != 0 && b > limit / a) {
+        return false;
+    }
+    count = a * b;
+    return true;
+}
+
 bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     const mtmd_image_f32_batch & imgs = *params->imgs;
-    int n_batch_cur = imgs.entries.size();
+    if (imgs.entries.empty() || imgs.entries.size() > static_cast<size_t>(INT_MAX)) {
+        LOG_ERR("%s: invalid batch size %zu\n", __func__, imgs.entries.size());
+        return false;
+    }
+    const int n_batch_cur = static_cast<int>(imgs.entries.size());
+
+    const auto & hparams = model.hparams;
+    const int image_size_width  = imgs.entries.front().nx();
+    const int image_size_height = imgs.entries.front().ny();
+    const int patch_size = hparams.patch_size;
+    if (image_size_width < 0 || image_size_height < 0 || patch_size <= 0) {
+        LOG_ERR("%s: invalid input dimensions or patch size\n", __func__);
+        return false;
+    }
+    const int pos_w = image_size_width  / patch_size;
+    const int pos_h = image_size_height / patch_size;
+    const int64_t patch_count = static_cast<int64_t>(pos_w) * pos_h;
+    const int class_pos = model.class_embedding ? 1 : 0;
+
+    // Validate construction and storage of the RGB batch before warmup or
+    // graph construction (which also uses int patch dimensions).
+    size_t image_pixels = 0;
+    size_t image_frame_elements = 0;
+    size_t image_elements = 0;
+    size_t vision_mask_elements = 0;
+    size_t qwen_position_elements = 0;
+    constexpr int qwen_window_merge_ratio = 2;
+    int qwen_grid_window = 0;
+    const bool qwen_window_attn =
+        ((model.proj_type == PROJECTOR_TYPE_QWEN25VL || model.proj_type == PROJECTOR_TYPE_EXAONE4_5) && hparams.n_wa_pattern > 0) ||
+        (model.proj_type == PROJECTOR_TYPE_YOUTUVL && !hparams.wa_layer_indexes.empty());
+    if (!imgs.is_audio) {
+        if (patch_count <= 0 || patch_count > INT_MAX - class_pos) {
+            LOG_ERR("%s: invalid image patch count\n", __func__);
+            return false;
+        }
+        const size_t max_elements = std::vector<float>().max_size();
+
+        const bool minicpm_window_attn = hparams.n_merge != 2 &&
+            (model.proj_type == PROJECTOR_TYPE_MINICPMV4_6 || model.proj_type == PROJECTOR_TYPE_MINICPMV4_7 ||
+             model.proj_type == PROJECTOR_TYPE_MINICPM_OCR_1_0);
+        if (qwen_window_attn) {
+            const int attn_window_size = hparams.attn_window_size > 0 ? hparams.attn_window_size : 112;
+            qwen_grid_window = attn_window_size / patch_size / qwen_window_merge_ratio;
+            if (qwen_grid_window <= 0) {
+                LOG_ERR("%s: attention window must cover a merged patch (window=%d, patch=%d)\n",
+                        __func__, attn_window_size, patch_size);
+                return false;
+            }
+        }
+        if (minicpm_window_attn || qwen_window_attn) {
+            const size_t mask_dim = static_cast<size_t>(patch_count + (minicpm_window_attn ? class_pos : 0));
+            if (!checked_element_product(mask_dim, mask_dim, max_elements, vision_mask_elements)) {
+                LOG_ERR("%s: vision attention mask is too large\n", __func__);
+                return false;
+            }
+        }
+
+        // These graph builders compute the four M-RoPE position planes using int
+        // dimensions, so enforce that representability bound before building them.
+        if (model.proj_type == PROJECTOR_TYPE_QWEN2VL || model.proj_type == PROJECTOR_TYPE_QWEN25VL ||
+            model.proj_type == PROJECTOR_TYPE_EXAONE4_5 || model.proj_type == PROJECTOR_TYPE_YOUTUVL) {
+            if (patch_count + class_pos > INT_MAX / 4 ||
+                !checked_element_product(static_cast<size_t>(patch_count + class_pos), 4,
+                                         std::vector<int>().max_size(), qwen_position_elements)) {
+                LOG_ERR("%s: vision positions are too large\n", __func__);
+                return false;
+            }
+        }
+
+        if (!checked_element_product(static_cast<size_t>(image_size_width), static_cast<size_t>(image_size_height),
+                                     max_elements / 3, image_pixels)) {
+            LOG_ERR("%s: image element count is too large\n", __func__);
+            return false;
+        }
+        image_frame_elements = image_pixels * 3;
+        if (!checked_element_product(image_frame_elements, static_cast<size_t>(n_batch_cur), max_elements, image_elements)) {
+            LOG_ERR("%s: image batch element count is too large\n", __func__);
+            return false;
+        }
+        for (const auto & img : imgs.entries) {
+            if (img.nx() != image_size_width || img.ny() != image_size_height ||
+                img.is_placeholder() || img.get_ro_buf().size() != image_frame_elements) {
+                LOG_ERR("%s: image batch dimensions and RGB storage do not match\n", __func__);
+                return false;
+            }
+        }
+    }
 
     // [QWEN_VIDEO] for video models, the batch dimension is used as temporal dimension for merged frames
     if (!support_batch && n_batch_cur > model.n_temporal_merge()) {
@@ -1263,6 +1360,15 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         }
     }
 
+    // Audio paths may split input above; validate the patch count for the
+    // actual graph, rather than rejecting the unsplit recording.
+    if (patch_count > INT_MAX - class_pos) {
+        LOG_ERR("%s: invalid input patch count\n", __func__);
+        return false;
+    }
+    const int num_patches = static_cast<int>(patch_count);
+    const int n_pos = num_patches + class_pos;
+
     // build the inference graph
     // the last node is the embedding tensor, code2wav has no out_embd
     // read it before scheduling: backends may reorder the nodes of graphs with several outputs (Metal)
@@ -1279,18 +1385,6 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     }
 
     // set inputs
-    const auto & hparams = model.hparams;
-
-    const int image_size_width  = imgs.entries[0].nx();
-    const int image_size_height = imgs.entries[0].ny();
-
-    const int patch_size    = hparams.patch_size;
-    const int num_patches   = ((image_size_width / patch_size) * (image_size_height / patch_size));
-    const int n_pos = num_patches + (model.class_embedding ? 1 : 0);
-    const int pos_w = image_size_width  / patch_size;
-    const int pos_h = image_size_height / patch_size;
-
-
     auto get_inp_tensor = [&gf](const char * name) {
         ggml_tensor * inp = ggml_graph_get_tensor(gf, name);
         if (inp == nullptr) {
@@ -1422,11 +1516,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
     // set input pixel values
     if (!imgs.is_audio) {
-        size_t nelem = 0;
-        for (const auto & img : imgs.entries) {
-            nelem += img.nx() * img.ny() * 3;
-        }
-        std::vector<float> inp_raw(nelem);
+        std::vector<float> inp_raw(image_elements);
 
         // layout of data (note: the channel dim is unrolled to better visualize the layout):
         //
@@ -1444,19 +1534,19 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         {
             const int nx = imgs.entries[0].nx();
             const int ny = imgs.entries[0].ny();
-            const int n  = nx * ny;
+            const size_t n = image_pixels;
 
             for (int b = 0; b < n_batch_cur; b++) {
                 LOG_DBG("%s: copying image %d/%d to input buffer (nx=%d, ny=%d)\n", __func__, b+1, n_batch_cur, nx, ny);
                 const auto & buf = imgs.entries[b].get_ro_buf();
-                float * batch_entry = inp_raw.data() + b * (3*n);
+                float * batch_entry = inp_raw.data() + static_cast<size_t>(b) * image_frame_elements;
                 for (int y = 0; y < ny; y++) {
                     for (int x = 0; x < nx; x++) {
-                        size_t base_src = 3*(y * nx + x);
-                        size_t base_dst =    y * nx + x;
-                        batch_entry[      base_dst] = buf[base_src    ];
-                        batch_entry[1*n + base_dst] = buf[base_src + 1];
-                        batch_entry[2*n + base_dst] = buf[base_src + 2];
+                        const size_t base_dst = static_cast<size_t>(y) * nx + x;
+                        const size_t base_src = 3 * base_dst;
+                        batch_entry[        base_dst] = buf[base_src    ];
+                        batch_entry[    n + base_dst] = buf[base_src + 1];
+                        batch_entry[2 * n + base_dst] = buf[base_src + 2];
                     }
                 }
             }
@@ -1606,7 +1696,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 // inspired from siglip:
                 //    -> https://huggingface.co/HuggingFaceM4/siglip-so400m-14-980-flash-attn2-navit
                 //    -> https://huggingface.co/HuggingFaceM4/siglip-so400m-14-980-flash-attn2-navit/blob/d66538faeba44480d0bfaa42145eef26f9423199/modeling_siglip.py#L316
-                std::vector<int32_t> positions(pos_h * pos_w);
+                std::vector<int32_t> positions(num_patches);
                 // note: sized by the actual patch counts; a tall/wide image produces more
                 // than 1024 patches per side and a fixed [1024] array would be overrun
                 std::vector<int> bucket_coords_h(pos_h);
@@ -1654,7 +1744,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 const bool is_4x = hparams.n_merge == 2;
 
                 // SigLIP position buckets (same as resampler path)
-                std::vector<int32_t> positions(pos_h * pos_w);
+                std::vector<int32_t> positions(num_patches);
                 std::vector<int> bucket_coords_h(pos_h);
                 std::vector<int> bucket_coords_w(pos_w);
                 for (int i = 0; i < pos_h; i++){
@@ -1674,7 +1764,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 const int half_w = pos_w / 2;
 
                 auto make_ds_idx = [](int off_r, int off_c, int ds_h, int ds_w, int stride_w) {
-                    std::vector<int32_t> idx(ds_h * ds_w);
+                    // Both dimensions are subdivisions of the validated patch grid.
+                    std::vector<int32_t> idx(static_cast<size_t>(ds_h) * ds_w);
                     for (int i = 0; i < ds_h; i++) {
                         for (int j = 0; j < ds_w; j++) {
                             idx[i * ds_w + j] = (2*i + off_r) * stride_w + (2*j + off_c);
@@ -1707,11 +1798,11 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     // block-diagonal attention mask: tokens in the same 4-token
                     // window attend to each other (mask = 0), all other positions
                     // are masked out (-inf). matches the window-major reorder above.
-                    std::vector<float> window_mask_data(n_pos * n_pos, std::numeric_limits<float>::lowest());
+                    std::vector<float> window_mask_data(vision_mask_elements, std::numeric_limits<float>::lowest());
                     for (int wi = 0; wi < n_pos / 4; wi++) {
                         for (int i = 0; i < 4; i++) {
                             for (int j = 0; j < 4; j++) {
-                                window_mask_data[(wi*4 + i) * n_pos + (wi*4 + j)] = 0.0f;
+                                window_mask_data[static_cast<size_t>(wi*4 + i) * n_pos + (wi*4 + j)] = 0.0f;
                             }
                         }
                     }
@@ -1851,8 +1942,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 const int gh = image_size_height / patch_size;
                 const int gw = image_size_width  / patch_size;
                 std::vector<int32_t> pos_h, pos_w;
-                pos_h.reserve(gh * gw);
-                pos_w.reserve(gh * gw);
+                pos_h.reserve(num_patches);
+                pos_w.reserve(num_patches);
                 for (int bh = 0; bh < gh / n_merge; bh++)
                 for (int bw = 0; bw < gw / n_merge; bw++)
                 for (int mh = 0; mh < n_merge; mh++)
@@ -1891,27 +1982,22 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         case PROJECTOR_TYPE_YOUTUVL:
             {
                 // pw * ph = number of tokens output by ViT after apply patch merger
-                // ipw * ipw = number of vision token been processed inside ViT
-                const bool use_window_attn =
-                    (model.proj_type == PROJECTOR_TYPE_QWEN25VL || model.proj_type == PROJECTOR_TYPE_EXAONE4_5)
-                        ? hparams.n_wa_pattern > 0
-                        : !hparams.wa_layer_indexes.empty();
-                const int merge_ratio = 2;
+                // num_patches = number of vision tokens processed inside ViT
+                const bool use_window_attn = qwen_window_attn;
+                const int merge_ratio = qwen_window_merge_ratio;
                 const int pw  = image_size_width  / patch_size / merge_ratio;
                 const int ph  = image_size_height / patch_size / merge_ratio;
-                const int ipw = image_size_width  / patch_size;
-                const int iph = image_size_height / patch_size;
-
-                std::vector<int> idx    (ph * pw);
-                std::vector<int> inv_idx(ph * pw);
+                // The merged grid is smaller than the validated patch grid.
+                const size_t merged_count = static_cast<size_t>(ph) * pw;
+                std::vector<int> idx    (merged_count);
+                std::vector<int> inv_idx(merged_count);
 
                 if (use_window_attn) {
-                    const int attn_window_size = hparams.attn_window_size > 0 ? hparams.attn_window_size : 112;
-                    const int grid_window = attn_window_size / patch_size / merge_ratio;
+                    const int grid_window = qwen_grid_window;
                     int dst = 0;
                     // [num_vision_tokens, num_vision_tokens] attention mask tensor
-                    std::vector<float> mask(pow(ipw * iph, 2), std::numeric_limits<float>::lowest());
-                    int mask_row = 0;
+                    std::vector<float> mask(vision_mask_elements, std::numeric_limits<float>::lowest());
+                    size_t mask_row = 0;
 
                     for (int y = 0; y < ph; y += grid_window) {
                         for (int x = 0; x < pw; x += grid_window) {
@@ -1931,7 +2017,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                             }
 
                             for (int r=0; r < win_h * win_w * merge_ratio * merge_ratio; r++) {
-                                int row_offset = mask_row * (ipw * iph);
+                                const size_t row_offset = mask_row * num_patches;
                                 std::fill(
                                     mask.begin() + row_offset + (dst_0 * merge_ratio * merge_ratio),
                                     mask.begin() + row_offset + (dst   * merge_ratio * merge_ratio),
@@ -1951,7 +2037,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 }
 
                 const int mpow = merge_ratio * merge_ratio;
-                std::vector<int> positions(n_pos * 4);
+                std::vector<int> positions(qwen_position_elements);
+                const size_t patch_stride = num_patches;
 
                 int ptr = 0;
                 for (int ty = 0; ty < ph; ty++) {
@@ -1963,10 +2050,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
                                 const int y = ty * merge_ratio + dy;
                                 const int x = tx * merge_ratio + dx;
-                                positions[                  remap] = y;
-                                positions[    num_patches + remap] = x;
-                                positions[2 * num_patches + remap] = y;
-                                positions[3 * num_patches + remap] = x;
+                                positions[                   remap] = y;
+                                positions[    patch_stride + remap] = x;
+                                positions[2 * patch_stride + remap] = y;
+                                positions[3 * patch_stride + remap] = x;
                                 ptr++;
                             }
                         }
@@ -3071,18 +3158,29 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             {
                 GGML_ASSERT(imgs.entries.size() == 1);
                 struct ggml_tensor * attn_mask = ggml_graph_get_tensor(gf, "attn_mask");
-                const int n_q = attn_mask->ne[1];
-                const int n_k = attn_mask->ne[0];
+                if (attn_mask->ne[1] <= 0 || attn_mask->ne[1] > INT_MAX ||
+                    attn_mask->ne[0] <= 0 || attn_mask->ne[0] > INT_MAX) {
+                    LOG_ERR("%s: invalid Parakeet attention mask dimensions\n", __func__);
+                    return false;
+                }
+                const int n_q = static_cast<int>(attn_mask->ne[1]);
+                const int n_k = static_cast<int>(attn_mask->ne[0]);
                 const int n_frames = imgs.entries.front().nx();
-                const int n_tokens_real = (n_frames + hparams.subsampling_factor-1) / hparams.subsampling_factor;
+                const int64_t n_tokens_real = (static_cast<int64_t>(n_frames) + hparams.subsampling_factor-1) / hparams.subsampling_factor;
                 const float mask_value  = -1e30f;
 
-                std::vector<float> mask_data(n_q * n_k);
+                size_t mask_elements;
+                if (!checked_element_product(static_cast<size_t>(n_q), static_cast<size_t>(n_k),
+                                             std::vector<float>().max_size(), mask_elements)) {
+                    LOG_ERR("%s: Parakeet attention mask is too large\n", __func__);
+                    return false;
+                }
+                std::vector<float> mask_data(mask_elements);
                 if (n_k == n_q) {
                     // full attention: mask keys that are padding
                     for (int q = 0; q < n_q; ++q) {
                         for (int k = 0; k < n_k; ++k) {
-                            mask_data[q * n_k + k] = (k >= n_tokens_real) ? mask_value : 0.0f;
+                            mask_data[static_cast<size_t>(q) * n_k + k] = (k >= n_tokens_real) ? mask_value : 0.0f;
                         }
                     }
                 } else {
@@ -3090,8 +3188,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     const int att_left = n_k / 2;
                     for (int q = 0; q < n_q; ++q) {
                         for (int k = 0; k < n_k; ++k) {
-                            const int key = q - att_left + k;
-                            mask_data[q * n_k + k] = (key >= 0 && key < n_tokens_real) ? 0.0f : mask_value;
+                            const int64_t key = static_cast<int64_t>(q) - att_left + k;
+                            mask_data[static_cast<size_t>(q) * n_k + k] = (key >= 0 && key < n_tokens_real) ? 0.0f : mask_value;
                         }
                     }
                 }

@@ -7,6 +7,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "mtmd-impl.h"
+#include "mtmd-subcontext.h"
 
 #include <cinttypes>
 #include <cstdarg>
@@ -5246,7 +5247,82 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+        if (proj == PROJECTOR_TYPE_YOUTUVL) {
+            // Window attention must make progress over the 2x2 merged grid.
+            // The tiny malformed metadata case uses a real model and RGB buffer,
+            // but must be rejected before graph reservation or mask generation.
+            w.kv(KEY_ATTN_WINDOW_SIZE, uint32_t(1));
+            gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
+            auto models = mtmd_model_load(fname.c_str(), {},
+                ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)));
+            mtmd_backends cpu(nullptr, 1, models.v->max_nodes, nullptr, nullptr);
+            mtmd_subcontext subctx(*models.v, cpu, {MTMD_FLASH_ATTN_TYPE_DISABLED, false});
+            mtmd_image_f32 img;
+            const int side = 2 * models.v->hparams.patch_size;
+            img.set_size({side, side}, false, false);
+            mtmd_image_f32_batch batch;
+            batch.entries.push_back(std::move(img));
+            std::vector<float> out;
+            std::string errors;
+            mtmd_log_set([](ggml_log_level level, const char * text, void * user_data) {
+                if (level == GGML_LOG_LEVEL_ERROR) {
+                    *static_cast<std::string *>(user_data) += text;
+                }
+            }, &errors);
+            printf("    CPU: checking invalid attention window\n");
+            bool rejected = false;
+            try {
+                rejected = !subctx.encode_batch(1, &batch, out) && !subctx.is_allocated;
+            } catch (const std::exception &) {
+                // Requiring the explicit diagnostic also rules out unrelated failures.
+            }
+            mtmd_log_set(quiet_log, nullptr);
+            if (!rejected || errors.find("attention window must cover a merged patch") == std::string::npos) {
+                printf("    CPU: expected invalid attention window rejection before graph allocation, got: %s\n", errors.c_str());
+                ok = false;
+            }
+        }
         if (proj == PROJECTOR_TYPE_GRANITE4_VISION) {
+            // Exercise the native encoder boundary directly. The image metadata is
+            // independent of the backing buffer, so none of the rejected shapes
+            // require allocating a large image or compute graph.
+            auto models = mtmd_model_load(fname.c_str(), {},
+                ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)));
+            mtmd_backends cpu(nullptr, 1, models.v->max_nodes, nullptr, nullptr);
+            mtmd_subcontext subctx(*models.v, cpu, {MTMD_FLASH_ATTN_TYPE_DISABLED, false});
+            auto rejects_shape = [&](int width, int height, bool with_data) {
+                mtmd_image_f32 img;
+                img.set_size({width, height}, true, false); // metadata only
+                if (with_data) {
+                    img.cpy_buf({0.0f}); // deliberately too short for the declared shape
+                }
+                mtmd_image_f32_batch batch;
+                batch.entries.push_back(std::move(img));
+                std::vector<float> out;
+                try {
+                    return !subctx.encode_batch(1, &batch, out) && !subctx.is_allocated;
+                } catch (const std::exception &) {
+                    return false;
+                }
+            };
+            const int side = models.v->hparams.image_size;
+            if (!rejects_shape(side, side, false)) {
+                printf("    CPU: expected placeholder rejection before graph allocation\n");
+                ok = false;
+            } else {
+                // Only try oversized metadata after the small placeholder proves
+                // rejection happens before graph construction.
+                if (!rejects_shape(side, side, true) ||
+                    !rejects_shape(0, side, true) ||
+                    !rejects_shape(-1, side, true) ||
+                    !rejects_shape(50000, 50000, true) ||
+                    !rejects_shape(1000000, 1000000, true) ||
+                    !rejects_shape(INT32_MAX, INT32_MAX, true)) {
+                    printf("    CPU: expected invalid RGB shape/storage rejection before graph allocation\n");
+                    ok = false;
+                }
+            }
+
             // The valid two-block projector above exercises the tensor names. Mismatched
             // metadata must be rejected with a readable diagnostic, not crash in formatting.
             for (const auto & offsets : {std::vector<int32_t>{-1}, std::vector<int32_t>{-1, 0, 0}}) {
