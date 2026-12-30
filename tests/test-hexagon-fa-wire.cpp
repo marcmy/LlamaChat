@@ -32,11 +32,78 @@ struct ggml_tensor * make_attention(struct ggml_context * ctx, int64_t dimension
     return ggml_flash_attn_ext(ctx, q, k, v, nullptr, 1.0f, 0.0f, 0.0f);
 }
 
+// Keep every descriptor field individually representable while changing a
+// two-element outer axis to exercise the total strided byte-span boundary.
+static void set_wire_span(ggml_tensor * t, int axis, uint64_t span) {
+    check(t->ne[axis] == 2 && span >= ggml_nbytes(t), "two-element outer span fixture");
+    t->nb[axis] += span - ggml_nbytes(t);
+    for (int i = axis + 1; i < GGML_MAX_DIMS; ++i) {
+        check(t->ne[i] == 1, "outer singleton span fixture");
+        t->nb[i] = UINT32_MAX;
+    }
+    check(t->nb[axis] <= UINT32_MAX && ggml_nbytes(t) == span, "span fixture matches requested wire size");
+}
+
+static void test_other_planners(ggml_context * ctx, ggml_backend_dev_t dev) {
+    ggml_tensor * sx = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 5, 32, 2);
+    ggml_tensor * sw = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4, 32);
+    ggml_tensor * ssm = ggml_ssm_conv(ctx, sx, sw);
+
+    ggml_tensor * cw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 3, 3, 4, 8);
+    ggml_tensor * cx = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 8, 8, 4, 2);
+    ggml_tensor * cwin = ggml_conv_2d_direct(ctx, cw, cx, 1, 1, 1, 1, 1, 1);
+    ggml_tensor * ctiled = ggml_conv_2d_direct(ctx, cw, cx, 2, 2, 1, 1, 1, 1);
+
+    ggml_tensor * c3w = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 3, 3, 3, 4);
+    ggml_tensor * c3x = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 8, 8, 8, 2);
+    ggml_tensor * c3 = ggml_conv_3d_direct(ctx, c3w, c3x, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 2);
+
+    ggml_tensor * dx = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 4, 2);
+    ggml_tensor * dw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 2);
+    ggml_tensor * pre = ggml_dsv4_hc_pre(ctx, dx, dw);
+
+    ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 4, 2);
+    ggml_tensor * post_x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 2);
+    ggml_tensor * post_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 2);
+    ggml_tensor * post = ggml_dsv4_hc_post(ctx, post_x, residual, post_w, nullptr);
+
+    const ggml_tensor * ops[] = { ssm, cwin, ctiled, c3, pre, post };
+    const auto check_ops = [&](bool supported, const char * phase) {
+        for (const ggml_tensor * op : ops) {
+            if (ggml_backend_dev_supports_op(dev, op) != supported) {
+                std::fprintf(stderr, "FAIL: %s: %s\n", phase, ggml_op_desc(op));
+                std::exit(1);
+            }
+        }
+    };
+    check_ops(true, "ordinary metadata accepted");
+
+    // DMA64's extended buffer addressability remains useful for each
+    // individually representable tensor, including strided views.
+    constexpr uint64_t boundary = UINT64_C(1) << 32;
+    set_wire_span(sx, 2, boundary - 128);
+    set_wire_span(cx, 3, boundary - 128);
+    set_wire_span(c3x, 3, boundary - 128);
+    set_wire_span(dx, 2, boundary - 128);
+    set_wire_span(residual, 2, boundary - 128);
+    check_ops(true, "representable DMA64 near-wire span accepted");
+
+    // The next representable byte span exceeds htp_tensor.size without
+    // overflowing a dimension or stride. Reject before planning/serialization.
+    set_wire_span(sx, 2, boundary);
+    set_wire_span(cx, 3, boundary);
+    set_wire_span(c3x, 3, boundary);
+    set_wire_span(dx, 2, boundary);
+    set_wire_span(residual, 2, boundary);
+    check_ops(false, "oversized wire span rejected");
+    std::puts("Six additional Hexagon host planner wire-format checks passed.");
+}
+
 int main(int argc, char ** argv) {
     ggml_backend_reg_t reg = ggml_backend_hexagon_reg();
     check(ggml_backend_reg_dev_count(reg) > 0, "stub HTP device exists");
     ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
-    ggml_context * ctx = ggml_init({ggml_tensor_overhead() * 64, nullptr, true});
+    ggml_context * ctx = ggml_init({ggml_tensor_overhead() * 96, nullptr, true});
     check(ctx != nullptr, "metadata-only GGML context");
     ggml_tensor * ordinary = make_attention(ctx, 128, 1024, 8, 1);
     check(ggml_backend_dev_supports_op(dev, ordinary), "ordinary F16 KV attention supported");
@@ -92,6 +159,7 @@ int main(int argc, char ** argv) {
     quantized_strided->src[1]->nb[2] = UINT32_MAX / 7;
     check(ggml_nbytes(quantized_strided->src[1]) > UINT32_MAX, "quantized strided KV span exceeds wire size");
     check(!ggml_backend_dev_supports_op(dev, quantized_strided), "reject unrepresentable quantized strided KV span");
+    test_other_planners(ctx, dev);
     ggml_free(ctx);
     std::puts("Hexagon FA wire-format support checks passed.");
     return 0;
