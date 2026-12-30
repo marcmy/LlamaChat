@@ -1499,17 +1499,23 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
     auto tim2 = std::chrono::high_resolution_clock::now();
     LOG_INF("%s: tokenization took %g ms\n",__func__,1e-3*std::chrono::duration_cast<std::chrono::microseconds>(tim2-tim1).count());
 
+    // Context length is positive (validated by main); the full products of
+    // the signed 32-bit chunk counts and context length fit in uint64_t.
+    const uint64_t min_tokens = uint64_t(n_ctx) * 2;
     if (params.i_chunk > 0) {
-        if (size_t((params.i_chunk + 2)*n_ctx) >= tokens.size()) {
+        const uint64_t skip = uint64_t(params.i_chunk) * n_ctx;
+        // Keep the original strict requirement of more than two chunks
+        // after a skip, without overflowing or forming an invalid iterator.
+        if (skip >= tokens.size() || min_tokens >= tokens.size() - skip) {
             LOG_ERR("%s: there will be not enough tokens left after removing %d chunks\n", __func__, params.i_chunk);
             return false;
         }
-        LOG_INF("%s: removing initial %d chunks (%d tokens)\n", __func__, params.i_chunk, params.i_chunk*n_ctx);
-        tokens.erase(tokens.begin(), tokens.begin() + params.i_chunk*n_ctx);
+        LOG_INF("%s: removing initial %d chunks (%" PRIu64 " tokens)\n", __func__, params.i_chunk, skip);
+        tokens.erase(tokens.begin(), tokens.begin() + static_cast<std::vector<llama_token>::difference_type>(skip));
     }
 
-    if (int(tokens.size()) < 2*n_ctx) {
-        LOG_ERR("%s: you need at least %d tokens for a context of %d tokens\n", __func__, 2*n_ctx, n_ctx);
+    if (tokens.size() < min_tokens) {
+        LOG_ERR("%s: you need at least %" PRIu64 " tokens for a context of %d tokens\n", __func__, min_tokens, n_ctx);
         LOG_ERR("%s: the data file you provided tokenizes to only %zu tokens\n", __func__, tokens.size());
         return false;
     }
@@ -1829,21 +1835,25 @@ static bool probe_tensors(llama_context * ctx, const common_params & params, int
     // the token stream of the collection, after the --chunk skip
     std::vector<llama_token> tokens = common_tokenize(ctx, params.prompt, true, params.parse_special);
     if (params.i_chunk > 0) {
-        if (size_t(params.i_chunk)*n_ctx >= tokens.size()) {
+        const uint64_t skip = uint64_t(params.i_chunk) * n_ctx;
+        if (skip >= tokens.size()) {
             LOG_ERR("%s: no tokens left after removing %d chunks\n", __func__, params.i_chunk);
             return false;
         }
 
-        tokens.erase(tokens.begin(), tokens.begin() + size_t(params.i_chunk)*n_ctx);
+        tokens.erase(tokens.begin(), tokens.begin() + static_cast<std::vector<llama_token>::difference_type>(skip));
     }
 
-    if (tokens.size() < size_t(n_chunk)*n_ctx) {
-        LOG_ERR("%s: %d chunks of %d tokens need %d tokens, the data file has %zu\n",
-            __func__, n_chunk, n_ctx, n_chunk*n_ctx, tokens.size());
+    // n_chunk is positive (validated by main). Check the full range before
+    // narrowing to the vector size or printing the required token count.
+    const uint64_t needed = uint64_t(n_chunk) * n_ctx;
+    if (needed > tokens.size()) {
+        LOG_ERR("%s: %d chunks of %d tokens need %" PRIu64 " tokens, the data file has %zu\n",
+            __func__, n_chunk, n_ctx, needed, tokens.size());
         return false;
     }
 
-    tokens.resize(size_t(n_chunk)*n_ctx);
+    tokens.resize(static_cast<size_t>(needed));
 
     if (g_collector.get_chunk_size() != n_ctx) {
         LOG_WRN("%s: the probe scores chunks of %d tokens, the imatrix was collected on chunks of %d\n",
