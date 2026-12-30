@@ -2507,12 +2507,20 @@ void common_embd_normalize(const float * inp, float * out, int n, int embd_norm)
             }
             sum /= 32760.0; // make an int16 range
             break;
-        case 2: // euclidean
+        case 2: { // euclidean
             for (int i = 0; i < n; i++) {
-                sum += inp[i] * inp[i];
+                const double value = inp[i];
+                sum += value * value;
             }
             sum = std::sqrt(sum);
-            break;
+            // Keep the reciprocal in double as well: it can be outside the float
+            // range even when the normalized output is an ordinary finite float.
+            const double norm = sum > 0.0 ? 1.0 / sum : 0.0;
+            for (int i = 0; i < n; i++) {
+                out[i] = inp[i] * norm;
+            }
+            return;
+        }
         default: // p-norm (euclidean is p-norm p=2)
             for (int i = 0; i < n; i++) {
                 sum += std::pow(std::abs(inp[i]), embd_norm);
@@ -2534,9 +2542,11 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
     double sum2 = 0.0;
 
     for (int i = 0; i < n; i++) {
-        sum  += embd1[i] * embd2[i];
-        sum1 += embd1[i] * embd1[i];
-        sum2 += embd2[i] * embd2[i];
+        const double a = embd1[i];
+        const double b = embd2[i];
+        sum  += a * b;
+        sum1 += a * a;
+        sum2 += b * b;
     }
 
     // Handle the case where one or both vectors are zero vectors
