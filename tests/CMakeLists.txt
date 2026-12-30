@@ -425,6 +425,7 @@ endif()
 set(LLAMA_TEST_NAME test-backend-ops)
 llama_build(test-backend-ops/main.cpp
             test-backend-ops/common.cpp
+            test-backend-ops/initializer-layout.cpp
             test-backend-ops/gemm.cpp
             test-backend-ops/conv.cpp
             test-backend-ops/attention.cpp
@@ -435,6 +436,9 @@ llama_build(test-backend-ops/main.cpp
             LINK ggml Threads::Threads)
 # every test case must be registered from the file of its group
 llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
+if (GGML_CPU)
+    llama_test(test-backend-ops NAME test-backend-ops-mask-layouts ARGS --check-mask-layouts ${CMAKE_CURRENT_BINARY_DIR})
+endif()
 unset(LLAMA_TEST_NAME)
 llama_build(test-backend-allreduce.cpp LINK ggml)
 

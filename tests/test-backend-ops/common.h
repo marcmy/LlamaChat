@@ -28,6 +28,8 @@ unsigned test_hardware_concurrency();
 int test_parallel_workers(int default_workers);
 
 void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f);
+size_t checked_kq_mask_elements(const int64_t * ne);
+bool check_kq_mask_layouts(const char * fixture_dir);
 void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f);
 void init_tensor_kq_mask_sparse(ggml_tensor * tensor, int64_t n_kv_max);
 void init_tensor_tril(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f);
