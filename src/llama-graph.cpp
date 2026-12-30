@@ -5143,8 +5143,14 @@ int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buck
         return relative_bucket + n_buckets - 1;
     }
 
+    // Both logarithms are defined here, and using double throughout avoids
+    // rounding an intermediate product before dividing by the logarithmic span.
+    // Retain the final single-precision rounding used by the original formula.
+    // The supported integer bucket/distance domain is exhaustively compared
+    // with the previous defined formula in the KV-cache regression.
+    const double log_ratio = std::log(double(relative_position) / max_exact);
+    const double log_span = std::log(double(max_distance) / max_exact);
     const int32_t relative_position_if_large = floorf(max_exact +
-        logf(1.0 * relative_position / max_exact) * (n_buckets - max_exact) /
-        log(1.0 * max_distance / max_exact));
+        log_ratio * (n_buckets - max_exact) / log_span);
     return relative_bucket + std::min<int32_t>(relative_position_if_large, n_buckets - 1);
 }

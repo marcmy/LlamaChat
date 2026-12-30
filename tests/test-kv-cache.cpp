@@ -57,18 +57,20 @@ static void test_relative_position_buckets() {
     // T5 exact buckets, the logarithmic region, and saturation. Compare with
     // the original formula where its floating-to-integer conversion is defined.
     for (const bool bidirectional : {false, true}) {
-        for (uint32_t count : {4u, 8u, 31u, 32u, 127u, 255u, 511u}) {
-            if (!bidirectional && count > 255) {
-                continue;
-            }
+        const uint32_t max_count = bidirectional ? 511 : 255;
+        for (uint32_t count = 4; count <= max_count; ++count) {
             const int n = bidirectional ? count / 2 : count;
             const int exact = n / 2;
             for (int delta = -512; delta <= 512; ++delta) {
                 const int distance = bidirectional ? std::abs(delta) : std::max(-delta, 0);
                 const int offset = bidirectional && delta > 0 ? n : 0;
-                const int want = distance < exact ? distance :
-                    std::min(n - 1, (int) floorf(exact + double(logf(1.0 * distance / exact)) *
-                        (n - exact) / log(128.0 / exact)));
+                int want = distance;
+                if (distance >= exact) {
+                    // Deliberately retain the legacy single-precision product
+                    // and final floorf for the independent compatibility oracle.
+                    const float legacy_product = logf(1.0 * distance / exact) * (n - exact);
+                    want = std::min(n - 1, (int) floorf(exact + legacy_product / log(128.0 / exact)));
+                }
                 GGML_ASSERT(llama_relative_position_bucket(delta + 512, 512, count, bidirectional) == offset + want);
             }
         }
