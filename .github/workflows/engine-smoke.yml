@@ -65,7 +65,7 @@ jobs:
             -DLLAMA_BUILD_UI=OFF \
             -DLLAMA_USE_PREBUILT_UI=OFF
       - name: Build selected CPU test and converter targets
-        run: cmake --build build --parallel 2 --target test-quantize-fns test-rope test-kv-cache llama-convert-llama2c-to-ggml test-rwkv-graph test-repack test-tensor-split
+        run: cmake --build build --parallel 2 --target test-quantize-fns test-rope test-kv-cache llama-convert-llama2c-to-ggml test-rwkv-graph test-repack test-tensor-split test-output-arithmetic
       - name: Run synthetic CPU tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-quantize-fns|test-rope|test-kv-cache)$'
       - name: Run llama2.c checkpoint conversion regression
@@ -76,3 +76,5 @@ jobs:
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-repack$'
       - name: Run model tensor split arithmetic regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-tensor-split$'
+      - name: Run host output and recurrent state arithmetic regression
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-output-arithmetic$'

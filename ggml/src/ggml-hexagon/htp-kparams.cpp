@@ -328,7 +328,7 @@ static bool htp_flash_attn_is_hmx_eligible(
 
 // DMA64 extends backing-buffer addresses, not htp_tensor's 32-bit size,
 // dimensions or strides. Validate the strided byte span before any narrowing.
-static bool htp_flash_attn_tensor_fits_wire(const struct ggml_tensor * t) {
+static bool htp_tensor_fits_wire(const struct ggml_tensor * t) {
     if (!t) {
         return true;
     }
@@ -397,7 +397,7 @@ static bool htp_kparams_solve_flash_attn(
 
     const struct ggml_tensor * tensors[] = { q, k, v, mask, sinks, op->src[6], op->src[7], dst };
     for (const struct ggml_tensor * tensor : tensors) {
-        if (!htp_flash_attn_tensor_fits_wire(tensor)) {
+        if (!htp_tensor_fits_wire(tensor)) {
             return false;
         }
     }
@@ -2918,6 +2918,10 @@ static bool htp_kparams_solve_ssm_conv(
     struct htp_ssm_conv_kernel_params * kparams
 ) {
     memset(kparams, 0, sizeof(*kparams));
+
+    if (!htp_tensor_fits_wire(src0) || !htp_tensor_fits_wire(src1) || !htp_tensor_fits_wire(dst)) {
+        return false;
+    }
 
     const auto is_valid_type = [](ggml_type t) {
         return t == GGML_TYPE_F32 || t == GGML_TYPE_F16;
@@ -5677,6 +5681,10 @@ static bool htp_kparams_solve_conv2d(
     const struct ggml_tensor * src1 = op->src[1];
     const struct ggml_tensor * dst  = op;
 
+    if (!htp_tensor_fits_wire(src0) || !htp_tensor_fits_wire(src1) || !htp_tensor_fits_wire(dst)) {
+        return false;
+    }
+
     if ((src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_F32) ||
         (src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_F32) ||
         (dst->type  != GGML_TYPE_F16 && dst->type  != GGML_TYPE_F32)) {
@@ -5904,6 +5912,10 @@ static bool htp_kparams_solve_conv3d(
     const struct ggml_tensor * src1 = op->src[1];
     const struct ggml_tensor * dst  = op;
 
+    if (!htp_tensor_fits_wire(src0) || !htp_tensor_fits_wire(src1) || !htp_tensor_fits_wire(dst)) {
+        return false;
+    }
+
     if ((src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_F32) ||
         (src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_F32) ||
         (dst->type  != GGML_TYPE_F16 && dst->type  != GGML_TYPE_F32)) {
@@ -5953,6 +5965,10 @@ static bool htp_kparams_solve_dsv4_hc_pre_impl(
     struct htp_dsv4_hc_pre_kernel_params * kparams
 ) {
     memset(kparams, 0, sizeof(*kparams));
+
+    if (!htp_tensor_fits_wire(x) || !htp_tensor_fits_wire(weights) || !htp_tensor_fits_wire(dst)) {
+        return false;
+    }
 
     const auto is_valid_type = [](const ggml_tensor * t) {
         return (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) && t->nb[0] == ggml_type_size(t->type);
@@ -6049,6 +6065,11 @@ static bool htp_kparams_solve_dsv4_hc_post_impl(
     struct htp_dsv4_hc_post_kernel_params * kparams
 ) {
     memset(kparams, 0, sizeof(*kparams));
+
+    if (!htp_tensor_fits_wire(x) || !htp_tensor_fits_wire(residual) || !htp_tensor_fits_wire(post) ||
+        !htp_tensor_fits_wire(comb) || !htp_tensor_fits_wire(dst)) {
+        return false;
+    }
 
     const auto is_valid_type = [](const ggml_tensor * t) {
         return (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) && t->nb[0] == ggml_type_size(t->type);

@@ -6323,7 +6323,7 @@ int32_t mtmd_audio_stream_voxtral_rt::flush(bool end) {
 }
 
 // mel frame k is centered on sample k * hop, with force the samples past the end are taken as silence
-static void mtmd_audio_stream_compute_mel(mtmd_audio_stream_voxtral_rt * s, bool force) {
+static bool mtmd_audio_stream_compute_mel(mtmd_audio_stream_voxtral_rt * s, bool force) {
     const int half = s->n_fft / 2;
     std::vector<float> window(s->n_fft);
     std::vector<float> frame(s->n_mel);
@@ -6337,7 +6337,9 @@ static void mtmd_audio_stream_compute_mel(mtmd_audio_stream_voxtral_rt * s, bool
             const int64_t idx = start + j - s->buf_pos;
             window[j] = idx < (int64_t) s->buf.size() ? s->buf[idx] : 0.0f;
         }
-        mtmd_audio_log_mel_frame(s->cache, window.data(), s->n_fft, s->n_mel, frame.data());
+        if (!mtmd_audio_log_mel_frame(s->cache, window.data(), s->n_fft, s->n_mel, frame.data())) {
+            return false;
+        }
         for (int m = 0; m < s->n_mel; m++) {
             const float v = std::max(frame[m], s->log_mel_max - 8.0f);
             s->mel.push_back((v + 4.0f) / 4.0f);
@@ -6351,6 +6353,7 @@ static void mtmd_audio_stream_compute_mel(mtmd_audio_stream_voxtral_rt * s, bool
         s->buf.erase(s->buf.begin(), s->buf.begin() + (keep_from - s->buf_pos));
         s->buf_pos = keep_from;
     }
+    return true;
 }
 
 static bool mtmd_audio_stream_encode(mtmd_audio_stream_voxtral_rt * s, bool force) {
@@ -6427,8 +6430,7 @@ int32_t mtmd_audio_stream_voxtral_rt::step(llama_token last_token) {
     // last_token was sampled from the last row, the text of every row so far is out
     n_rows_done = n_rows;
 
-    mtmd_audio_stream_compute_mel(this, force);
-    if (!mtmd_audio_stream_encode(this, force)) {
+    if (!mtmd_audio_stream_compute_mel(this, force) || !mtmd_audio_stream_encode(this, force)) {
         return -2;
     }
 
