@@ -14,6 +14,8 @@
 #include <ctime>
 #include <future>
 #include <memory>
+#include <limits>
+#include <stdexcept>
 #include <mutex>
 #include <random>
 #include <regex>
@@ -181,13 +183,30 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
     }
 }
 
+// The random-mask initializer has historically used signed 32-bit dimensions
+// and indices. Check the full positive shape before narrowing, allocating or
+// calculating any offset, including imported graph-fixture shapes.
+size_t checked_kq_mask_elements(const int64_t * ne) {
+    const size_t limit = std::min(static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+                                  std::vector<float>().max_size());
+    size_t count = 1;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (ne[i] <= 0 || static_cast<uint64_t>(ne[i]) > limit / count) {
+            throw std::invalid_argument("KQ mask dimensions exceed supported element count");
+        }
+        count *= static_cast<size_t>(ne[i]);
+    }
+    return count;
+}
+
 void init_tensor_kq_mask(ggml_tensor * tensor, float min, float max) {
     GGML_ASSERT(tensor->type == GGML_TYPE_F16);
+    const size_t count = checked_kq_mask_elements(tensor->ne);
 
-    GGML_TENSOR_LOCALS( int32_t, ne, tensor, ne);
+    GGML_TENSOR_LOCALS(size_t, ne, tensor, ne);
 
-    std::vector<float>       data_f32(ne0*ne1*ne2*ne3);
-    std::vector<ggml_fp16_t> data_f16(ne0*ne1*ne2*ne3);
+    std::vector<float>       data_f32(count);
+    std::vector<ggml_fp16_t> data_f16(count);
 
     std::random_device rd;
     std::mt19937 gen(rd());
@@ -198,30 +217,30 @@ void init_tensor_kq_mask(ggml_tensor * tensor, float min, float max) {
     }
 
     // block size
-    const int blck0 = 128;
-    const int blck1 = 64;
+    const size_t blck0 = 128;
+    const size_t blck1 = 64;
 
-    // number of INF/zero blocks
-    const int n_inf_zero_blocks = 0.2*(ne0*ne1*ne2*ne3)/(blck0*blck1);
+    // number of INF/zero blocks (preserve the existing density calculation)
+    const size_t n_inf_zero_blocks = 0.2*count/(blck0*blck1);
 
-    for (int b = 0; b < n_inf_zero_blocks; b++) {
-        const int p3 = (rd() % ne3);
-        const int p2 = (rd() % ne2);
-        const int p1 = (rd() % ne1);
-        const int p0 = (rd() % ne0);
+    for (size_t b = 0; b < n_inf_zero_blocks; b++) {
+        const size_t p3 = (rd() % ne3);
+        const size_t p2 = (rd() % ne2);
+        const size_t p1 = (rd() % ne1);
+        const size_t p0 = (rd() % ne0);
 
         bool inf = rd() & 1;
 
-        for (int i1 = 0; i1 < blck1 && p1 + i1 < ne1; i1++) {
-            const int idx = p3*ne2*ne1*ne0 + p2*ne1*ne0 + (p1 + i1)*ne0 + p0;
+        for (size_t i1 = 0; i1 < blck1 && i1 < ne1 - p1; i1++) {
+            const size_t idx = p3*ne2*ne1*ne0 + p2*ne1*ne0 + (p1 + i1)*ne0 + p0;
 
-            for (int i0 = 0; i0 < blck0 && p0 + i0 < ne0; i0++) {
+            for (size_t i0 = 0; i0 < blck0 && i0 < ne0 - p0; i0++) {
                 data_f32[idx + i0] = inf ? -INFINITY : 0.0f;
             }
         }
     }
 
-    ggml_fp32_to_fp16_row(data_f32.data(), data_f16.data(), ne0*ne1*ne2*ne3);
+    ggml_fp32_to_fp16_row(data_f32.data(), data_f16.data(), count);
 
     ggml_backend_tensor_set(tensor, data_f16.data(), 0, data_f16.size()*sizeof(ggml_fp16_t));
 }

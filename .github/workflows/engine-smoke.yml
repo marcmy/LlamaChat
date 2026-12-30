@@ -123,6 +123,22 @@ jobs:
         run: |
           cmake --build build --parallel 2 --target test-jinja
           ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-jinja$'
+      - name: Validate randomized KQ mask layout and imported graph fixtures
+        run: |
+          cmake --build build --parallel 2 --target test-backend-ops
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-backend-ops-(groups|mask-layouts)$'
+          export OMP_NUM_THREADS=2 TEST_ARG_HARDWARE_CONCURRENCY=2
+          build/bin/test-backend-ops test -b CPU --test-file build/tests/mask-layout-valid.txt
+          build/bin/test-backend-ops test -b CPU -o FLASH_ATTN_EXT -p 'hsk=72,hsv=64,nh=4,.*kv=256,nb=2,mask=1,'
+          build/bin/test-backend-ops test -b CPU -o LIGHTNING_INDEXER -p 'hsk=128,nh=4,kv=65,nb=1,ns=2,nm=1,type_K=f32,pad=16'
+          build/bin/test-backend-ops test -b CPU -o TOP_K_MASK -p 'type=f16,n_kv=256,n_blk=4,n_pick=64,n_top=64,n_extra=0,score=1,nb=33'
+          for index in {0..7}; do
+            if build/bin/test-backend-ops support -b CPU --test-file "build/tests/mask-layout-invalid-${index}.txt" > "$RUNNER_TEMP/mask-layout.log" 2>&1; then
+              echo "unexpectedly accepted mask fixture ${index}"; exit 1
+            fi
+            grep -F 'KQ mask dimensions exceed supported element count' "$RUNNER_TEMP/mask-layout.log"
+          done
+          echo "All eight imported invalid KQ mask fixtures rejected"
       - name: Run CPU repack layout regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-repack$'
       - name: Run model tensor split arithmetic regression
