@@ -5116,8 +5116,33 @@ struct ggml_tensor * ggml_conv_3d_direct(
 
 // ggml_conv_transpose_2d_p0
 
-static int64_t ggml_calc_conv_transpose_output_size(int64_t ins, int64_t ks, int s, int p) {
-    return (ins - 1) * s - 2 * p + ks;
+// A contiguous F32 result must be addressable by its CPU element offsets.
+// Check the mathematical product without relying on ggml_nbytes() after it
+// has already multiplied the dimensions.
+static void ggml_assert_f32_shape_addressable(const int64_t ne[GGML_MAX_DIMS]) {
+    bool empty = false;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        GGML_ASSERT(ne[d] >= 0);
+        empty |= ne[d] == 0;
+    }
+    if (empty) {
+        return;
+    }
+    size_t remaining = PTRDIFF_MAX / sizeof(float);
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        GGML_ASSERT((uint64_t) ne[d] <= remaining);
+        remaining /= (size_t) ne[d];
+    }
+}
+
+static int64_t ggml_calc_conv_transpose_output_size(int64_t ins, int64_t ks, int s) {
+    GGML_ASSERT(ins >= 0 && ks >= 0 && s >= 0);
+    if (ins == 0) {
+        GGML_ASSERT(ks >= s);
+        return ks - s;
+    }
+    GGML_ASSERT(s == 0 || ins - 1 <= (INT64_MAX - ks) / s);
+    return (ins - 1) * s + ks;
 }
 
 struct ggml_tensor * ggml_conv_transpose_2d_p0(
@@ -5128,10 +5153,11 @@ struct ggml_tensor * ggml_conv_transpose_2d_p0(
     GGML_ASSERT(a->ne[3] == b->ne[2]);
 
     const int64_t ne[4] = {
-        ggml_calc_conv_transpose_output_size(b->ne[0], a->ne[0], stride, 0 /*p0*/),
-        ggml_calc_conv_transpose_output_size(b->ne[1], a->ne[1], stride, 0 /*p1*/),
+        ggml_calc_conv_transpose_output_size(b->ne[0], a->ne[0], stride),
+        ggml_calc_conv_transpose_output_size(b->ne[1], a->ne[1], stride),
         a->ne[2], b->ne[3],
     };
+    ggml_assert_f32_shape_addressable(ne);
 
     struct ggml_tensor* result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
@@ -5953,18 +5979,20 @@ struct ggml_tensor * ggml_win_part(
     GGML_ASSERT(a->ne[3] == 1);
     GGML_ASSERT(a->type  == GGML_TYPE_F32);
 
-    // padding
-    const int px = (w - a->ne[1]%w)%w;
-    const int py = (w - a->ne[2]%w)%w;
-
-    const int npx = (px + a->ne[1])/w;
-    const int npy = (py + a->ne[2])/w;
-    const int np  = npx*npy;
+    GGML_ASSERT(w > 0 && a->ne[1] >= 0 && a->ne[2] >= 0);
+    // Ceil division without adding padding to the dimension first. The
+    // existing serialized operation parameters store each count in int32_t,
+    // but their product belongs to the tensor's int64_t shape.
+    const int64_t npx = a->ne[1]/w + (a->ne[1]%w != 0);
+    const int64_t npy = a->ne[2]/w + (a->ne[2]%w != 0);
+    GGML_ASSERT(npx <= INT32_MAX && npy <= INT32_MAX);
+    const int64_t np = npx*npy;
 
     const int64_t ne[4] = { a->ne[0], w, w, np, };
+    ggml_assert_f32_shape_addressable(ne);
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
-    int32_t params[] = { npx, npy, w };
+    int32_t params[] = { (int32_t) npx, (int32_t) npy, w };
     ggml_set_op_params(result, params, sizeof(params));
 
     result->op     = GGML_OP_WIN_PART;
@@ -5982,8 +6010,15 @@ struct ggml_tensor * ggml_win_unpart(
         int                   h0,
         int                   w) {
     GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(w > 0 && w0 >= 0 && h0 >= 0);
+    const int64_t npx = w0/w + (w0%w != 0);
+    const int64_t npy = h0/w + (h0%w != 0);
+    if (a->ne[0] > 0 && w0 > 0 && h0 > 0) {
+        GGML_ASSERT(a->ne[1] >= MIN(w, w0) && a->ne[2] >= MIN(w, h0) && a->ne[3] >= npx*npy);
+    }
 
     const int64_t ne[4] = { a->ne[0], w0, h0, 1, };
+    ggml_assert_f32_shape_addressable(ne);
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 3, ne);
 
     int32_t params[] = { w };

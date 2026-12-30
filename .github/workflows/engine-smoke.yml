@@ -66,6 +66,10 @@ jobs:
             -DLLAMA_USE_PREBUILT_UI=OFF
       - name: Build selected CPU test and converter targets
         run: cmake --build build --parallel 2 --target test-quantize-fns test-rope test-kv-cache llama-convert-llama2c-to-ggml test-rwkv-graph test-repack test-tensor-split test-output-arithmetic test-dsv4-state-arithmetic
+      - name: Build and run CPU wide operation layout regression
+        run: |
+          cmake --build build --parallel 2 --target test-ops-wide-layout
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-ops-wide-layout$'
       - name: Run synthetic CPU tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-quantize-fns|test-rope|test-kv-cache)$'
       - name: Run HTTP proxy and model resolution regressions
