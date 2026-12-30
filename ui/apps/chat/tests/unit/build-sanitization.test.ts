@@ -17,11 +17,11 @@ describe('Llama UI Vite aliases', () => {
 	it('maps every existing exact and wildcard entry to the same source as TypeScript', () => {
 		const paths = Object.entries(llamaUiPaths('node_modules')).slice(0, LLAMA_UI_ALIASES.length);
 		for (const [specifier, [target]] of paths) {
-			const id = specifier.includes('*') ? specifier.replace('*', 'nested/example') : specifier;
+			const id = specifier.includes('*') ? specifier.replaceAll('*', 'nested/example') : specifier;
 			const alias = LLAMA_UI_ALIASES.find((entry) => entry.find.test(id));
 			expect(alias, specifier).toBeDefined();
 			expect(id.replace(alias!.find, alias!.replacement)).toBe(
-				target.replace('*', 'nested/example')
+				target.replaceAll('*', 'nested/example')
 			);
 		}
 		expect(LLAMA_UI_ALIASES.some(({ find }) => find.test('@ggml-org/llama-ui/themeXcss'))).toBe(
