@@ -28,58 +28,104 @@ function withTempDir(fn: (dir: string) => Promise<void> | void) {
 
 function makeFakeFetch(): typeof fetch {
   return (async (input: RequestInfo | URL, _init?: RequestInit) => {
-    const url = String(input);
+    const url = input instanceof Request ? input.url : String(input);
+    const notMocked = () => new Response('not mocked: ' + url, { status: 404 });
+    const parsed = URL.parse(url);
+    if (!parsed || parsed.username || parsed.password) return notMocked();
+    const { origin, pathname } = parsed;
     const json = (obj: unknown, status = 200) =>
       new Response(JSON.stringify(obj), {
         status,
         headers: { 'Content-Type': 'application/json' },
       });
 
-    if (url.includes('context7.com/api/v2/libs/search')) {
+    if (origin === 'https://context7.com' && pathname === '/api/v2/libs/search') {
       return json({ results: [{ id: '/sveltejs/svelte', title: 'Svelte', description: 'UI compiler' }] });
     }
-    if (url.includes('context7.com/api/v2/context')) {
+    if (origin === 'https://context7.com' && pathname === '/api/v2/context') {
       return new Response('Svelte 5 runes docs fixture.', { status: 200 });
     }
-    if (url.includes('api.exa.ai/search')) {
+    if (origin === 'https://api.exa.ai' && pathname === '/search') {
       return json({ results: [{ title: 'Exa hit', url: 'https://example.com', highlights: ['semantic snippet'] }] });
     }
-    if (url.includes('api.github.com/repos/')) {
-      if (url.includes('/issues')) {
+    if (origin === 'https://api.github.com') {
+      if (pathname === '/repos/org/repo/issues') {
         return json([{ number: 7, title: 'Fix bug', state: 'open', html_url: 'https://github.com/a/b/issues/7' }]);
       }
-      if (url.includes('/pulls/')) {
+      if (pathname === '/repos/org/repo/pulls/8') {
         return json({ number: 8, title: 'PR 8', state: 'open', merged: false, head: { ref: 'feat' }, base: { ref: 'main' }, additions: 5, deletions: 2, html_url: 'https://github.com/a/b/pull/8' });
       }
-      if (url.includes('/actions/runs')) {
+      if (pathname === '/repos/org/repo/actions/runs') {
         return json({ workflow_runs: [{ id: 1, name: 'CI', status: 'completed', conclusion: 'success', head_branch: 'main', html_url: 'https://github.com/a/b/actions/runs/1' }] });
       }
-      return json({ full_name: 'org/repo', description: 'test', stargazers_count: 10, default_branch: 'main', open_issues_count: 1, license: { spdx_id: 'MIT' }, html_url: 'https://github.com/org/repo' });
+      if (pathname === '/repos/org/repo' || pathname === '/repos/ggml-org/llama.cpp') {
+        return json({ full_name: 'org/repo', description: 'test', stargazers_count: 10, default_branch: 'main', open_issues_count: 1, license: { spdx_id: 'MIT' }, html_url: 'https://github.com/org/repo' });
+      }
     }
-    if (url.includes('registry.npmjs.org/')) {
+    if (origin === 'https://registry.npmjs.org' && pathname === '/semver/latest') {
       return json({ name: 'semver', version: '7.6.3', license: 'ISC', description: 'semver parser' });
     }
-    if (url.includes('api.osv.dev/v1/query')) {
+    if (origin === 'https://api.osv.dev' && pathname === '/v1/query') {
       return json({ vulns: [] });
     }
-    if (url.includes('huggingface.co/api/')) {
+    if (origin === 'https://huggingface.co' && pathname === '/api/models/org/model') {
       return json({ id: 'org/model', downloads: 100, likes: 5, cardData: { license: 'apache-2.0' }, pipeline_tag: 'text-generation', tags: ['gguf'] });
     }
-    if (url.includes('api.wolframalpha.com/')) {
+    if (origin === 'https://api.wolframalpha.com' && pathname === '/v1/result') {
       return new Response('42', { status: 200 });
     }
-    if (url.includes('api.openalex.org/')) {
+    if (origin === 'https://api.openalex.org' && pathname === '/works') {
       return json({ results: [{ title: 'Attention Is All You Need', publication_year: 2017, doi: '10.1/test', cited_by_count: 1000 }] });
     }
-    if (url.includes('export.arxiv.org/')) {
+    if (origin === 'https://export.arxiv.org' && pathname === '/api/query') {
       return new Response('<feed><entry><title>Test Paper</title><id>http://arxiv.org/abs/0000.0001</id><published>2025-01-01</published><summary>Abstract snippet.</summary></entry></feed>', { status: 200 });
     }
-    if (url.includes('api.firecrawl.dev/')) {
+    if (origin === 'https://api.firecrawl.dev' && pathname === '/v1/scrape') {
       return json({ data: { markdown: '# Extracted Page\n\nContent.' } });
     }
-    return new Response('not mocked: ' + url, { status: 404 });
+    return notMocked();
   }) as typeof fetch;
 }
+
+test('Provider fixture routing only matches the expected HTTPS origin and path', async (t) => {
+  const fakeFetch = makeFakeFetch();
+  assert.equal((await fakeFetch('not a URL')).status, 404);
+  for (const endpoint of [
+    'https://context7.com/api/v2/libs/search?libraryName=svelte&query=svelte',
+    'https://context7.com/api/v2/context?libraryId=%2Fsveltejs%2Fsvelte',
+    'https://api.exa.ai/search',
+    'https://api.github.com/repos/org/repo',
+    'https://api.github.com/repos/org/repo/issues?state=open',
+    'https://api.github.com/repos/org/repo/pulls/8',
+    'https://api.github.com/repos/org/repo/actions/runs?per_page=5',
+    'https://api.github.com/repos/ggml-org/llama.cpp',
+    'https://registry.npmjs.org/semver/latest',
+    'https://api.osv.dev/v1/query',
+    'https://huggingface.co/api/models/org/model',
+    'https://api.wolframalpha.com/v1/result?i=6*7',
+    'https://api.openalex.org/works?search=attention',
+    'https://export.arxiv.org/api/query?search_query=all%3Atransformer',
+    'https://api.firecrawl.dev/v1/scrape',
+  ]) {
+    await t.test(endpoint, async () => {
+      const expected = new URL(endpoint);
+      assert.equal((await fakeFetch(endpoint)).status, 200, 'expected endpoint must still match');
+      assert.equal((await fakeFetch(expected)).status, 200, 'URL inputs must match');
+      assert.equal((await fakeFetch(new Request(expected))).status, 200, 'Request inputs must match');
+      for (const unexpected of [
+        `https://not-${expected.host}${expected.pathname}${expected.search}`,
+        `https://example.invalid/${expected.host}${expected.pathname}${expected.search}`,
+        `https://example.invalid/?target=${endpoint}`,
+        `http://${expected.host}${expected.pathname}${expected.search}`,
+        `https://${expected.host}:8443${expected.pathname}${expected.search}`,
+        `https://fixture-user@${expected.host}${expected.pathname}${expected.search}`,
+        `${expected.origin}${expected.pathname}/unexpected${expected.search}`,
+      ]) {
+        assert.equal((await fakeFetch(unexpected)).status, 404, `unexpected endpoint ${unexpected}`);
+      }
+    });
+  }
+});
 
 test('SecretStore DPAPI roundtrip never writes plaintext to disk', async () => {
   await withTempDir(async (dir) => {
