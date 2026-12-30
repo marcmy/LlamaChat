@@ -10,7 +10,7 @@ let fixture;
 let child;
 let port;
 let requestedHost;
-let symlinks = false;
+let fileLinks = false;
 
 before(async () => {
   fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'wasm-static-test-'));
@@ -32,12 +32,14 @@ before(async () => {
   }
   const outside = path.join(fixture, 'build-wasm', 'bin-other');
   await fs.writeFile(path.join(outside, 'sentinel.txt'), 'outside fixture');
+  // Directory junctions on Windows do not require file-symlink privileges.
+  // Keep that regression independent from file links.
+  await fs.symlink(outside, path.join(root, 'external-dir'), process.platform === 'win32' ? 'junction' : 'dir');
   try {
     await fs.symlink(path.join(outside, 'sentinel.txt'), path.join(root, 'external-file'), 'file');
-    await fs.symlink(outside, path.join(root, 'external-dir'), process.platform === 'win32' ? 'junction' : 'dir');
     await fs.symlink(path.join(outside, 'sentinel.txt'), path.join(root, 'index-link', 'index.html'), 'file');
     await fs.symlink(path.join(root, 'space file.js'), path.join(root, 'internal-file.js'), 'file');
-    symlinks = true;
+    fileLinks = true;
   } catch (err) {
     if (!['EPERM', 'EACCES', 'ENOSYS'].includes(err.code)) throw err;
   }
@@ -159,16 +161,25 @@ test('serves real directory indexes', async () => {
   assert.equal(res.body, '<p>fixture index</p>');
 });
 
-test('keeps external symlinks and symlink indexes outside the served tree', async t => {
-  if (!symlinks) return t.skip('symlinks unavailable');
-  for (const target of ['/external-file', '/external-dir/sentinel.txt', '/index-link/']) {
+test('keeps directory symlinks or junctions outside the served tree', async () => {
+  const res = await get('/external-dir/sentinel.txt');
+  assert.ok(res.status >= 400 && res.status < 500);
+  assert.doesNotMatch(res.body, /outside fixture/);
+  const listing = await get('/');
+  assert.equal(listing.status, 200);
+  assert.doesNotMatch(listing.body, /external-dir/);
+});
+
+test('keeps external file symlinks and symlink indexes outside the served tree', async t => {
+  if (!fileLinks) return t.skip('file symlinks unavailable');
+  for (const target of ['/external-file', '/index-link/']) {
     const res = await get(target);
     assert.ok(res.status >= 400 && res.status < 500, target);
     assert.doesNotMatch(res.body, /outside fixture/);
   }
   const listing = await get('/');
   assert.equal(listing.status, 200);
-  assert.doesNotMatch(listing.body, /external-file|external-dir/);
+  assert.doesNotMatch(listing.body, /external-file/);
   assert.equal((await get('/internal-file.js')).body, 'fixture javascript');
 });
 

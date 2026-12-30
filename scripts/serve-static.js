@@ -48,20 +48,18 @@ function decodeRequestPath(url) {
   return pathname;
 }
 
-function assertWithinRoot(root, candidate) {
-  const relative = path.relative(root, candidate);
-  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
-    throw requestError('FORBIDDEN');
-  }
-}
-
 // Check both the lexical path and the resolved path before using the candidate.
 // The build directory is owned by the local user and should not be modified by
 // untrusted writers while this development server is running.
 async function resolveWithinRoot(root, candidate) {
-  assertWithinRoot(root, candidate);
-  const resolved = await fs.realpath(candidate);
-  assertWithinRoot(root, resolved);
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  const normalized = path.resolve(candidate);
+  if (normalized === root) return root;
+  if (!normalized.startsWith(prefix)) throw requestError('FORBIDDEN');
+
+  const resolved = await fs.realpath(normalized);
+  if (resolved === root) return root;
+  if (!resolved.startsWith(prefix)) throw requestError('FORBIDDEN');
   return resolved;
 }
 
