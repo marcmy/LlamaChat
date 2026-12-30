@@ -248,10 +248,15 @@ llama_build(test-llama-archs.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     if (NOT GGML_BACKEND_DL)
         target_compile_definitions(test-llama-archs PRIVATE LLAMA_TEST_MODEL_METADATA)
+        target_include_directories(test-llama-archs PRIVATE ${PROJECT_SOURCE_DIR}/src)
         llama_test(test-llama-archs NAME test-qwen-gdn-metadata LABEL "main behavior backend"
             ARGS --qwen-gdn -s 1)
         llama_test(test-llama-archs NAME test-indexer-metadata LABEL "main behavior backend"
             ARGS --indexer-metadata -s 1)
+        llama_test(test-llama-archs NAME test-deepseek41-engram-metadata LABEL "main behavior backend"
+            ARGS --deepseek41-engram-metadata -s 1)
+        llama_test(test-llama-archs NAME test-deepseek41-engram-inference LABEL "main behavior backend"
+            ARGS -a "^deepseek41$" -s 1 -b CPU)
         llama_test(test-llama-archs NAME test-gemma4-ple-metadata LABEL "main behavior backend"
             ARGS --gemma4-ple-metadata -s 1)
         llama_test(test-llama-archs NAME test-gemma4-ple-inference LABEL "main behavior backend"
