@@ -464,6 +464,8 @@ Related flags: `--cors-origins`, `--cors-methods`, `--cors-headers`, `--cors-cre
 
 If your host reaches the internet through a corporate proxy, export `HTTP_PROXY` and `HTTPS_PROXY` before running commands that download models (e.g. `export HTTPS_PROXY=http://proxy.example.com:8080`). Hosts listed in `NO_PROXY` and loopback addresses are contacted directly.
 
+`HTTPS_PROXY` selects the proxy for HTTPS destinations; it does not imply TLS to the proxy itself. The client supports plaintext HTTP proxy connections (with an encrypted connection to the HTTPS origin through CONNECT), not TLS connections to the proxy. Use an `http://` proxy URL only for a trusted plaintext proxy. An explicitly configured `https://` proxy URL is rejected when selected, rather than downgraded to plaintext or silently bypassed.
+
 ## Build
 
 `llama-server` is built alongside everything else from the root of the project

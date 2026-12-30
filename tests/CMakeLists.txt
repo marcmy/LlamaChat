@@ -169,6 +169,8 @@ if (LLAMA_LLGUIDANCE)
     llama_build_and_test(test-grammar-llguidance.cpp  LABEL "main behavior"  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf)
 endif ()
 
+llama_build_and_test(test-embedding-math.cpp LABEL behavior)
+
 # llama_context state tests: KV and recurrent state save, load, copy, rollback
 set(LLAMA_CONTEXT_TEST_SRC
     test-llama-context.cpp
@@ -193,6 +195,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
     if (GGML_CPU AND NOT GGML_BACKEND_DL)
+        llama_build_and_test(test-dsv4-state-arithmetic.cpp LABEL behavior LINK llama)
+        target_include_directories(test-dsv4-state-arithmetic PRIVATE ${PROJECT_SOURCE_DIR}/src)
         llama_build_and_test(test-rwkv-graph.cpp LABEL behavior LINK llama)
         target_include_directories(test-rwkv-graph PRIVATE ${PROJECT_SOURCE_DIR}/src)
         llama_build_and_test(test-output-arithmetic.cpp LABEL behavior LINK llama)
@@ -240,6 +244,11 @@ endif()
 
 llama_build(test-llama-archs.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+    if (NOT GGML_BACKEND_DL)
+        target_compile_definitions(test-llama-archs PRIVATE LLAMA_TEST_QWEN_GDN_METADATA)
+        llama_test(test-llama-archs NAME test-qwen-gdn-metadata LABEL "main behavior backend"
+            ARGS --qwen-gdn -s 1)
+    endif()
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
     file(MAKE_DIRECTORY "${FP8_MODEL_DIR}")
@@ -369,6 +378,8 @@ llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
+llama_build_and_test(test-http-proxy-config.cpp  LABEL behavior LINK llama-common cpp-httplib)
+set_tests_properties(test-http-proxy-config PROPERTIES TIMEOUT 30)
 
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
