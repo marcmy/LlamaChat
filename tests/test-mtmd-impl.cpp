@@ -65,6 +65,189 @@ struct test_registry {
 
 
 //
+// mtmd graph shape arithmetic (metadata only, no compute allocations)
+//
+struct mtmd_test_graph : mtmd_graph {
+    using mtmd_graph::mtmd_graph;
+    ggml_cgraph * build() override { return nullptr; }
+};
+
+struct mtmd_graph_shape_fixture {
+    ggml_context_ptr weights{ggml_init({32 * ggml_tensor_overhead(), nullptr, true})};
+    mtmd_model model{};
+    mtmd_backends backends{nullptr, 1, 128, nullptr, nullptr};
+    std::unique_ptr<mtmd_subcontext> sub;
+
+    mtmd_graph_shape_fixture() {
+        model.proj_type = PROJECTOR_TYPE_MLP;
+        model.max_nodes = 128;
+        auto & hp = model.hparams;
+        hp.patch_size = 1;
+        hp.n_embd = 4;
+        hp.n_head = 2;
+        hp.n_head_kv = 2;
+        hp.n_layer = 0;
+        hp.eps = 1e-5f;
+        hp.warmup_image_size = 2;
+        model.mm_2_w = ggml_new_tensor_2d(weights.get(), GGML_TYPE_F32, 4, 4);
+        sub = std::make_unique<mtmd_subcontext>(model, backends, mtmd_subctx_params{MTMD_FLASH_ATTN_TYPE_DISABLED, false});
+    }
+};
+
+MAKE_TEST(test_mtmd_graph_stack_alignment) {
+    mtmd_graph_shape_fixture fixture;
+    mtmd_image_f32 img;
+    img.set_size({2, 2}, true, false);
+    mtmd_test_graph graph(fixture.sub.get(), img);
+    // MERaLiON supports a non-power-of-two stack factor. A partial frame
+    // group needs one complete padded output row, matching n_output_tokens().
+    ggml_tensor * cur = ggml_new_tensor_2d(graph.ctx0, GGML_TYPE_F32, 4, 4);
+    ggml_tensor * stacked = graph.build_stack(cur, 3, 4);
+    t.assert_equal("stacked width", int64_t(12), stacked->ne[0]);
+    t.assert_equal("partial frame group retained", int64_t(2), stacked->ne[1]);
+
+    cur = ggml_new_tensor_2d(graph.ctx0, GGML_TYPE_F32, 4, 3);
+    stacked = graph.build_stack(cur, 3, 4);
+    t.assert_equal("already aligned nonpower stack", int64_t(1), stacked->ne[1]);
+    stacked = graph.build_stack(cur, 2, 4);
+    t.assert_equal("power-of-two stack width", int64_t(8), stacked->ne[0]);
+    t.assert_equal("power-of-two stack rows", int64_t(2), stacked->ne[1]);
+
+    bool rejected = false;
+    try {
+        // The required padding cannot fit the existing ggml_pad int ABI.
+        (void) graph.build_stack(cur, INT_MAX, 4);
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    t.assert_true("oversized stack padding rejected", rejected);
+}
+
+MAKE_TEST(test_mtmd_graph_checked_patch_count) {
+    mtmd_graph_shape_fixture fixture;
+    mtmd_image_f32 img;
+    img.set_size({65536, 65536}, true, false);
+    bool rejected = false;
+    try {
+        mtmd_test_graph graph(fixture.sub.get(), img);
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    t.assert_true("unrepresentable graph patch count rejected", rejected);
+}
+
+MAKE_TEST(test_mtmd_graph_checked_patch_merge) {
+    mtmd_graph_shape_fixture fixture;
+    mtmd_image_f32 img;
+    img.set_size({3, 3}, true, false);
+    mtmd_test_graph graph(fixture.sub.get(), img);
+    ggml_tensor * cur = ggml_new_tensor_2d(graph.ctx0, GGML_TYPE_F32, 4, 9);
+    ggml_tensor * merged = graph.build_patch_merge_permute(cur, 2);
+    t.assert_equal("merged embedding width", int64_t(16), merged->ne[0]);
+    t.assert_equal("merged padded grid positions", int64_t(4), merged->ne[1]);
+    bool rejected = false;
+    try {
+        (void) graph.build_patch_merge_permute(cur, INT_MAX);
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    t.assert_true("unrepresentable patch merge rejected", rejected);
+
+    // Exercise a wide but representable channel count on a metadata-only tensor.
+    // No buffer is allocated for this virtual tensor or any nodes built from it.
+    const int64_t wide = INT64_C(1) << 30;
+    if (uint64_t(wide) * 16 * sizeof(float) <= SIZE_MAX) {
+        cur = ggml_new_tensor_2d(graph.ctx0, GGML_TYPE_F32, wide, 9);
+        merged = graph.build_patch_merge_permute(cur, 2);
+        t.assert_equal("wide channel count preserved", wide * 4, merged->ne[0]);
+        t.assert_equal("wide tensor grid unchanged", int64_t(4), merged->ne[1]);
+    }
+}
+
+MAKE_TEST(test_mtmd_graph_checked_fused_qkv) {
+    mtmd_graph_shape_fixture fixture;
+    auto & hp = fixture.model.hparams;
+    hp.n_layer = 1;
+    fixture.model.layers.resize(1);
+    auto & layer = fixture.model.layers[0];
+    // First case would overflow both int offset expressions; the actual
+    // fused weight remains tiny and cannot contain the requested projections.
+    // Second case is a small too-narrow row with three equal-head projections.
+    for (const auto & [heads, dim, row] : std::vector<std::tuple<int, int, int>>{
+            {65536, 65536, 12}, {2, 2, 8}}) {
+        hp.n_head = heads;
+        hp.n_embd_head = dim;
+        layer.qkv_w = ggml_new_tensor_2d(fixture.weights.get(), GGML_TYPE_F32, 4, row);
+        mtmd_image_f32 img;
+        img.set_size({2, 2}, true, false);
+        mtmd_test_graph graph(fixture.sub.get(), img);
+        ggml_tensor * input = ggml_new_tensor_2d(graph.ctx0, GGML_TYPE_F32, 4, 4);
+        bool rejected = false;
+        try {
+            (void) graph.build_vit(input, 4, NORM_TYPE_NORMAL, FFN_GELU, nullptr, nullptr);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        t.assert_true("invalid fused QKV width rejected", rejected);
+    }
+
+    // Keep the old layout contract: a fused row may have trailing columns
+    // so long as all three projection views fit without overlapping rows.
+    hp.n_head = 2;
+    hp.n_embd_head = 2;
+    layer.qkv_w = ggml_new_tensor_2d(fixture.weights.get(), GGML_TYPE_F32, 4, 13);
+    layer.o_w = ggml_new_tensor_2d(fixture.weights.get(), GGML_TYPE_F32, 4, 4);
+    mtmd_image_f32 img;
+    img.set_size({2, 2}, true, false);
+    mtmd_test_graph graph(fixture.sub.get(), img);
+    ggml_tensor * input = ggml_new_tensor_2d(graph.ctx0, GGML_TYPE_F32, 4, 4);
+    ggml_tensor * output = graph.build_vit(input, 4, NORM_TYPE_NORMAL, FFN_GELU, nullptr, nullptr);
+    t.assert_equal("padded fused row output width", int64_t(4), output->ne[0]);
+    t.assert_equal("padded fused row output positions", int64_t(4), output->ne[1]);
+}
+
+MAKE_TEST(test_mtmd_graph_temporal_merge_layout) {
+    mtmd_graph_shape_fixture fixture;
+    auto & hp = fixture.model.hparams;
+    hp.patch_size = 2;
+    fixture.model.patch_embeddings_0 = ggml_new_tensor_4d(fixture.weights.get(), GGML_TYPE_F32, 2, 2, 3, 4);
+    fixture.model.patch_embeddings_1 = ggml_new_tensor_4d(fixture.weights.get(), GGML_TYPE_F32, 2, 2, 3, 4);
+    mtmd_image_f32 img;
+    img.set_size({4, 4}, true, false);
+    {
+        mtmd_test_graph graph(fixture.sub.get(), img);
+        graph.n_batch = 2;
+        ggml_tensor * result = graph.build_inp_temporal_merge();
+        ggml_build_forward_expand(graph.gf, result);
+        std::vector<size_t> offsets;
+        for (int i = 0; i < ggml_graph_n_nodes(graph.gf); i++) {
+            ggml_tensor * node = ggml_graph_node(graph.gf, i);
+            if (node->op == GGML_OP_VIEW && node->view_src && std::string(node->view_src->name) == "inp_raw") {
+                t.assert_equal("packed channel stride", size_t(4 * 4 * sizeof(float)), node->nb[2]);
+                offsets.push_back(node->view_offs);
+            }
+        }
+        std::sort(offsets.begin(), offsets.end());
+        if (t.assert_equal("two video views", size_t(2), offsets.size())) {
+            t.assert_equal("first frame offset", size_t(0), offsets[0]);
+            t.assert_equal("second frame offset", size_t(4 * 4 * 3 * sizeof(float)), offsets[1]);
+        }
+    }
+
+    hp.patch_size = INT_MAX / 2;
+    img.set_size({INT_MAX - 1, INT_MAX - 1}, true, false);
+    mtmd_test_graph graph(fixture.sub.get(), img);
+    graph.n_batch = 2;
+    bool rejected = false;
+    try {
+        (void) graph.build_inp_temporal_merge();
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    t.assert_true("unrepresentable temporal RGB tensor rejected", rejected);
+}
+
+//
 // mtmd_image
 //
 
