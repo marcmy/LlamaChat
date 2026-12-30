@@ -6,7 +6,7 @@ import {
 	hasScope,
 	refreshTokens,
 	registerClient
-} from '../src/index.js';
+} from '../src/client.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const REDIRECT = 'http://192.168.1.5:8080/?hf_oauth=1';

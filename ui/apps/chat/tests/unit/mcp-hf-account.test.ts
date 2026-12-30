@@ -2,11 +2,10 @@
 // Hub's MCP endpoint fails closed, and the token never replaces an Authorization the user set.
 
 import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
-import { huggingFaceAccountHeaders } from '#lib/extensions/mcp/hf-account.ts';
+import { sanitizeHubServer } from '#lib/extensions/mcp/hf-account.ts';
 import { describe, expect, it } from 'vitest';
 
 const HUB = 'https://huggingface.co/mcp';
-const TOKEN = 'hf_token';
 
 describe('isHuggingFaceMcpUrl', () => {
 	it('takes the Hub MCP endpoint, with a login or a bouquet', () => {
@@ -35,26 +34,31 @@ describe('isHuggingFaceMcpUrl', () => {
 	});
 });
 
-describe('huggingFaceAccountHeaders', () => {
-	const server = { url: HUB };
-
-	it('signs the Hub in with the token as a Bearer', () => {
-		expect(huggingFaceAccountHeaders(server, TOKEN)).toEqual({ Authorization: `Bearer ${TOKEN}` });
+describe('sanitizeHubServer', () => {
+	it('removes only a Hub bearer credential before persisting settings', () => {
+		const server = { url: HUB, headers: '{"Authorization":"Bearer hf_fixture","X-Other":"1"}' };
+		expect(sanitizeHubServer(server).headers).not.toContain('hf_fixture');
+		expect(sanitizeHubServer(server).headers).toContain('X-Other');
 	});
-
-	it('sends nothing without a token, or to any other server', () => {
-		expect(huggingFaceAccountHeaders(server, null)).toBeUndefined();
-		expect(
-			huggingFaceAccountHeaders({ url: 'https://mcp.example.com/mcp' }, TOKEN)
-		).toBeUndefined();
+	it('leaves another server and explicit non-bearer authorization alone', () => {
+		const other = { url: 'https://mcp.example.com/mcp', headers: '{"Authorization":"Bearer fixture"}' };
+		expect(sanitizeHubServer(other)).toBe(other);
+		const custom = { url: HUB, headers: '{"Authorization":"Basic fixture"}' };
+		expect(sanitizeHubServer(custom)).toBe(custom);
 	});
+});
 
-	it('leaves an Authorization the user set alone', () => {
-		expect(
-			huggingFaceAccountHeaders({ ...server, headers: '{"authorization":"Bearer mine"}' }, TOKEN)
-		).toBeUndefined();
-		expect(huggingFaceAccountHeaders({ ...server, headers: '{"X-Other":"1"}' }, TOKEN)).toEqual({
-			Authorization: `Bearer ${TOKEN}`
-		});
+describe('Hugging Face account persistence boundary', () => {
+	it('sanitizes imported / persisted HF bearer headers without modifying other servers or config', async () => {
+		const { sanitizeHfMcpSettings } = await import('#lib/utils/mcp.ts');
+		const config = JSON.stringify([
+			{ id: 'hub', url: HUB, headers: '{"authorization":"Bearer hf_fixture","X-Other":"1"}', custom: true },
+			{ id: 'other', url: 'https://mcp.example.com/mcp', headers: '{"Authorization":"Bearer unrelated"}' }
+		]);
+		const clean = JSON.parse(sanitizeHfMcpSettings(config) as string);
+		expect(clean[0].headers).not.toContain('hf_fixture');
+		expect(clean[0].headers).toContain('X-Other');
+		expect(clean[0].custom).toBe(true);
+		expect(clean[1].headers).toContain('unrelated');
 	});
 });

@@ -6,7 +6,10 @@ import {
 } from '@ggml-org/llama-huggingface';
 import { HUGGING_FACE_SCOPES } from '#lib/constants/huggingface-account.constants.ts';
 import { STORAGE_APP_NAME } from '#lib/constants/index.ts';
-import { huggingFace } from '#lib/stores/huggingface.svelte.ts';
+import { hfBrokerClient, huggingFace } from '#lib/stores/huggingface.svelte.ts';
+import type { HfBrokerStatus } from '@ggml-org/llama-huggingface';
+import { HfAccount } from '@ggml-org/llama-huggingface/svelte';
+import { HfNotWritableError } from '@ggml-org/llama-huggingface';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // the sign-in itself is tested in ui/lib/huggingface; these cover what the account does around
@@ -28,87 +31,85 @@ interface HubMock {
 	whoami?: () => Response;
 }
 
-// the Hub's lookup of one dataset: /api/datasets/<owner>/<name>
-const DATASET_LOOKUP_URL = /\/api\/datasets\/[^/]+\/[^/?]+$/;
-
 function json(body: unknown, status = 200): Response {
 	return new Response(JSON.stringify(body), { status });
 }
-
+let generation = 0;
+let brokerState: HfBrokerStatus = { user: null, kind: null, scopes: [], scopesKnown: false, remembered: false, rememberAvailable: true, generation };
 function mockHub({ datasets, preupload, register, whoami }: HubMock = {}) {
-	vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-		const url = String(input instanceof Request ? input.url : input);
-
-		if (url.endsWith('/oauth/register')) {
-			return register ? register() : json({ client_id: 'client-1' }, 201);
+	async function profile(kind: 'oauth' | 'pat', remember = false): Promise<HfBrokerStatus> {
+		const response = whoami?.() ?? json({ name: 'me' });
+		if (!response.ok) {
+			if (response.status === 401) { brokerState = { ...brokerState, user: null, kind: null, remembered: false, generation: ++generation }; throw new Error('Hugging Face refused the credential or request.'); }
+			throw new Error('Hugging Face could not be reached.');
 		}
-
-		if (url.endsWith('/oauth/token')) {
-			// the Hub grants what the app asks for, which leaves out `write-repos`
-			return json({
-				access_token: 'hf_oauth_a',
-				expires_in: 3600,
-				refresh_token: 'r1',
-				scope: HUGGING_FACE_SCOPES.join(HF_OAUTH_SCOPE_SEPARATOR)
-			});
-		}
-
-		if (url.endsWith('/api/whoami-v2')) return whoami ? whoami() : json({ name: 'me' });
-
-		if (url.includes('/api/datasets?')) {
-			return json(datasets ?? [{ id: 'me/traces', private: false }]);
-		}
-
-		// a share to a dataset that exists: look it up, check the file, commit it
-		if (DATASET_LOOKUP_URL.test(url)) return json({});
-
-		if (url.endsWith('/preupload/main')) {
-			return preupload
-				? json({ error: 'Forbidden' }, preupload)
-				: json({ files: [{ uploadMode: 'regular' }] });
-		}
-
-		if (url.endsWith('/commit/main')) return json({});
-
-		throw new Error(`unexpected request: ${url}`);
+		const body = await response.json();
+		brokerState = { user: { name: body.name, tokenRole: body.auth?.accessToken?.role }, kind, scopes: kind === 'oauth' ? [...HUGGING_FACE_SCOPES] : [], scopesKnown: kind === 'oauth', remembered: remember, rememberAvailable: true, generation: ++generation };
+		return brokerState;
+	}
+	vi.spyOn(hfBrokerClient, 'status').mockImplementation(async () => brokerState);
+	vi.spyOn(hfBrokerClient, 'pendingOAuth').mockResolvedValue(null);
+	vi.spyOn(hfBrokerClient, 'restore').mockImplementation(async () => brokerState.user ? profile(brokerState.kind ?? 'pat', brokerState.remembered) : brokerState);
+	vi.spyOn(hfBrokerClient, 'signInPat').mockImplementation(async (_token, remember = false) => profile('pat', remember));
+	vi.spyOn(hfBrokerClient, 'startOAuth').mockImplementation(async () => {
+		if (register && !register().ok) throw new Error('Hugging Face refused the credential or request.');
+		return { id: 'flow-fixture-id', authorizationUrl: 'https://huggingface.co/oauth/authorize?state=fixture' };
+	});
+	vi.spyOn(hfBrokerClient, 'claimOAuth').mockImplementation(async () => ({ state: 'complete', status: await profile('oauth') }));
+	vi.spyOn(hfBrokerClient, 'cancelOAuth').mockResolvedValue();
+	vi.spyOn(hfBrokerClient, 'signOut').mockImplementation(async () => {
+		brokerState = { user: null, kind: null, scopes: [], scopesKnown: false, remembered: false, rememberAvailable: true, generation: ++generation };
+		return brokerState;
+	});
+	vi.spyOn(hfBrokerClient, 'listDatasets').mockResolvedValue((datasets ?? [{ id: 'me/traces', private: false }]).map(d => ({ id: d.id, isPrivate: d.private })));
+	vi.spyOn(hfBrokerClient, 'uploadTrace').mockImplementation(async (upload) => {
+		if (preupload) throw new HfNotWritableError(upload.repoId);
+		return 'https://huggingface.co/datasets/' + upload.repoId + '/blob/main/' + upload.path;
 	});
 }
-
-function fakePopup() {
-	return { close: vi.fn(), location: { href: '' } };
-}
-
-/** Signs in through a popup, up to Hugging Face sending the browser back. */
+function fakePopup() { return { close: vi.fn(), location: { href: '' } }; }
 async function signInWithHuggingFace() {
 	const popup = fakePopup();
-
 	await huggingFace.signInWithHuggingFace(popup as unknown as Window);
-
-	const authorization = new URL(popup.location.href);
-	const callback = new URL(authorization.searchParams.get('redirect_uri') ?? '');
-
-	callback.searchParams.set('code', 'code-1');
-	callback.searchParams.set('state', authorization.searchParams.get('state') ?? '');
-
-	return huggingFace.completeSignInFromLocation(callback);
+	await vi.waitFor(() => expect(huggingFace.isSigningInWithHf).toBe(false));
+	expect(new URL(popup.location.href).origin).toBe('https://huggingface.co');
+	return { closeWindow: true, result: { ok: true } };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+	mockHub();
 	localStorage.removeItem(HF_OAUTH_LOCALSTORAGE_KEY);
-	huggingFace.signOut();
+	await huggingFace.signOut();
 	huggingFace.oauthError = null;
 	// the callback clears its parameters from the address; leave the test page's own alone
 	vi.spyOn(window.history, 'replaceState').mockImplementation(() => {});
 });
 
-afterEach(() => {
+afterEach(async () => {
 	huggingFace.cancelSignInWithHf();
+	await huggingFace.signOut();
 	vi.restoreAllMocks();
-	// other tests share this browser's storage: leave no sign-in behind
-	huggingFace.signOut();
 });
 
 describe('the Hugging Face account of Llama Chat', () => {
+	it('clears legacy account credentials without sending them to the broker or altering unrelated data', () => {
+		const prefix = 'migration-fixture';
+		const oldToken = [prefix, HF_STORAGE_KEY_TOKEN].join(HF_STORAGE_KEY_SEPARATOR);
+		const oldOauth = [prefix, HF_STORAGE_KEY_OAUTH].join(HF_STORAGE_KEY_SEPARATOR);
+		localStorage.setItem(oldToken, 'hf_synthetic_legacy');
+		localStorage.setItem(oldOauth, '{"tokens":{"accessToken":"hf_synthetic_legacy"}}');
+		sessionStorage.setItem(oldOauth, 'legacy-flow');
+		localStorage.setItem('fixture-unrelated', 'preserve');
+		const account = new HfAccount({ broker: hfBrokerClient, storagePrefix: prefix, defaultDatasetName: 'traces', shareScope: 'contribute-repos' });
+		expect(account.user).toBeNull();
+		expect(localStorage.getItem(oldToken)).toBeNull();
+		expect(localStorage.getItem(oldOauth)).toBeNull();
+		expect(sessionStorage.getItem(oldOauth)).toBeNull();
+		expect(localStorage.getItem('fixture-unrelated')).toBe('preserve');
+		expect(hfBrokerClient.signInPat).not.toHaveBeenCalled();
+		localStorage.removeItem('fixture-unrelated');
+	});
+
 	it('signs in with Hugging Face, then checks who signed in and lists their datasets', async () => {
 		mockHub();
 
@@ -128,7 +129,7 @@ describe('the Hugging Face account of Llama Chat', () => {
 		await vi.waitFor(() => expect(huggingFace.hasListedDatasets).toBe(true));
 		expect(huggingFace.datasets).toHaveLength(1);
 
-		huggingFace.signOut();
+		await huggingFace.signOut();
 
 		expect(huggingFace.hasListedDatasets).toBe(false);
 	});
@@ -139,13 +140,13 @@ describe('the Hugging Face account of Llama Chat', () => {
 		await huggingFace.signInWithHuggingFace(fakePopup() as unknown as Window);
 
 		expect(huggingFace.isSigningInWithHf).toBe(false);
-		expect(huggingFace.oauthError).toContain('does not allow signing in from');
+		expect(huggingFace.oauthError).toContain('Hugging Face refused the credential or request.');
 		expect(huggingFace.oauthError).toContain('Sign in with an access token instead.');
 	});
 
 	it('signs in with a pasted token and refuses one the Hub rejects', async () => {
 		mockHub({ whoami: () => json({ error: 'Invalid credentials' }, 401) });
-		await expect(huggingFace.signIn('hf_bad')).rejects.toThrow('did not accept this token');
+		await expect(huggingFace.signIn('hf_bad')).rejects.toThrow('Hugging Face refused');
 		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).toBeNull();
 
 		vi.restoreAllMocks();
@@ -153,19 +154,20 @@ describe('the Hugging Face account of Llama Chat', () => {
 		await huggingFace.signIn(' hf_good ');
 
 		expect(huggingFace.user?.name).toBe('me');
-		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).toBe('hf_good');
+		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).toBeNull();
 	});
 
 	it('keeps a remembered token when the Hub cannot be reached, forgets one it rejects', async () => {
 		mockHub();
-		await huggingFace.signIn('hf_good');
+		await huggingFace.signIn('hf_good', true);
+		expect(huggingFace.remembered).toBe(true);
 		huggingFace.user = null;
 
 		vi.restoreAllMocks();
 		mockHub({ whoami: () => json({ error: 'Down' }, 503) });
 		await huggingFace.restoreSession();
 
-		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).toBe('hf_good');
+		expect(localStorage.getItem(HF_TOKEN_LOCALSTORAGE_KEY)).toBeNull();
 
 		vi.restoreAllMocks();
 		mockHub({ whoami: () => json({ error: 'Invalid credentials' }, 401) });
@@ -179,7 +181,7 @@ describe('the Hugging Face account of Llama Chat', () => {
 		await signInWithHuggingFace();
 		await vi.waitFor(() => expect(huggingFace.user?.name).toBe('me'));
 		huggingFace.lastDataset = 'me/traces';
-		huggingFace.signOut();
+		await huggingFace.signOut();
 
 		expect(huggingFace.user).toBeNull();
 		expect(huggingFace.suggestedDataset).toBe('');
@@ -230,7 +232,7 @@ describe('the Hugging Face account of Llama Chat', () => {
 			expect(huggingFace.defaultDataset).toBe(`${owner}/notes`);
 
 			// the same account signing in again still has them first
-			huggingFace.signOut();
+			await huggingFace.signOut();
 			await signInWithHuggingFace();
 			await vi.waitFor(() => expect(huggingFace.datasets).toHaveLength(3));
 
@@ -260,7 +262,7 @@ describe('the Hugging Face account of Llama Chat', () => {
 
 			expect(huggingFace.writableDatasets).toHaveLength(3);
 
-			huggingFace.signOut();
+			await huggingFace.signOut();
 			vi.restoreAllMocks();
 			mockHub({ datasets, whoami: whoamiAs('read') });
 			await huggingFace.signIn('hf_read');

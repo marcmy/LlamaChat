@@ -204,53 +204,16 @@ describe('MCP OAuth sign-in', () => {
 		expect((await startSignIn()).searchParams.get('scope')).toBe('mcp');
 	});
 
-	it('asks the Hugging Face MCP server for less than it lists', async () => {
-		const hub = 'https://huggingface.co';
-		const metadata: Record<string, unknown> = {
-			[`${hub}/.well-known/oauth-authorization-server`]: {
-				authorization_endpoint: `${hub}/oauth/authorize`,
-				code_challenge_methods_supported: ['S256'],
-				issuer: hub,
-				registration_endpoint: `${hub}/oauth/register`,
-				response_types_supported: ['code'],
-				token_endpoint: `${hub}/oauth/token`
-			},
-			[`${hub}/.well-known/oauth-protected-resource/mcp`]: {
-				authorization_servers: [hub],
-				resource: `${hub}/mcp`,
-				scopes_supported: [
-					'openid',
-					'profile',
-					'read-mcp',
-					'contribute-repos',
-					'write-repos',
-					'jobs'
-				]
-			}
-		};
-
-		let registered: { scope?: string } = {};
-
-		stubBrowser({
-			...fixture,
-			handle: async (request) => {
-				if (request.url === `${hub}/oauth/register`) {
-					registered = await request.json();
-
-					return Response.json({ ...registered, client_id: 'hub-client' }, { status: 201 });
-				}
-
-				const body = metadata[request.url];
-
-				return body ? Response.json(body) : new Response('{}', { status: 404 });
-			}
-		});
-
-		const scope = 'openid profile contribute-repos read-mcp';
-		const authorizationUrl = await startSignIn({ ...CONFIG, url: `${hub}/mcp?login` });
-
-		expect(authorizationUrl.searchParams.get('scope')).toBe(scope);
-		expect(registered.scope).toBe(scope);
+	it('requires the credential broker instead of browser OAuth for the Hugging Face endpoint', async () => {
+		stubBrowser(fixture);
+		const hubUrl = 'https://huggingface.co/mcp?login';
+		const popup = { close: vi.fn(), location: { href: '' } } as unknown as Window;
+		await mcpOAuthFlow.signIn({ id: SERVER_ID, url: hubUrl }, popup);
+		expect(popup.location.href).toBe('');
+		expect(popup.close).toHaveBeenCalledOnce();
+		expect(mcpOAuthFlow.errorFor(SERVER_ID)).toContain('local Hugging Face account');
+		expect(fixture.requests).toHaveLength(0);
+		expect(mcpOAuthStorage.all()[SERVER_ID]).toBeUndefined();
 	});
 
 	it('refreshes an expired token on its own', async () => {

@@ -21,7 +21,7 @@ export function isHuggingFaceMcpUrl(url: string): boolean {
 			return false;
 		}
 
-		if (parsed.port || parsed.username || parsed.password) return false;
+		if (parsed.port || parsed.username || parsed.password || parsed.hash) return false;
 
 		if (parsed.pathname !== HUB_MCP_PATH) return false;
 

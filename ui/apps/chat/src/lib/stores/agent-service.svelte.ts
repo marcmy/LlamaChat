@@ -66,6 +66,10 @@ class AgentServiceStore {
 		this.client = new AgentServiceClient(initialUrl);
 	}
 
+	bootstrapHuggingFace(tabId: string, base: string): Promise<{ csrfToken: string }> {
+		return this.client.bootstrapHuggingFace(tabId, base);
+	}
+
 	async setDesktopNotifications(enabled: boolean): Promise<void> {
 		if (enabled && browser && typeof Notification !== 'undefined' && Notification.permission === 'default') {
 			const perm = await Notification.requestPermission().catch(() => 'denied');

@@ -8,12 +8,14 @@ on:
       - ".github/workflows/ui-ci.yml"
       - "ui/**"
       - "tools/server/tests/**"
+      - "installation/agent-service/src/hf-*.ts"
   pull_request:
     branches: [main]
     paths:
       - ".github/workflows/ui-ci.yml"
       - "ui/**"
       - "tools/server/tests/**"
+      - "installation/agent-service/src/hf-*.ts"
 
 permissions:
   contents: read
@@ -126,3 +128,7 @@ jobs:
         if: matrix.package == 'chat'
         run: npm run test:client -- --run --no-file-parallelism tests/client/voice-capture.svelte.test.ts
         working-directory: ${{ matrix.directory }}
+      - name: Run real browser Hugging Face broker tests
+        if: matrix.package == 'chat'
+        run: npm exec -- playwright test --config playwright.huggingface.config.ts
+        working-directory: ui/apps/chat

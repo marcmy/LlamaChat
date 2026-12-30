@@ -114,6 +114,20 @@ describe('MCPService protocol negotiation', () => {
 		vi.unstubAllGlobals();
 	});
 
+	it('uses only the app-provided credential broker transport through real SDK negotiation and tool call', async () => {
+		const handler = createMcpHandler(() => buildServer(), { legacy: 'reject' });
+		const globalFetch = vi.fn(async () => { throw new Error('Direct browser network not permitted'); });
+		vi.stubGlobal('fetch', globalFetch);
+		const customFetch: typeof fetch = (input, init) => handler.fetch(new Request(input, init));
+		const connection = await MCPService.connect('broker-fixture', { ...HTTP_CONFIG, customFetch, disableOAuth: true });
+		try {
+			expect(connection.protocolVersion).toBe('2026-07-28');
+			expect(connection.tools.map(t => t.name)).toEqual(['ping']);
+			await expect(MCPService.callTool(connection, { name: 'ping', arguments: {} })).resolves.toEqual({ content: 'pong', isError: false });
+			expect(globalFetch).not.toHaveBeenCalled();
+		} finally { await MCPService.disconnect(connection); await handler.close(); }
+	});
+
 	it('uses the stateless protocol when the server speaks it', async () => {
 		const handler = createMcpHandler(() => buildServer(), { legacy: 'reject' });
 		const requests = serveWith((request) => handler.fetch(request));

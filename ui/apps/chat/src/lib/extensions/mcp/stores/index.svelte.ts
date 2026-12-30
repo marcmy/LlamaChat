@@ -28,9 +28,9 @@ import { bearerTokenOf } from '#lib/extensions/mcp/bearer-token.ts';
 import { MCPService, reconnectWithBackoff } from '#lib/extensions/mcp/client.ts';
 import { HealthCheckStatus } from '#lib/extensions/mcp/enums.ts';
 import {
-	currentHuggingFaceAccountHeaders,
+	currentHuggingFaceAccountFetch,
 	refreshHuggingFaceAccount,
-	sentHuggingFaceAccountToken,
+	sanitizeHubServer,
 	signInHuggingFaceAccountWithToken,
 	signOutHuggingFaceAccountOf
 } from '#lib/extensions/mcp/hf-account.ts';
@@ -159,10 +159,10 @@ class MCPStore implements McpHealthHost {
 			useProxy: serverData.useProxy
 		};
 
-		settingsStore.updateConfig(SETTINGS_KEYS.MCP_SERVERS, JSON.stringify([...servers, newServer]));
+		settingsStore.updateConfig(SETTINGS_KEYS.MCP_SERVERS, JSON.stringify([...servers, sanitizeHubServer(newServer)]));
 		signInHuggingFaceAccountWithToken(newServer);
 
-		return newServer;
+		return sanitizeHubServer(newServer);
 	}
 
 	/**
@@ -322,16 +322,18 @@ class MCPStore implements McpHealthHost {
 
 		// the Hub's MCP server takes the Hugging Face account's token, unless it has a sign-in or an
 		// Authorization of its own, which win
-		const accountHeaders = currentHuggingFaceAccountHeaders(entry);
-
-		if (accountHeaders) headers = { ...headers, ...accountHeaders };
+		const safeEntry = sanitizeHubServer(entry);
+		if (safeEntry !== entry) { try { headers = JSON.parse(safeEntry.headers ?? '{}'); } catch { headers = undefined; } }
+		const customFetch = currentHuggingFaceAccountFetch(safeEntry);
 
 		return {
 			handshakeTimeoutMs: connectionTimeoutMs,
 			headers,
 			requestTimeoutMs: this.getRequestTimeoutMs(),
 			url: entry.url,
-			useProxy: entry.useProxy
+			useProxy: customFetch ? false : entry.useProxy,
+			customFetch,
+			disableOAuth: isHuggingFaceMcpUrl(entry.url)
 		};
 	}
 
@@ -842,6 +844,14 @@ class MCPStore implements McpHealthHost {
 		}));
 	}
 
+	/** Clear only legacy Hugging Face bearer headers; user will sign in again via the broker. */
+	migrateHuggingFaceCredentials(): void {
+		const raw = settingsStore.config.mcpServers;
+		const parsed = parseMcpServerSettings(raw);
+		const clean = parsed.map(sanitizeHubServer);
+		if (parsed.some((entry, i) => entry !== clean[i])) settingsStore.updateConfig(SETTINGS_KEYS.MCP_SERVERS, JSON.stringify(clean));
+	}
+
 	getServers(): MCPServerSettingsEntry[] {
 		const raw = settingsStore.config.mcpServers;
 
@@ -851,8 +861,8 @@ class MCPStore implements McpHealthHost {
 			return this.serversCache.servers;
 		}
 
-		const servers = parseMcpServerSettings(raw);
-
+		const parsed = parseMcpServerSettings(raw);
+		const servers = parsed.map(sanitizeHubServer);
 		this.serversCache = { raw, servers };
 
 		return servers;
@@ -1200,7 +1210,7 @@ class MCPStore implements McpHealthHost {
 		settingsStore.updateConfig(
 			SETTINGS_KEYS.MCP_SERVERS,
 			JSON.stringify(
-				servers.map((server) => (server.id === id ? { ...server, ...updates } : server))
+				servers.map((server) => (server.id === id ? sanitizeHubServer({ ...server, ...updates }) : server))
 			)
 		);
 
@@ -1210,13 +1220,13 @@ class MCPStore implements McpHealthHost {
 
 		// the Hub's MCP server's token is the Hugging Face account's too: a changed one replaces it,
 		// a removed one signs the account out
-		if (bearerTokenOf(updated.headers)) signInHuggingFaceAccountWithToken(updated);
+		if (bearerTokenOf(updates.headers)) signInHuggingFaceAccountWithToken({ ...updated, headers: updates.headers });
 		else signOutHuggingFaceAccountOf(previous);
 	}
 
 	/** Whether the server's last connection used the Hugging Face account's token. */
 	usesHuggingFaceAccount(server: Pick<MCPServerSettingsEntry, 'headers' | 'id' | 'url'>): boolean {
-		return !!sentHuggingFaceAccountToken(server, this.serverConfigs.get(server.id)?.headers);
+		return isHuggingFaceMcpUrl(server.url) && !!this.serverConfigs.get(server.id)?.customFetch;
 	}
 
 	/**

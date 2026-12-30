@@ -1,3 +1,4 @@
+import { sanitizeHfMcpSettings } from '#lib/utils/mcp.ts';
 /**
  * settingsStore - Application configuration and theme management
  *
@@ -126,6 +127,8 @@ class SettingsStore {
 				? { ...this.config }
 				: Object.fromEntries(Object.entries(this.config).filter(([key]) => key !== 'apiKey'));
 
+		// The account broker never exports HF bearer headers, even with the generic sensitive-data option.
+		if ('mcpServers' in configToExport) configToExport.mcpServers = sanitizeHfMcpSettings(configToExport.mcpServers) as string;
 		// Handle MCP servers: exclude custom headers unless user opts in
 		if ('mcpServers' in configToExport && !includeSensitiveData) {
 			try {
@@ -611,6 +614,8 @@ class SettingsStore {
 	 */
 	private saveConfig() {
 		if (!browser) return;
+		const clean = sanitizeHfMcpSettings(this.config.mcpServers);
+		if (clean !== this.config.mcpServers) this.config.mcpServers = clean as string;
 
 		SettingsService.saveConfig(this.config, Array.from(this.userOverrides));
 

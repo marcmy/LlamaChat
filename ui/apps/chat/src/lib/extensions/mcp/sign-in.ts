@@ -7,6 +7,7 @@
  */
 
 import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
+import { mcpOAuthStorage } from '#lib/extensions/mcp/client.ts';
 import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
 import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
 import { onHuggingFaceSignOut } from '#lib/stores/index.ts';
@@ -41,6 +42,10 @@ async function signOutOfHubServers(): Promise<void> {
 
 /** Start handling sign-ins and sign-outs; returns the function that stops. */
 export function startSignIn(): () => void {
+	mcpStore.migrateHuggingFaceCredentials();
+	for (const [id, record] of Object.entries(mcpOAuthStorage.all())) {
+		if (isHuggingFaceMcpUrl(record.serverUrl)) mcpOAuthStorage.remove(id);
+	}
 	const stopSignOut = onHuggingFaceSignOut(signOutOfHubServers);
 	const unsubscribe = mcpOAuthFlow.subscribe((result) => {
 		if (!result.ok) return;

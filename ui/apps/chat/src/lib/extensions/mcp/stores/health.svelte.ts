@@ -209,7 +209,7 @@ export class MCPHealthCheckManager {
 			// without the account's token the server may work, or ask for its own sign-in
 			if (
 				isMcpAuthRejected(message) &&
-				dropRefusedHuggingFaceAccount(server, serverConfig.headers)
+				dropRefusedHuggingFaceAccount(server, serverConfig.customFetch)
 			) {
 				return this.run(server, promoteToActive);
 			}

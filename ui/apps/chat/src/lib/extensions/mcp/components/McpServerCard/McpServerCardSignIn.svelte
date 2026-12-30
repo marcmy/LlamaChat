@@ -6,13 +6,14 @@
 	import { KeyRound, Loader2, LogIn, ShieldCheck } from '@lucide/svelte';
 	import { ActionIconCopyToClipboard } from '#lib/components/app/index.ts';
 	import { HUGGING_FACE_ENABLED } from '#lib/constants/index.ts';
+	import { hasAuthorizationHeader } from '#lib/extensions/mcp/bearer-token.ts';
 	import { mcpOAuthRedirectUrl } from '#lib/extensions/mcp/client.ts';
 	import McpServerCardSignInRow from '#lib/extensions/mcp/components/McpServerCard/McpServerCardSignInRow.svelte';
 	import { MCP_SIGN_IN_TEXT as TEXT } from '#lib/extensions/mcp/constants/index.ts';
 	import { mcpOAuthFlow } from '#lib/extensions/mcp/oauth/flow.svelte.ts';
 	import { signOutOfServer } from '#lib/extensions/mcp/sign-in.ts';
 	import { mcpStore } from '#lib/extensions/mcp/stores/index.svelte.ts';
-	import { signOutOfHuggingFace } from '#lib/stores/index.ts';
+	import { huggingFace, signOutOfHuggingFace } from '#lib/stores/index.ts';
 	import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
 
 	interface Props {
@@ -25,14 +26,15 @@
 
 	let { connected, server, showOptional = false }: Props = $props();
 
+	let isHub = $derived(HUGGING_FACE_ENABLED && isHuggingFaceMcpUrl(server.url));
 	let target = $derived({ id: server.id, url: server.url, useProxy: server.useProxy });
 	// the Hub's server may be signed in with the Hugging Face account, e.g. from sharing
 	let usesAccount = $derived(connected && mcpStore.usesHuggingFaceAccount(server));
 	let signedIn = $derived(usesAccount || mcpOAuthFlow.isSignedIn(target));
-	let signingIn = $derived(mcpOAuthFlow.isSigningIn(server.id));
-	let needsSignIn = $derived(mcpOAuthFlow.needsSignIn(server.id));
+	let signingIn = $derived(isHub ? huggingFace.isSigningInWithHf : mcpOAuthFlow.isSigningIn(server.id));
+	let needsSignIn = $derived(mcpOAuthFlow.needsSignIn(server.id) || (isHub && !connected && !huggingFace.user));
 	let needsClientId = $derived(mcpOAuthFlow.needsClientId(server.id));
-	let error = $derived(mcpOAuthFlow.errorFor(server.id));
+	let error = $derived(isHub ? huggingFace.oauthError : mcpOAuthFlow.errorFor(server.id));
 	let issuerHost = $derived(
 		usesAccount ? new URL(server.url).host : mcpOAuthFlow.issuerHost(target)
 	);
@@ -42,6 +44,14 @@
 	let clientId = $state('');
 	let clientSecret = $state('');
 	let signingOut = $state(false);
+	let previousHubName: string | undefined;
+	$effect(() => {
+		const current = isHub ? huggingFace.user?.name : undefined;
+		if (current && current !== previousHubName && !usesAccount && !hasAuthorizationHeader(server.headers)) {
+			void mcpStore.disconnectServer(server.id).then(() => mcpStore.runHealthCheck(server, true));
+		}
+		previousHubName = current;
+	});
 
 	// a server that works without signing in may still offer it, e.g. for more of what it has
 	$effect(() => {
@@ -53,6 +63,7 @@
 	});
 
 	function signIn() {
+		if (isHub) { huggingFace.signInWithHuggingFacePopup(); return; }
 		mcpOAuthFlow.signInWithPopup(target);
 	}
 
@@ -86,7 +97,7 @@
 		{/snippet}
 
 		{#snippet action()}
-			<Button onclick={() => mcpOAuthFlow.cancelSignIn(server.id)} size="sm" variant="ghost">
+			<Button onclick={() => isHub ? huggingFace.cancelSignInWithHf() : mcpOAuthFlow.cancelSignIn(server.id)} size="sm" variant="ghost">
 				{TEXT.CANCEL}
 			</Button>
 		{/snippet}

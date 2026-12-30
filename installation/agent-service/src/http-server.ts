@@ -6,6 +6,10 @@ import { queryArtifactContent, redactSensitiveText, type ArtifactQueryMode } fro
 import type { RedactedLogger } from './config.ts';
 import { AgentDatabase, StaleRevisionError, StorageQuotaExceededError } from './db.ts';
 import { discoverProjectInstructions } from './instructions.ts';
+import { HfBroker } from './hf-broker.ts';
+import { createHfProvider } from './hf-provider.ts';
+import { createHfVault } from './hf-vault.ts';
+import { createHfHttpHandler, type HfHttpHandler } from './hf-http.ts';
 import type { RunManager } from './runner.ts';
 import { SERVICE_VERSION, type MemoryScope, type ServiceConfig, type ToolProfileName } from './types.ts';
 
@@ -117,6 +121,7 @@ export async function startHttpServer(params: {
   const allowedOrigins = new Set(cfg.allowedOrigins.map((o) => o.toLowerCase()));
 
   let actualPort = cfg.port;
+  let hfHandler: HfHttpHandler | undefined;
 
   function isHostValid(hostHeader: string | undefined): boolean {
     if (!hostHeader) return false;
@@ -206,6 +211,13 @@ export async function startHttpServer(params: {
 
   const server = http.createServer(async (req, res) => {
     try {
+      const rawTarget = req.url ?? '/';
+      // Dispatch credential routes (including malformed callback query strings) before the shared logger.
+      if (rawTarget === '/api/v1/hf' || rawTarget.startsWith('/api/v1/hf/') || rawTarget.startsWith('/api/v1/hf?')) {
+        if (!hfHandler) { sendJson(res, 503, { error: 'Hugging Face broker unavailable.' }); return; }
+        await hfHandler(req, res);
+        return;
+      }
       if (!isHostValid(req.headers.host)) {
         sendJson(res, 403, { error: 'Invalid Host header' });
         return;
@@ -1039,6 +1051,16 @@ export async function startHttpServer(params: {
         actualPort = addr.port;
         allowedOrigins.add(`http://127.0.0.1:${actualPort}`);
         allowedOrigins.add(`http://localhost:${actualPort}`);
+        const callbackUrl = `http://127.0.0.1:${actualPort}/api/v1/hf/oauth/callback`;
+        hfHandler = createHfHttpHandler({
+          broker: new HfBroker({ provider: createHfProvider(), vault: createHfVault(cfg.dataDir), callbackUrl }),
+          port: actualPort,
+          trustedOrigin: new URL(cfg.llamaUrl).origin,
+          authenticateBootstrap: (req) => {
+            const auth = authenticate(req, true);
+            return auth.ok && auth.via === 'cookie';
+          }
+        });
       }
       resolve();
     });
@@ -1048,6 +1070,7 @@ export async function startHttpServer(params: {
     server,
     port: actualPort,
     async close(): Promise<void> {
+      hfHandler?.close();
       for (const sseRes of activeSseResponses) {
         try {
           sseRes.end();

@@ -24,6 +24,7 @@
 	// what a conversation is, for the share dialog: its branches as scopes, and its trace
 
 	let options = $derived(uiStore.conversationShare);
+	let remember = $state(false);
 	let conversation = $derived(
 		conversationsStore.conversations.find((conv) => conv.id === options?.conversationId)
 	);
@@ -97,10 +98,11 @@
 {#snippet signIn()}
 	<div class="flex flex-col gap-4">
 		<p class="text-body-sm text-muted-foreground">{TEXT.SIGN_IN_HINT}</p>
+		{#if huggingFace.brokerAvailable === false}<p class="text-caption text-muted-foreground">Start the local agent service to sign in.</p>{:else if huggingFace.rememberAvailable}<label class="flex items-center gap-2 text-caption"><input type="checkbox" bind:checked={remember} disabled={huggingFace.isSigningInWithHf} /> Remember login securely on this computer</label>{/if}
 
 		<Button
 			disabled={huggingFace.isSigningInWithHf}
-			onclick={() => huggingFace.signInWithHuggingFacePopup()}
+			onclick={() => { const retain = remember && huggingFace.rememberAvailable; remember = false; huggingFace.signInWithHuggingFacePopup(retain); }}
 		>
 			{#if huggingFace.isSigningInWithHf}
 				<Loader2 class="animate-spin" />

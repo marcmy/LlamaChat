@@ -1,22 +1,12 @@
 /**
- * Llama Hugging Face: a Hugging Face account for an app that runs in the browser, with no
- * server of its own. Signing in ("Sign in with Hugging Face", or a pasted access token) and
- * sharing a conversation to a dataset as an agent trace.
+ * Llama Hugging Face: browser UI for the local service credential broker. Signing in and
+ * sharing a conversation as an agent trace without exposing OAuth credentials to the browser.
  *
- * This entry is plain TypeScript: the OAuth flow and the Hub calls. The account as reactive
+ * This entry is plain TypeScript: the broker transport and public metadata. The account as reactive
  * state and the components that show it are in @ggml-org/llama-huggingface/svelte.
  * It knows no app: the app says who it is (HfAccountOptions) and hands over what to share.
  */
 
-export {
-	authorizationUrl,
-	createCodeChallenge,
-	createRandomString,
-	exchangeCode,
-	hasScope,
-	refreshTokens,
-	registerClient
-} from './client.js';
 export {
 	HF_BASE_URL,
 	HF_BEARER_PREFIX,
@@ -49,21 +39,14 @@ export {
 	HfTokenRole
 } from './enums.js';
 export { HfNotWritableError, HfTokenRejectedError } from './errors.js';
-export { ensureDataset, listDatasets, uploadTrace, whoAmI } from './hub.js';
 export { isHuggingFaceMcpUrl } from './mcp.js';
 export { HF_ACTION, HF_MESSAGE } from './messages.js';
-export { HfOAuthSignIn } from './sign-in.js';
+export { HfBrokerClient } from './broker-client.js';
+export type { HfBrokerStatus, HfBrokerTransport } from './broker-client.js';
 export { errorMessage, splitRepoId } from './util.js';
 export type {
 	HfAccountOptions,
 	HfDataset,
-	HfOAuthCallbackOutcome,
-	HfOAuthClient,
-	HfOAuthPendingFlow,
-	HfOAuthRecord,
-	HfOAuthResult,
-	HfOAuthSignInOptions,
-	HfOAuthTokens,
 	HfShareScope,
 	HfTraceFile,
 	HfTracePreviewLine,
