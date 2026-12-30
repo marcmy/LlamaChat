@@ -42,6 +42,16 @@ int main(int argc, char ** argv) {
     check(ggml_backend_dev_supports_op(dev, ordinary), "ordinary F16 KV attention supported");
     ggml_tensor * quantized = make_attention(ctx, 128, 1024, 8, 1, GGML_TYPE_Q8_0);
     check(ggml_backend_dev_supports_op(dev, quantized), "ordinary Q8_0 KV attention supported");
+    ggml_tensor * quantized_view = make_attention(ctx, 128, 1024, 8, 1, GGML_TYPE_Q8_0);
+    ggml_tensor * view_k = quantized_view->src[1];
+    view_k->nb[2] += 128;             // valid gap between KV heads
+    view_k->nb[3]  = UINT32_MAX;       // singleton axis, stride fits wire but contributes nothing
+    const uint64_t expected_view_span =
+        (uint64_t) (view_k->ne[0] / ggml_blck_size(view_k->type)) * view_k->nb[0] +
+        (uint64_t) (view_k->ne[1] - 1) * view_k->nb[1] +
+        (uint64_t) (view_k->ne[2] - 1) * view_k->nb[2];
+    check(ggml_nbytes(view_k) == expected_view_span, "quantized non-contiguous span excludes singleton stride");
+    check(ggml_backend_dev_supports_op(dev, quantized_view), "representable non-contiguous Q8_0 view with singleton stride supported");
     ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 8, 8, 1);
     ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 64, 2, 1);
     ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 64, 2, 1);
