@@ -1,0 +1,61 @@
+name: SpaceMiT repack emulation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/spacemit-repack-emulation.yml"
+      - "ggml/src/ggml-cpu/spacemit/repack.*"
+      - "ggml/src/ggml-cpu/spacemit/ime_kernels.h"
+      - "ggml/src/ggml-common.h"
+      - "ggml/src/ggml-impl.h"
+      - "ggml/src/ggml.c"
+      - "ggml/src/ggml-version.h.in"
+      - "ggml/include/ggml.h"
+      - "ggml/CMakeLists.txt"
+      - "tests/test-spacemit-repack.cpp"
+      - "tests/test-spacemit-repack-emulation.sh"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/spacemit-repack-emulation.yml"
+      - "ggml/src/ggml-cpu/spacemit/repack.*"
+      - "ggml/src/ggml-cpu/spacemit/ime_kernels.h"
+      - "ggml/src/ggml-common.h"
+      - "ggml/src/ggml-impl.h"
+      - "ggml/src/ggml.c"
+      - "ggml/src/ggml-version.h.in"
+      - "ggml/include/ggml.h"
+      - "ggml/CMakeLists.txt"
+      - "tests/test-spacemit-repack.cpp"
+      - "tests/test-spacemit-repack-emulation.sh"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rvv-repack:
+    name: RV64 repack (QEMU, UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Debian 13 provides GCC 14 RISC-V intrinsics and QEMU 10 directly from
+    # authenticated distribution packages, rather than a vendor SDK.
+    container:
+      image: debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+    steps:
+      - name: Install distro cross compiler and emulator
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git cmake ninja-build \
+            gcc-14-riscv64-linux-gnu g++-14-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cross-compile actual converters and run fixtures
+        shell: bash
+        run: bash tests/test-spacemit-repack-emulation.sh "$RUNNER_TEMP/spacemit-repack"

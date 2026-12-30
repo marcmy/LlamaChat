@@ -88,6 +88,11 @@ struct block_q4_1x32x256 {
     uint8_t       zps[32 * 8];
 };
 
+// The 256-value variants divide the output-group size by eight source
+// blocks. Verify the exact packed sizes, not merely divisibility.
+static_assert(sizeof(block_q4_0x32x256) == 8 * sizeof(block_q4_0x32));
+static_assert(sizeof(block_q4_1x32x256) == 8 * sizeof(block_q4_1x32));
+
 static block_q4_0x16 make_block_q4_0x16(block_q4_0 * in, unsigned int blck_size_interleave) {
     block_q4_0x16 out;
     GGML_ASSERT(QK4_0 / blck_size_interleave == 2);
@@ -151,6 +156,62 @@ static block_q4_1x16 make_block_q4_1x16(block_q4_1 * in, unsigned int blck_size_
     return out;
 }
 
+// Validate the whole input layout before converting dimensions or forming any
+// source/destination offset. Packed destinations can expand and pad the input,
+// so check their addressable size independently of the input byte count.
+static constexpr bool repack_layout(const ggml_tensor * t, int64_t block_size, size_t block_bytes,
+                                    size_t data_size, size_t rows_interleaved, size_t packed_group_bytes,
+                                    bool allow_partial, size_t & nrow, size_t & nblocks) {
+    bool empty = false;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] < 0) return false;
+        empty |= t->ne[d] == 0;
+    }
+    if (t->ne[0] % block_size != 0 || data_size % block_bytes != 0 || data_size > PTRDIFF_MAX ||
+        (!allow_partial && uint64_t(t->ne[1]) % rows_interleaved != 0)) {
+        return false;
+    }
+    if (empty) {
+        nrow = nblocks = 0;
+        return data_size == 0;
+    }
+
+    const size_t total_blocks = data_size / block_bytes;
+    const uint64_t blocks = t->ne[0] / block_size;
+    if (blocks > total_blocks) return false;
+    nblocks = size_t(blocks); // positive, bounded by the supplied byte count
+    const size_t max_rows = total_blocks / nblocks;
+    nrow = 1;
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        if (uint64_t(t->ne[d]) > max_rows / nrow) return false;
+        nrow *= size_t(t->ne[d]);
+    }
+    if (nrow * nblocks != total_blocks) return false;
+
+    // Each output group accounts for the interleave, format expansion and
+    // optional final partial-row padding. Round up without addition overflow.
+    const size_t groups = nrow / rows_interleaved + (nrow % rows_interleaved != 0);
+    return groups <= size_t(PTRDIFF_MAX) / packed_group_bytes / nblocks;
+}
+
+// RV64's LP64D can address layouts with more than 32-bit blocks/products. Test
+// the actual validator with metadata alone, including an expanded destination
+// that would exceed PTRDIFF_MAX even though the source fits.
+static_assert(sizeof(size_t) == 8 && [] {
+    ggml_tensor t{};
+    t.ne[0] = QK4_0 * int64_t{65536};
+    t.ne[1] = 65536;
+    t.ne[2] = t.ne[3] = 1;
+    size_t rows = 0, blocks = 0;
+    const size_t bytes = (uint64_t{1} << 32) * sizeof(block_q4_0);
+    if (!repack_layout(&t, QK4_0, sizeof(block_q4_0), bytes, 32, sizeof(block_q4_0x32), false, rows, blocks) ||
+        rows != 65536 || blocks != 65536) return false;
+    t.ne[0] = QK_MXFP4;
+    t.ne[1] = (PTRDIFF_MAX / sizeof(block_mxfp4) / 32) * 32;
+    return !repack_layout(&t, QK_MXFP4, sizeof(block_mxfp4), size_t(t.ne[1]) * sizeof(block_mxfp4), 32,
+                          sizeof(spacemit_kernels::nrow_block_mxfp4<32>), false, rows, blocks);
+}(), "SpaceMiT repack layout requires checked 64-bit arithmetic");
+
 static int repack_q4_0_to_q4_0_16_bl(ggml_tensor *              t,
                                      int                        interleave_block,
                                      const void * GGML_RESTRICT data,
@@ -163,17 +224,14 @@ static int repack_q4_0_to_q4_0_16_bl(ggml_tensor *              t,
     block_q4_0x16 *    dst = (block_q4_0x16 *) t->data;
     const block_q4_0 * src = (const block_q4_0 *) data;
     block_q4_0         dst_tmp[16];
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK4_0;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q4_0));
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK4_0 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK4_0, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       false, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int i = 0; i < nrows_interleaved; i++) {
                 dst_tmp[i] = src[x + i * nblocks];
             }
@@ -198,17 +256,14 @@ static int repack_q4_1_to_q4_1_16_bl(ggml_tensor *              t,
     block_q4_1x16 *    dst = (block_q4_1x16 *) t->data;
     const block_q4_1 * src = (const block_q4_1 *) data;
     block_q4_1         dst_tmp[16];
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK4_1;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q4_1));
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK4_1 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK4_1, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       false, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int i = 0; i < nrows_interleaved; i++) {
                 dst_tmp[i] = src[x + i * nblocks];
             }
@@ -247,15 +302,14 @@ static int repack_q4_k_to_q4_1_16_bl(ggml_tensor *              t,
     block_q4_1x16 *    dst = (block_q4_1x16 *) t->data;
     const block_q4_K * src = (const block_q4_K *) data;
     block_q4_1         dst_tmp[16];
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK_K;
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK_K != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK_K, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst) * 8,
+                       false, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int j = 0; j < 8; j++) {
                 for (int i = 0; i < nrows_interleaved; i++) {
                     uint8_t     sc, m;
@@ -417,17 +471,14 @@ static int repack_q8_0_to_q8_0_16_bl_ref(ggml_tensor *              t,
     block_q8_0x16 *    dst = (block_q8_0x16 *) t->data;
     const block_q8_0 * src = (const block_q8_0 *) data;
     block_q8_0         dst_tmp[16];
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK8_0;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q8_0));
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK8_0 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK8_0, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       false, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int i = 0; i < nrows_interleaved; i++) {
                 dst_tmp[i] = src[x + i * nblocks];
             }
@@ -454,18 +505,15 @@ static int repack_q2_k_to_q2_k_32_bl(ggml_tensor *              t,
 
     auto * dst = (spacemit_kernels::nrow_block_q2_k<32> *) t->data;
 
-    int nrow    = ggml_nrows(t);
-    int nblocks = t->ne[0] / QK_K;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q2_K));
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK_K != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK_K, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       false, nrow, nblocks)) {
         return -1;
     }
 
     uint8_t qs_aux[256] = { 0 };
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int i = 0; i < nrows_interleaved; i++) {
                 const block_q2_K * src_block = &src[(b + i) * nblocks + x];
 
@@ -536,20 +584,17 @@ static int repack_q3_k_to_q3_k_32_bl(ggml_tensor *              t,
 
     auto * dst = (spacemit_kernels::nrow_block_q3_k<32> *) t->data;
 
-    int nrow    = ggml_nrows(t);
-    int nblocks = t->ne[0] / QK_K;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q3_K));
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK_K != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK_K, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       false, nrow, nblocks)) {
         return -1;
     }
 
     uint32_t b_scale_aux[4] = { 0 };
     uint8_t  qs_aux[256]    = { 0 };
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int i = 0; i < nrows_interleaved; i++) {
                 const block_q3_K * src_block = &src[(b + i) * nblocks + x];
 
@@ -636,17 +681,14 @@ static int repack_q4_0_to_q4_0_32_bl_ref(ggml_tensor *              t,
     block_q4_0x32 *    dst = (block_q4_0x32 *) t->data;
     const block_q4_0 * src = (const block_q4_0 *) data;
     block_q4_0         dst_tmp[32];
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK4_0;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q4_0));
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK4_0 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK4_0, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       false, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int i = 0; i < nrows_interleaved; i++) {
                 dst_tmp[i] = src[x + i * nblocks];
             }
@@ -671,17 +713,14 @@ static int repack_q4_0_to_q4_0_256_32_bl_ref(ggml_tensor *              t,
     block_q4_0x32x256 * dst = (block_q4_0x32x256 *) t->data;
     const block_q4_0 *  src = (const block_q4_0 *) data;
     block_q4_0          dst_tmp[32];
-    int                 nrow    = ggml_nrows(t);
-    int                 nblocks = t->ne[0] / QK4_0;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q4_0));
-    GGML_ASSERT(nblocks % 8 == 0);  // for 256-block interleaving
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK4_0 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK4_0, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst) / 8,
+                       false, nrow, nblocks) || nblocks % 8 != 0) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x += 8) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x += 8) {
             for (int j = 0; j < 8; j++) {
                 for (int i = 0; i < nrows_interleaved; i++) {
                     dst_tmp[i] = src[x + j + i * nblocks];
@@ -709,17 +748,14 @@ static int repack_q4_0_to_q4_1_256_32_bl_ref(ggml_tensor *              t,
     block_q4_1x32x256 * dst = (block_q4_1x32x256 *) t->data;
     const block_q4_1 *  src = (const block_q4_1 *) data;
     block_q4_1          dst_tmp[32];
-    int                 nrow    = ggml_nrows(t);
-    int                 nblocks = t->ne[0] / QK4_0;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q4_1));
-    GGML_ASSERT(nblocks % 8 == 0);  // for 256-block interleaving
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK4_0 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK4_0, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst) / 8,
+                       false, nrow, nblocks) || nblocks % 8 != 0) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x += 8) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x += 8) {
             for (int j = 0; j < 8; j++) {
                 for (int i = 0; i < nrows_interleaved; i++) {
                     dst_tmp[i] = src[x + j + i * nblocks];
@@ -775,19 +811,16 @@ static int repack_q4_0_to_q4_0_32_bl(ggml_tensor *              t,
 
     block_q4_0x32 *    dst     = (block_q4_0x32 *) t->data;
     const block_q4_0 * src     = (const block_q4_0 *) data;
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK4_0;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q4_0));
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK4_0 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK4_0, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       false, nrow, nblocks)) {
         return -1;
     }
 
     const ptrdiff_t row_stride = (ptrdiff_t) nblocks * sizeof(block_q4_0);
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             const block_q4_0 * col_src = src + x;
 
             // --- 1) Gather 32 scale values (ggml_half d) with stride load ---
@@ -858,17 +891,14 @@ static int repack_q4_1_to_q4_1_32_bl_ref(ggml_tensor *              t,
     block_q4_1x32 *    dst = (block_q4_1x32 *) t->data;
     const block_q4_1 * src = (const block_q4_1 *) data;
     block_q4_1         dst_tmp[32];
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK4_1;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q4_1));
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK4_1 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK4_1, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       false, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int i = 0; i < nrows_interleaved; i++) {
                 dst_tmp[i] = src[x + i * nblocks];
             }
@@ -895,19 +925,16 @@ static int repack_q4_1_to_q4_1_32_bl(ggml_tensor *              t,
 
     block_q4_1x32 *    dst     = (block_q4_1x32 *) t->data;
     const block_q4_1 * src     = (const block_q4_1 *) data;
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK4_1;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q4_1));
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK4_1 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK4_1, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       false, nrow, nblocks)) {
         return -1;
     }
 
     const ptrdiff_t row_stride = (ptrdiff_t) nblocks * sizeof(block_q4_1);
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             const block_q4_1 * col_src = src + x;
 
             // --- 1) Gather d and m, compute zp = clamp(nearbyint(-m/d), 0, 15) ---
@@ -1008,15 +1035,14 @@ static int repack_q4_k_to_q4_1_32_bl(ggml_tensor *              t,
     block_q4_1x32 *    dst = (block_q4_1x32 *) t->data;
     const block_q4_K * src = (const block_q4_K *) data;
     block_q4_1         dst_tmp[32];
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK_K;
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK_K != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK_K, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst) * 8,
+                       false, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int j = 0; j < 8; j++) {
                 for (int i = 0; i < nrows_interleaved; i++) {
                     uint8_t     sc, m;
@@ -1066,16 +1092,15 @@ static int repack_q6_k_to_q8_0_32_bl_ref(ggml_tensor *              t,
     const block_q6_K * src = (const block_q6_K *) data;
     block_q8_0         dst_tmp[32];
     int8_t             aux8[QK4_1];
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK_K;
-
-    if (t->ne[0] % QK_K != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK_K, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst) * 8,
+                       true, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        int64_t nrow_real = std::min((int64_t) nrow - b, (int64_t) nrows_interleaved);
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        const int nrow_real = int(std::min(nrow - b, size_t(nrows_interleaved)));
+        for (size_t x = 0; x < nblocks; x++) {
             for (int bi = 0; bi < 8; bi++) {
                 int i = 0;
                 for (; i < nrow_real; i++) {
@@ -1146,7 +1171,7 @@ static int repack_q6_k_to_q8_0_32_bl_ref(ggml_tensor *              t,
                 *dst++ = make_block_q8_0x32(dst_tmp, interleave_block);
             }
         }
-        src += nrows_interleaved * nblocks;
+        src += nrow_real * nblocks;
     }
     return 0;
 
@@ -1169,15 +1194,14 @@ static int repack_q6_k_to_q8_0_32_bl(ggml_tensor *              t,
 
     block_q8_0x32 *    dst     = (block_q8_0x32 *) t->data;
     const block_q6_K * src     = (const block_q6_K *) data;
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK_K;
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK_K != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK_K, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst) * 8,
+                       false, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int bi = 0; bi < 8; bi++) {
                 // --- 1) Gather 32 d values with stride load ---
                 // We need to compute reflect_scale per row first, so gather d later.
@@ -1348,18 +1372,15 @@ static int repack_q8_0_to_q8_0_32_bl_ref(ggml_tensor *              t,
     block_q8_0x32 *    dst = (block_q8_0x32 *) t->data;
     const block_q8_0 * src = (const block_q8_0 *) data;
     block_q8_0         dst_tmp[32];
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK8_0;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q8_0));
-
-    if (t->ne[0] % QK8_0 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK8_0, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       true, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        int64_t nrows_real = std::min((int64_t) nrow - b, (int64_t) nrows_interleaved);
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        const int nrows_real = int(std::min(nrow - b, size_t(nrows_interleaved)));
+        for (size_t x = 0; x < nblocks; x++) {
             int i = 0;
             for (; i < nrows_real; i++) {
                 dst_tmp[i] = src[x + i * nblocks];
@@ -1369,7 +1390,7 @@ static int repack_q8_0_to_q8_0_32_bl_ref(ggml_tensor *              t,
             }
             *dst++ = make_block_q8_0x32(dst_tmp, interleave_block);
         }
-        src += nrows_interleaved * nblocks;
+        src += nrows_real * nblocks;
     }
     return 0;
 
@@ -1389,19 +1410,16 @@ static int repack_q8_0_to_q8_0_32_bl(ggml_tensor *              t,
 
     block_q8_0x32 *    dst     = (block_q8_0x32 *) t->data;
     const block_q8_0 * src     = (const block_q8_0 *) data;
-    int                nrow    = ggml_nrows(t);
-    int                nblocks = t->ne[0] / QK8_0;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q8_0));
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK8_0 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK8_0, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       false, nrow, nblocks)) {
         return -1;
     }
 
     const ptrdiff_t row_stride = (ptrdiff_t) nblocks * sizeof(block_q8_0);
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             const block_q8_0 * col_src = src + x;
 
             // --- 1) Gather 32 scale values (ggml_half d) with stride load ---
@@ -1635,17 +1653,14 @@ static int repack_mxfp4_to_mxfp4_32_bl(ggml_tensor *              t,
     spacemit_kernels::nrow_block_mxfp4<32> * dst = (spacemit_kernels::nrow_block_mxfp4<32> *) t->data;
     const block_mxfp4 *                      src = (const block_mxfp4 *) data;
     spacemit_kernels::nrow_block_mxfp4<1>    dst_tmp[32];
-    int                                      nrow    = ggml_nrows(t);
-    int                                      nblocks = t->ne[0] / QK_MXFP4;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_mxfp4));
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK_MXFP4 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK_MXFP4, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       false, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int i = 0; i < nrows_interleaved; i++) {
                 convert_mxfp4_to_5bit(src[x + i * nblocks], dst_tmp[i]);
             }
@@ -1733,17 +1748,14 @@ static int repack_q5_0_to_q5_0_32_bl(ggml_tensor *              t,
     spacemit_kernels::nrow_block_q5_0<32> * dst = (spacemit_kernels::nrow_block_q5_0<32> *) t->data;
     const block_q5_0 *                      src = (const block_q5_0 *) data;
     spacemit_kernels::nrow_block_q5_0<1>    dst_tmp[32];
-    int                                     nrow    = ggml_nrows(t);
-    int                                     nblocks = t->ne[0] / QK5_0;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q5_0));
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK5_0 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK5_0, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       false, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int i = 0; i < nrows_interleaved; i++) {
                 const block_q5_0 & s = src[x + i * nblocks];
 
@@ -1770,17 +1782,14 @@ static int repack_q5_1_to_q5_1_32_bl(ggml_tensor *              t,
     spacemit_kernels::nrow_block_q5_1<32> * dst = (spacemit_kernels::nrow_block_q5_1<32> *) t->data;
     const block_q5_1 *                      src = (const block_q5_1 *) data;
     spacemit_kernels::nrow_block_q5_1<1>    dst_tmp[32];
-    int                                     nrow    = ggml_nrows(t);
-    int                                     nblocks = t->ne[0] / QK5_1;
-
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q5_1));
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK5_1 != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK5_1, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst),
+                       false, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int i = 0; i < nrows_interleaved; i++) {
                 const block_q5_1 & s = src[x + i * nblocks];
 
@@ -1827,15 +1836,14 @@ static int repack_q5_k_to_q5_1_32_bl(ggml_tensor *              t,
     spacemit_kernels::nrow_block_q5_1<32> * dst = (spacemit_kernels::nrow_block_q5_1<32> *) t->data;
     const block_q5_K *                      src = (const block_q5_K *) data;
     spacemit_kernels::nrow_block_q5_1<1>    dst_tmp[32];
-    int                                     nrow    = ggml_nrows(t);
-    int                                     nblocks = t->ne[0] / QK_K;
-
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK_K != 0) {
+    size_t nrow, nblocks;
+    if (!repack_layout(t, QK_K, sizeof(*src), data_size, nrows_interleaved, sizeof(*dst) * 8,
+                       false, nrow, nblocks)) {
         return -1;
     }
 
-    for (int b = 0; b < nrow; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; x++) {
+    for (size_t b = 0; b < nrow; b += nrows_interleaved) {
+        for (size_t x = 0; x < nblocks; x++) {
             for (int j = 0; j < 8; j++) {
                 for (int i = 0; i < nrows_interleaved; i++) {
                     uint8_t     sc, m;
