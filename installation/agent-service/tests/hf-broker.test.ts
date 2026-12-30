@@ -268,3 +268,14 @@ test('signout aborts a still-running authenticated upload', async () => {
   finish.resolve('https://huggingface.co/datasets/tester/trace');
   await assert.rejects(work);
 });
+
+test('the authenticated owner can recover its pending flow after a page reload, other owners cannot', async () => {
+  const f = fixture();
+  const flow = await f.broker.startOAuth('a', false);
+  assert.deepEqual(f.broker.pendingOAuth('a'), { id: flow.id });
+  assert.equal(f.broker.pendingOAuth('b'), null);
+  await f.broker.callback(new URL(flow.authorizationUrl).searchParams.get('state')!, 'code');
+  assert.deepEqual(f.broker.pendingOAuth('a'), { id: flow.id });
+  await f.broker.claimOAuth('a', flow.id);
+  assert.equal(f.broker.pendingOAuth('a'), null);
+});

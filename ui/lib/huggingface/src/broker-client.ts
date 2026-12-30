@@ -16,6 +16,7 @@ export interface HfBrokerTransport {
 	restore(): Promise<HfBrokerStatus>;
 	signInPat(token: string, remember?: boolean): Promise<HfBrokerStatus>;
 	startOAuth(remember?: boolean): Promise<{ id: string; authorizationUrl: string }>;
+	pendingOAuth(): Promise<{ id: string } | null>;
 	claimOAuth(id: string): Promise<{ state: 'pending' | 'complete' | 'failed'; status?: HfBrokerStatus }>;
 	cancelOAuth(id: string): Promise<void>;
 	forget(): Promise<HfBrokerStatus>;
@@ -127,6 +128,7 @@ export class HfBrokerClient implements HfBrokerTransport {
 	async restore() { return safeStatus(await this.#request('/restore', {})); }
 	async signInPat(token: string, remember = false) { return safeStatus(await this.#request('/pat', { token, remember })); }
 	startOAuth(remember = false) { return this.#request<{id: string; authorizationUrl: string}>('/oauth/start', { remember }); }
+	async pendingOAuth() { return (await this.#request<{ flow: { id: string } | null }>('/oauth/pending')).flow; }
 	async claimOAuth(id: string) {
 		const result = await this.#request<{state: 'pending' | 'complete' | 'failed'; status?: HfBrokerStatus}>('/oauth/claim', { id });
 		return { state: result.state, ...(result.status ? { status: safeStatus(result.status) } : {}) };

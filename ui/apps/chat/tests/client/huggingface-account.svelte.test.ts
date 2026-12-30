@@ -48,6 +48,7 @@ function mockHub({ datasets, preupload, register, whoami }: HubMock = {}) {
 		return brokerState;
 	}
 	vi.spyOn(hfBrokerClient, 'status').mockImplementation(async () => brokerState);
+	vi.spyOn(hfBrokerClient, 'pendingOAuth').mockResolvedValue(null);
 	vi.spyOn(hfBrokerClient, 'restore').mockImplementation(async () => brokerState.user ? profile(brokerState.kind ?? 'pat', brokerState.remembered) : brokerState);
 	vi.spyOn(hfBrokerClient, 'signInPat').mockImplementation(async (_token, remember = false) => profile('pat', remember));
 	vi.spyOn(hfBrokerClient, 'startOAuth').mockImplementation(async () => {

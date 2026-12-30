@@ -260,6 +260,7 @@ export function createHfHttpHandler(options: {
       session.touchedAt = Date.now();
       const owner = tab.owner;
       if (pathname === PREFIX + '/mcp') { await mcpRoute(req, res, parsed, owner); return; }
+      if (pathname === PREFIX + '/oauth/pending' && method === 'GET') { json(res, 200, { flow: broker.pendingOAuth(owner) }); return; }
       if (pathname === PREFIX + '/status' && method === 'GET') { json(res, 200, broker.status(owner)); return; }
       if (pathname === PREFIX + '/datasets' && method === 'GET') { json(res, 200, await broker.listDatasets(owner)); return; }
       if (method !== 'POST') { bad(res, 404, 'Not found.'); return; }

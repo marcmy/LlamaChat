@@ -296,6 +296,16 @@ export class HfBroker {
       throw sanitizeError(error);
     }
   }
+  /** Recover only the current authenticated owner's pending flow after a browser navigation.
+   * The broker is authoritative; the frontend need not persist any login-flow identifier.
+   */
+  pendingOAuth(owner: string): { id: string } | null {
+    const session = this.session(owner);
+    for (const flow of this.flows.values()) {
+      if (flow.owner === owner && flow.session === session && flow.generation === session.generation) return { id: flow.id };
+    }
+    return null;
+  }
   async claimOAuth(owner: string, id: string): Promise<{ state: 'pending' | 'complete' | 'failed'; status?: HfAccountStatus }> {
     this.prune();
     const flow = this.flows.get(id);

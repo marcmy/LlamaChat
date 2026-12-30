@@ -92,6 +92,8 @@ test('callback works without Strict cookie but only initiating tab can claim; re
     const b = await f.bootstrap('tab-fixture-b', a.cookie);
     const flow = await f.request('/oauth/start', f.auth(a), { remember: false });
     const state = new URL(flow.data.authorizationUrl).searchParams.get('state');
+    assert.equal((await f.request('/oauth/pending', f.auth(a), undefined, 'GET')).data.flow.id, flow.data.id);
+    assert.equal((await f.request('/oauth/pending', f.auth(b), undefined, 'GET')).data.flow, null);
     const callback = await f.request('/oauth/callback?state=' + encodeURIComponent(state) + '&code=fixture-code', {}, undefined, 'GET');
     assert.equal(callback.status, 200);
     assert.equal(callback.headers.get('referrer-policy'), 'no-referrer');

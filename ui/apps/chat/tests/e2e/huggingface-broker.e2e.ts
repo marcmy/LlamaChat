@@ -83,6 +83,15 @@ test('real COOP popup, per-tab memory, explicit broker remember and late cancel'
 	const popup = await begin(page, false);
 	await popup.waitForURL(brokerOrigin + '/api/v1/hf/oauth/callback');
 	expect(await popup.evaluate(() => window.opener === null)).toBe(true);
+	const pendingId = await page.evaluate(() => window.flow);
+	expect((await page.evaluate(() => window.broker.pendingOAuth()))?.id).toBe(pendingId);
+	expect(await other.evaluate(() => window.broker.pendingOAuth())).toBeNull();
+	expect(await page.evaluate(() => JSON.stringify({ ...sessionStorage }))).not.toContain(pendingId!);
+	await page.reload(); await page.waitForFunction(() => window.ready);
+	const recovered = await page.evaluate(() => window.broker.pendingOAuth());
+	expect(recovered?.id).toBe(pendingId);
+	await page.evaluate(id => { window.flow = id; }, recovered!.id);
+
 	await expect.poll(() => page.evaluate(async () => window.broker.claimOAuth(window.flow!))).toMatchObject({ state: 'complete', status: { user: { name: 'fixture' }, remembered: false } });
 	expect(stored).toBeNull();
 	expect((await other.evaluate(() => window.broker.status())).user).toBeNull();

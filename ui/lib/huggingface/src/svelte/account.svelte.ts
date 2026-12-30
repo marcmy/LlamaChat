@@ -83,7 +83,6 @@ export class HfAccount {
 	#generation = $state(-1);
 	get accountGeneration(): number { return this.#generation; }
 	#flowId: string | null = null;
-	#flowKey: string;
 	brokerAvailable = $state<boolean | null>(null);
 	rememberAvailable = $state(false);
 	remembered = $state(false);
@@ -100,7 +99,6 @@ export class HfAccount {
 		const key = (name: string) => [storagePrefix, name].join(HF_STORAGE_KEY_SEPARATOR);
 
 		this.#datasetKey = key(HF_STORAGE_KEY_DATASET);
-		this.#flowKey = key('huggingFaceBrokerFlow');
 		this.#broker = broker;
 		this.#sharedKey = key(HF_STORAGE_KEY_SHARED_DATASETS);
 		this.#refusedKey = key(HF_STORAGE_KEY_REFUSED_DATASETS);
@@ -109,7 +107,7 @@ export class HfAccount {
 		this.#shared = readDatasetsByAccount(this.#sharedKey);
 		this.#refused = readDatasetsByAccount(this.#refusedKey);
 		// Clear legacy HF account credentials; never promote plaintext to remembered credentials.
-		for (const legacy of [key(HF_STORAGE_KEY_TOKEN), key(HF_STORAGE_KEY_OAUTH)]) {
+		for (const legacy of [key(HF_STORAGE_KEY_TOKEN), key(HF_STORAGE_KEY_OAUTH), key('huggingFaceBrokerFlow')]) {
 			for (const name of [legacy, legacy + '.remembered', legacy + '.session', legacy + '.pending']) {
 				try { localStorage.removeItem(name); } catch {}
 				try { sessionStorage.removeItem(name); } catch {}
@@ -215,19 +213,13 @@ export class HfAccount {
 		this.brokerAvailable = true;
 	}
 
-	#saveFlow(id: string | null): void {
-		this.#flowId = id;
-		try {
-			if (id) sessionStorage.setItem(this.#flowKey, id);
-			else sessionStorage.removeItem(this.#flowKey);
-		} catch {}
-	}
+	#setFlow(id: string | null): void { this.#flowId = id; }
 
 	cancelSignInWithHf(): void {
 		const id = this.#flowId;
 		this.#revision++;
 		this.isLoadingDatasets = false;
-		this.#saveFlow(null);
+		this.#setFlow(null);
 		this.isSigningInWithHf = false;
 		this.isCheckingToken = false;
 		if (id) void this.#broker.cancelOAuth(id).catch(() => {});
@@ -266,8 +258,7 @@ export class HfAccount {
 		const revision = this.#revision;
 		this.isCheckingToken = true;
 		try {
-			let pending: string | null = null;
-			try { pending = sessionStorage.getItem(this.#flowKey); } catch {}
+			const pending = (await this.#broker.pendingOAuth())?.id ?? null;
 			const validPending = pending && /^[A-Za-z0-9_-]{8,128}$/.test(pending);
 			const status = await (validPending ? this.#broker.status() : this.#broker.restore());
 			if (revision !== this.#revision) return;
@@ -320,7 +311,7 @@ export class HfAccount {
 			if (this.#revision === revision) this.oauthError = errorMessage(error);
 		} finally {
 			if (this.#revision === revision && this.#flowId === id) {
-				this.#saveFlow(null);
+				this.#setFlow(null);
 				this.isSigningInWithHf = false;
 			}
 		}
@@ -336,7 +327,7 @@ export class HfAccount {
 			if (revision !== this.#revision) { void this.#broker.cancelOAuth(flow.id).catch(() => {}); return; }
 			const authorization = new URL(flow.authorizationUrl);
 			if (authorization.origin !== 'https://huggingface.co' || authorization.pathname !== '/oauth/authorize') throw new Error('Invalid authorization URL.');
-			this.#saveFlow(flow.id);
+			this.#setFlow(flow.id);
 			if (popup) { popup.location.href = authorization.href; void this.#poll(flow.id, revision); }
 			else if (typeof window !== 'undefined') window.location.assign(authorization.href);
 		} catch (error) {
