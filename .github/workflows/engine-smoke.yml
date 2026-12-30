@@ -9,6 +9,7 @@ on:
       - "CMakeLists.txt"
       - "cmake/**"
       - "common/**"
+      - "examples/convert-llama2c-to-ggml/**"
       - "ggml/**"
       - "include/**"
       - "src/**"
@@ -21,6 +22,7 @@ on:
       - "CMakeLists.txt"
       - "cmake/**"
       - "common/**"
+      - "examples/convert-llama2c-to-ggml/**"
       - "ggml/**"
       - "include/**"
       - "src/**"
@@ -58,11 +60,13 @@ jobs:
             -DGGML_NATIVE=OFF \
             -DGGML_BACKEND_DL=OFF \
             -DLLAMA_BUILD_TESTS=ON \
-            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_EXAMPLES=ON \
             -DLLAMA_BUILD_APP=OFF \
             -DLLAMA_BUILD_UI=OFF \
             -DLLAMA_USE_PREBUILT_UI=OFF
-      - name: Build the three selected test targets
-        run: cmake --build build --parallel 2 --target test-quantize-fns test-rope test-kv-cache
+      - name: Build selected CPU test and converter targets
+        run: cmake --build build --parallel 2 --target test-quantize-fns test-rope test-kv-cache llama-convert-llama2c-to-ggml
       - name: Run synthetic CPU tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-quantize-fns|test-rope|test-kv-cache)$'
+      - name: Run llama2.c checkpoint conversion regression
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-convert-llama2c-checkpoint$'
