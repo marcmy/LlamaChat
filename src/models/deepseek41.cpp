@@ -99,12 +99,22 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
 
         const size_t n_e    = e_layers.size();
         const size_t n_gram = hparams.ple_ngram_size;
-        const size_t n_cols = n_gram >= 2 ? (n_gram - 1)*hparams.ple_heads_per_ngram : 0;
-        if (n_cols == 0 || hparams.ple_head_dim == 0 ||
-                mult.size() != n_e*n_gram || primes.size() != n_e*n_cols || offsets.size() != n_e*n_cols ||
-                mult.size() > LLAMA_MAX_PLE_NGRAM || primes.size() > LLAMA_MAX_PLE_HEADS ||
+        // Bound the factors by the real fixed-array capacities before forming
+        // any product, including on a 32-bit host.
+        if (n_e > n_layer || n_gram < 2 || n_gram > LLAMA_MAX_PLE_NGRAM / n_e ||
+                hparams.ple_heads_per_ngram == 0 ||
+                hparams.ple_heads_per_ngram > LLAMA_MAX_PLE_HEADS / n_e / (n_gram - 1)) {
+            throw std::runtime_error("DeepSeek-V4.1 engram metadata exceeds supported hash geometry");
+        }
+        const size_t n_cols = (n_gram - 1)*hparams.ple_heads_per_ngram;
+        if (mult.size() != n_e*n_gram || primes.size() != n_e*n_cols || offsets.size() != n_e*n_cols ||
                 hparams.engram_pad_id >= engram_token_map.size()) {
             throw std::runtime_error("DeepSeek-V4.1 engram metadata is inconsistent");
+        }
+        // The flattened embedding is the reduction width of the Engram
+        // projection; CPU dot kernels accept a signed int width.
+        if (hparams.ple_head_dim == 0 || uint64_t(hparams.ple_head_dim)*n_cols > INT32_MAX) {
+            throw std::runtime_error("DeepSeek-V4.1 engram projection width exceeds supported signed CPU dimensions");
         }
         for (size_t e = 0; e < n_e; ++e) {
             // module e belongs to the e-th Engram layer
@@ -115,7 +125,7 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
         }
         for (size_t c = 0; c < n_e*n_cols; ++c) {
             // a bucket count of 0 traps in the hash; row ids are int32
-            if (primes[c] < 2 || offsets[c] + primes[c] > (uint64_t) INT32_MAX) {
+            if (primes[c] < 2 || offsets[c] > (uint64_t) INT32_MAX || primes[c] > (uint64_t) INT32_MAX - offsets[c]) {
                 throw std::runtime_error(format("DeepSeek-V4.1 engram head %zu: bucket range out of range", c));
             }
             hparams.ple_head_offsets[c]     = (uint32_t) offsets[c];
@@ -547,7 +557,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_engram(
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = x->ne[2];
 
-    GGML_ASSERT(rows->ne[0] == (int64_t) (hparams.ple_head_dim*hparams.ple_n_heads) && rows->ne[1] == nt);
+    GGML_ASSERT(rows->ne[0] == layer.engram_kv->ne[0] && rows->ne[1] == nt);
 
     ggml_tensor * kv = build_lora_mm(layer.engram_kv, rows);
     cb(kv, "engram_kv", il);
@@ -1009,7 +1019,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         inp41->engram_ids.push_back(ids);
 
         ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
-        rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
+        rows = ggml_reshape_2d(ctx0, rows, model.layers[il].engram_kv->ne[0], n_tokens);
         cb(rows, "engram_rows", il);
         ggml_build_forward_expand(gf, rows);
         engram_rows.push_back(rows);

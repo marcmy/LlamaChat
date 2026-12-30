@@ -12,6 +12,7 @@
 #include "../src/llama-model.h"
 #include "../src/llama-model-loader.h"
 #include "../src/llama-memory-recurrent.h"
+#include "../src/models/models.h"
 #endif
 
 #include <algorithm>
@@ -200,6 +201,7 @@ static void usage(char ** argv) {
 #ifdef LLAMA_TEST_MODEL_METADATA
     LOG("  --qwen-gdn               Validate Qwen GDN metadata and run small CPU inference controls\n");
     LOG("  --indexer-metadata        Validate sparse indexer projection metadata\n");
+    LOG("  --deepseek41-engram-metadata Validate DeepSeek41 Engram geometry\n");
     LOG("  --gemma4-ple-metadata     Validate Gemma4 PLE and shared KV geometry\n");
     LOG("  --kpool-metadata          Validate QSA and GLM k-pool metadata\n");
     LOG("  --dflash2-metadata       Validate DFlash2 selector lattice metadata\n");
@@ -1872,6 +1874,135 @@ static int test_gemma4_ple_metadata(size_t seed, float stdev) {
     return ok ? 0 : 1;
 }
 
+static int test_deepseek41_engram_metadata(size_t seed, float stdev) {
+    constexpr llm_arch arch = LLM_ARCH_DEEPSEEK41;
+    auto params = llama_model_default_params();
+    params.no_alloc = true;
+    auto no_data = [](ggml_tensor *, void *) { GGML_ABORT("metadata test must not allocate tensors"); };
+    auto load_metadata = [&](gguf_context * data) {
+        std::vector<std::string> splits;
+        llama_model_loader loader(data, no_data, nullptr, "", splits, nullptr,
+                params.load_mode, params.check_tensors, params.no_alloc, params.load_mtp, nullptr, nullptr);
+        llama_model_ptr model(llama_model_create(loader, params));
+        model->load_hparams(loader);
+        return model;
+    };
+    auto ordinary = get_gguf_ctx(arch, true);
+    auto normal = load_metadata(ordinary.get());
+    const uint32_t heads = normal->hparams.ple_n_heads;
+    const uint32_t modules = normal->hparams.ple_n_modules;
+    GGML_ASSERT(heads == 4 && modules == 2);
+    bool ok = true;
+    auto reject = [&](const char * name, const std::function<void(kv_writer &)> & edit, bool descriptor = false) {
+        auto data = get_gguf_ctx(arch, true);
+        kv_writer ms(arch, data.get());
+        edit(ms);
+        try {
+            auto accepted = load_metadata(data.get());
+            fprintf(stderr, "DeepSeek41 accepted malformed %s: width=%" PRIu64 ", first bucket=%u, first offset=%u\n",
+                    name, uint64_t(accepted->hparams.ple_head_dim)*accepted->hparams.ple_n_heads,
+                    accepted->hparams.ple_head_vocab_sizes[0], accepted->hparams.ple_head_offsets[0]);
+            if (descriptor) {
+                llama_model_ptr virtual_model(llama_model_init_from_user(data.get(), no_data, nullptr, params));
+                GGML_ASSERT(virtual_model && virtual_model->layers[1].engram_kv);
+                fprintf(stderr, "DeepSeek41 actual noalloc Engram projection width=%" PRId64 "\n",
+                        virtual_model->layers[1].engram_kv->ne[0]);
+            }
+            ok = false;
+        } catch (const std::runtime_error & err) {
+            GGML_ASSERT(std::strstr(err.what(), "engram") != nullptr);
+            llama_model_ptr rejected(llama_model_init_from_user(data.get(), no_data, nullptr, params));
+            GGML_ASSERT(!rejected);
+            printf("DeepSeek41 rejected %s before tensor creation\n", name);
+        }
+    };
+    reject("wrapped flattened width", [&](kv_writer & ms) {
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, UINT32_MAX / heads + 1);
+    }, true);
+    reject("unsupported signed width", [&](kv_writer & ms) {
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, uint32_t(INT32_MAX) / heads + 1);
+    });
+    auto set_ranges = [&](kv_writer & ms, uint64_t offset, uint64_t buckets) {
+        std::vector<uint64_t> offsets(normal->hparams.ple_head_offsets.begin(),
+                normal->hparams.ple_head_offsets.begin() + heads*modules);
+        std::vector<uint64_t> primes(normal->hparams.ple_head_vocab_sizes.begin(),
+                normal->hparams.ple_head_vocab_sizes.begin() + heads*modules);
+        offsets[0] = offset;
+        primes[0] = buckets;
+        ms.add_kv(LLM_KV_PLE_HEAD_OFFSETS, offsets);
+        ms.add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES, primes);
+    };
+    reject("wrapped bucket range", [&](kv_writer & ms) {
+        // Metadata-only: never invoke the hash with the malformed bucket count.
+        const uint64_t buckets = uint64_t(UINT32_MAX) + 1;
+        set_ranges(ms, UINT64_MAX - buckets + 1, buckets);
+    });
+    reject("wrapped offset range", [&](kv_writer & ms) { set_ranges(ms, UINT64_MAX, 2); });
+    reject("zero bucket", [&](kv_writer & ms) { set_ranges(ms, 0, 0); });
+    reject("oversized n-gram", [&](kv_writer & ms) { ms.add_kv(LLM_KV_PLE_NGRAM_SIZE, UINT32_MAX); });
+    reject("oversized head count", [&](kv_writer & ms) { ms.add_kv(LLM_KV_PLE_HEADS_PER_NGRAM, UINT32_MAX); });
+    reject("zero head count", [&](kv_writer & ms) { ms.add_kv(LLM_KV_PLE_HEADS_PER_NGRAM, 0u); });
+    reject("too many modules", [&](kv_writer & ms) {
+        ms.add_kv(LLM_KV_PLE_LAYERS, std::vector<uint32_t>({0, 1, 2, 3, 4, 5, 6}));
+    });
+    auto boundary = get_gguf_ctx(arch, true);
+    kv_writer b(arch, boundary.get());
+    b.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, uint32_t(INT32_MAX) / heads);
+    set_ranges(b, uint64_t(INT32_MAX) - 2, 2);
+    auto accepted = load_metadata(boundary.get());
+    GGML_ASSERT(accepted->hparams.ple_head_dim == uint32_t(INT32_MAX) / heads);
+    GGML_ASSERT(accepted->hparams.ple_head_offsets[0] == uint32_t(INT32_MAX) - 2);
+    GGML_ASSERT(accepted->hparams.ple_head_vocab_sizes[0] == 2);
+    printf("DeepSeek41 valid signed projection and bucket boundary (metadata only)\n");
+    for (bool engram : {true, false}) {
+        auto data = get_gguf_ctx(arch, true);
+        if (!engram) {
+            gguf_remove_key(data.get(), llama_arch_kv_name(arch, LLM_KV_PLE_LAYERS).c_str());
+        }
+        auto [model, ctx] = get_model_and_ctx(data.get(), nullptr, seed, stdev, {});
+        GGML_ASSERT(bool(model->hparams.ple_n_heads) == engram);
+        GGML_ASSERT(bool(model->per_layer_tok_embd) == engram);
+        if (engram) {
+            // Direct valid hash control for both modules and mixed rows.
+            auto * dsv41 = static_cast<llama_model_deepseek41 *>(model.get());
+            llama_token tokens[] = {1, 2, 3};
+            llama_pos pos[] = {0, 1, 2};
+            int8_t type[] = {0, 1, 0};
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens = 3;
+            ubatch.token = tokens;
+            ubatch.pos = pos;
+            ubatch.type = type;
+            const std::vector<llama_token> prev = {-1, -1, -1, 1, 1, 2};
+            uint64_t hash = 1469598103934665603ull;
+            for (uint32_t e = 0; e < modules; ++e) {
+                std::vector<int32_t> ids;
+                dsv41->engram_hash(e, ubatch, prev, ids);
+                GGML_ASSERT(ids.size() == heads*ubatch.n_tokens);
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    const uint32_t h = e*heads + i%heads;
+                    const uint32_t offset = normal->hparams.ple_head_offsets[h];
+                    GGML_ASSERT(ids[i] >= 0 && uint32_t(ids[i]) >= offset &&
+                                uint32_t(ids[i]) - offset < normal->hparams.ple_head_vocab_sizes[h]);
+                    hash = (hash ^ uint32_t(ids[i]))*1099511628211ull;
+                }
+            }
+            printf("DeepSeek41 valid mixed hash control %016" PRIx64 "\n", hash);
+        }
+        const auto logits = get_logits(model.get(), ctx.get(), {1, 2, 3, 4, 5});
+        GGML_ASSERT(!logits.empty());
+        uint64_t hash = 1469598103934665603ull;
+        for (float x : logits) {
+            GGML_ASSERT(std::isfinite(x));
+            uint32_t bits;
+            std::memcpy(&bits, &x, sizeof(bits));
+            hash = (hash ^ bits)*1099511628211ull;
+        }
+        printf("DeepSeek41 Engram control %d %zu %016" PRIx64 "\n", engram, logits.size(), hash);
+    }
+    return ok ? 0 : 1;
+}
+
 #endif
 
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
@@ -3191,6 +3322,7 @@ int main(int argc, char ** argv) {
     bool indexer_metadata = false;
     bool kpool_metadata = false;
     bool gemma4_ple_metadata = false;
+    bool deepseek41_engram_metadata = false;
     bool dflash2_metadata = false;
     bool t5_bucket_metadata = false;
 #endif
@@ -3278,6 +3410,8 @@ int main(int argc, char ** argv) {
             qwen_gdn = true;
         } else if (strcmp(argv[i], "--indexer-metadata") == 0) {
             indexer_metadata = true;
+        } else if (strcmp(argv[i], "--deepseek41-engram-metadata") == 0) {
+            deepseek41_engram_metadata = true;
         } else if (strcmp(argv[i], "--gemma4-ple-metadata") == 0) {
             gemma4_ple_metadata = true;
         } else if (strcmp(argv[i], "--kpool-metadata") == 0) {
@@ -3317,6 +3451,9 @@ int main(int argc, char ** argv) {
         }
         if (indexer_metadata) {
             return test_indexer_metadata(seed, stdev);
+        }
+        if (deepseek41_engram_metadata) {
+            return test_deepseek41_engram_metadata(seed, stdev);
         }
         if (gemma4_ple_metadata) {
             return test_gemma4_ple_metadata(seed, stdev);
