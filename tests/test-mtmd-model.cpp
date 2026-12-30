@@ -5246,6 +5246,31 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+        if (proj == PROJECTOR_TYPE_GRANITE4_VISION) {
+            // The valid two-block projector above exercises the tensor names. Mismatched
+            // metadata must be rejected with a readable diagnostic, not crash in formatting.
+            for (const auto & offsets : {std::vector<int32_t>{-1}, std::vector<int32_t>{-1, 0, 0}}) {
+                w.kv(KEY_PROJ_SPATIAL_OFFSETS, offsets);
+                gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
+                std::string errors;
+                mtmd_log_set([](ggml_log_level level, const char * text, void * user_data) {
+                    if (level == GGML_LOG_LEVEL_ERROR) {
+                        *static_cast<std::string *>(user_data) += text;
+                    }
+                }, &errors);
+                mtmd_context_params params = mtmd_context_params_default();
+                params.use_gpu = false;
+                mtmd::context_ptr invalid(mtmd_init_from_file(fname.c_str(), text_model.get(), params));
+                mtmd_log_set(quiet_log, nullptr);
+
+                const std::string expected = "load_hparams: feature_layers.size() 2 != proj_spatial_offsets.size() "
+                                              + std::to_string(offsets.size());
+                if (invalid || errors.find(expected) == std::string::npos) {
+                    printf("    CPU: expected Granite4 metadata mismatch diagnostic, got: %s\n", errors.c_str());
+                    ok = false;
+                }
+            }
+        }
         if (proj == PROJECTOR_TYPE_MLP) {
             std::filesystem::resize_file(fname, std::filesystem::file_size(fname) - GGUF_DEFAULT_ALIGNMENT);
             mtmd_context_params params = mtmd_context_params_default();
