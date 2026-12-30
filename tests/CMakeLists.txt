@@ -210,6 +210,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         llama_build(test-quantize-stats.cpp)
     endif()
 
+    llama_build_and_test(test-tensor-split.cpp LABEL behavior LINK llama)
+    target_include_directories(test-tensor-split PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
     llama_build(test-gbnf-validator.cpp LINK llama)
 
     # build test-tokenizer-1-bpe target once and add many tests
