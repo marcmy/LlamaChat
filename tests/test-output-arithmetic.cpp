@@ -95,6 +95,7 @@ static void test_output_layout() {
     GGML_ASSERT(!layout.add(SIZE_MAX / sizeof(float) + 1, 1, sizeof(float), count));
     GGML_ASSERT(!layout.add(SIZE_MAX / sizeof(float), 1, sizeof(float), count));
     GGML_ASSERT(layout.bytes == original);
+    GGML_ASSERT(layout.add(0, UINT64_MAX, sizeof(float), count) && count == 0 && layout.bytes == original);
     llama_output_copy_range range = {};
     GGML_ASSERT(llama_output_get_copy_range(2, 2, 3, 12, 24, range));
     GGML_ASSERT(range.offset == 6 && range.bytes == 24);
@@ -103,6 +104,9 @@ static void test_output_layout() {
     GGML_ASSERT(!llama_output_get_copy_range(UINT64_MAX, 2, 3, 12, 24, range));
     GGML_ASSERT(!llama_output_get_copy_range(0, UINT64_MAX, 3, 12, 24, range));
     GGML_ASSERT(!llama_output_get_copy_range(0, 1, 1, SIZE_MAX, 4, range));
+    GGML_ASSERT(llama_output_get_copy_range(4, 0, 3, 12, 0, range));
+    GGML_ASSERT(range.offset == 12 && range.bytes == 0);
+    GGML_ASSERT(!llama_output_get_copy_range(5, 0, 3, 12, 0, range));
     GGML_ASSERT(llama_output_get_pool_range(1, 3, 24, range) && range.offset == 3 && range.bytes == 12);
     GGML_ASSERT(!llama_output_get_pool_range(2, 3, 24, range));
     GGML_ASSERT(!llama_output_get_pool_range(-1, 3, 24, range));
@@ -125,6 +129,18 @@ static void test_output_copy_cpu() {
     llama_output_copy_pool_async(backend.get(), source, pool, 1, 3);
     ggml_backend_synchronize(backend.get());
     GGML_ASSERT(pool.size() == 3 && std::memcmp(pool.data(), values + 3, 3 * sizeof(float)) == 0);
+
+    // A zero-output graph may expose an empty tensor with no allocated data.
+    // A zero-byte transfer at the end of the destination must be a no-op.
+    ggml_tensor empty = {};
+    empty.type = GGML_TYPE_F32;
+    empty.ne[0] = 3;
+    empty.ne[1] = 0;
+    empty.ne[2] = empty.ne[3] = 1;
+    llama_output_copy_async(backend.get(), &empty, destination, 12, 4, 0, 3);
+    for (size_t i = 0; i < 6; ++i) {
+        GGML_ASSERT(destination[i] == 0.0f && destination[i + 6] == values[i]);
+    }
 }
 
 // A backend recorder checks the exact byte count without allocating a giant tensor

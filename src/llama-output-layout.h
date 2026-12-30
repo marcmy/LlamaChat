@@ -58,7 +58,9 @@ inline void llama_output_copy_async(ggml_backend_t backend, const ggml_tensor * 
     llama_output_copy_range range;
     GGML_ASSERT(destination != nullptr);
     GGML_ASSERT(llama_output_get_copy_range(first, rows, width, capacity, ggml_nbytes(tensor), range));
-    ggml_backend_tensor_get_async(backend, tensor, destination + range.offset, 0, range.bytes);
+    if (range.bytes != 0) {
+        ggml_backend_tensor_get_async(backend, tensor, destination + range.offset, 0, range.bytes);
+    }
 }
 
 
