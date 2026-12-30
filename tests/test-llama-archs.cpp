@@ -8,6 +8,11 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#ifdef LLAMA_TEST_QWEN_GDN_METADATA
+#include "../src/llama-model.h"
+#include "../src/llama-model-loader.h"
+#include "../src/llama-memory-recurrent.h"
+#endif
 
 #include <algorithm>
 #include <cinttypes>
@@ -192,6 +197,9 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+#ifdef LLAMA_TEST_QWEN_GDN_METADATA
+    LOG("  --qwen-gdn               Validate Qwen GDN metadata and run small CPU inference controls\n");
+#endif
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -1171,6 +1179,177 @@ static std::vector<float> get_logits(
     }
     return ret;
 }
+
+#ifdef LLAMA_TEST_QWEN_GDN_METADATA
+// Exercise the model loader with metadata only, never allocating the
+// malformed recurrent tensors. Valid controls use real CPU graph execution.
+static int test_qwen_gdn_metadata(size_t seed, float stdev) {
+    struct bad_dims {
+        const char * name;
+        uint32_t state, rank, group, inner, conv;
+    };
+    const bad_dims cases[] = {
+        {"value-width-overflow", 65537, 65536, 1, 65536, 4},
+        {"conv-width-overflow", 1, 2147483648u, 2147483648u, 2147483648u, 2},
+        {"zero-history-channel-overflow", 1, 1431655766u, 1431655766u, 1431655766u, 1},
+        {"kernel-width-overflow", 1, 1, 1, 1, 2147483648u},
+        {"history-width-overflow", 128, 2, 2, 256, 5592407},
+        {"state-width-overflow", 65536, 1, 1, 65536, 4},
+        {"mismatched-value-width", 128, 2, 2, 384, 4},
+        {"nonintegral-head-groups", 128, 3, 2, 384, 4},
+        {"zero-value-heads", 128, 0, 2, 256, 4},
+    };
+    bool ok = true;
+    for (llm_arch arch : {LLM_ARCH_QWEN35, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP}) {
+        auto metadata = get_gguf_ctx(arch, arch != LLM_ARCH_QWEN35);
+        auto params = llama_model_default_params();
+        params.no_alloc = true;
+        auto no_tensor_data = [](ggml_tensor *, void *) { GGML_ABORT("metadata test must not allocate tensors"); };
+        auto load_metadata = [&](gguf_context * data) {
+            std::vector<std::string> splits;
+            llama_model_loader loader(data, no_tensor_data, nullptr, "", splits, nullptr,
+                    params.load_mode, params.check_tensors, params.no_alloc, params.load_mtp, nullptr, nullptr);
+            llama_model_ptr model(llama_model_create(loader, params));
+            model->load_hparams(loader);
+            return model;
+        };
+        {
+            auto model = load_metadata(metadata.get());
+            GGML_ASSERT(model);
+            GGML_ASSERT(model->hparams.n_embd_r() == 2304);
+            GGML_ASSERT(model->hparams.n_embd_s() == 32768);
+        }
+        // A one-tap convolution does not need a history row. This is a
+        // valid metadata layout; replay of a one-tap window is separate.
+        {
+            auto no_history = get_gguf_ctx(arch, arch != LLM_ARCH_QWEN35);
+            kv_writer ms(arch, no_history.get());
+            ms.add_kv(LLM_KV_SSM_CONV_KERNEL, 1u);
+            auto model = load_metadata(no_history.get());
+            GGML_ASSERT(model->hparams.n_embd_r() == 0);
+            GGML_ASSERT(model->hparams.n_embd_s() == 32768);
+        }
+        // The cache row representation accepts its exact uint32_t limit
+        // without allocating that (deliberately impractical) tensor.
+        {
+            auto boundary = get_gguf_ctx(arch, arch != LLM_ARCH_QWEN35);
+            kv_writer ms(arch, boundary.get());
+            ms.add_kv(LLM_KV_SSM_STATE_SIZE, 1u);
+            ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, 1u);
+            ms.add_kv(LLM_KV_SSM_GROUP_COUNT, 1u);
+            ms.add_kv(LLM_KV_SSM_INNER_SIZE, 1u);
+            ms.add_kv(LLM_KV_SSM_CONV_KERNEL, UINT32_MAX / 3 + 1);
+            auto model = load_metadata(boundary.get());
+            GGML_ASSERT(model->hparams.n_embd_r() == UINT32_MAX);
+        }
+        for (uint32_t rank : {2u, 4u}) {
+            kv_writer ms(arch, metadata.get());
+            ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, rank);
+            ms.add_kv(LLM_KV_SSM_INNER_SIZE, rank * 128);
+            auto [model, ctx] = get_model_and_ctx(metadata.get(), nullptr, seed, stdev, {});
+            auto logits = get_logits(model.get(), ctx.get(), {1, 2, 3, 4, 5});
+            GGML_ASSERT(!logits.empty());
+            for (float x : logits) {
+                GGML_ASSERT(std::isfinite(x));
+            }
+            auto report = [&](const char * layout, const std::vector<float> & values) {
+                uint64_t hash = 1469598103934665603ull;
+                for (float x : values) {
+                    GGML_ASSERT(std::isfinite(x));
+                    uint32_t bits;
+                    std::memcpy(&bits, &x, sizeof(bits));
+                    hash = (hash ^ bits) * 1099511628211ull;
+                }
+                printf("Qwen GDN control %s rank=%u %s %zu %016" PRIx64 "\n",
+                        llama_arch_name(arch), rank, layout, values.size(), hash);
+            };
+            report("separate", logits);
+
+            // The synthetic GGUF loader uses separate weights; construct the
+            // exact packed [QKV|Z] weight from these same CPU tensors, then
+            // reserve and execute a fresh graph through the fused path.
+            ctx.reset();
+            ggml_context_ptr packed(ggml_init({model->hparams.n_layer()*ggml_tensor_overhead(), nullptr, true}));
+            GGML_ASSERT(packed);
+            std::vector<ggml_tensor *> sources;
+            for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+                if (!model->hparams.is_recr(il)) {
+                    continue;
+                }
+                auto & layer = model->layers[il];
+                GGML_ASSERT(!layer.wqkv_z && layer.wqkv && layer.wqkv_gate);
+                GGML_ASSERT(ggml_is_contiguous(layer.wqkv) && ggml_is_contiguous(layer.wqkv_gate));
+                GGML_ASSERT(layer.wqkv->type == layer.wqkv_gate->type && layer.wqkv->ne[0] == layer.wqkv_gate->ne[0]);
+                layer.wqkv_z = ggml_new_tensor_2d(packed.get(), layer.wqkv->type, layer.wqkv->ne[0],
+                        layer.wqkv->ne[1] + layer.wqkv_gate->ne[1]);
+                ggml_format_name(layer.wqkv_z, "test_qkvz_%u", il);
+                sources.push_back(layer.wqkv);
+                sources.push_back(layer.wqkv_gate);
+            }
+            ggml_backend_buffer_ptr packed_buffer(ggml_backend_alloc_ctx_tensors_from_buft(packed.get(), ggml_backend_cpu_buffer_type()));
+            GGML_ASSERT(packed_buffer);
+            ggml_backend_buffer_set_usage(packed_buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            size_t source_idx = 0;
+            for (ggml_tensor * dst = ggml_get_first_tensor(packed.get()); dst; dst = ggml_get_next_tensor(packed.get(), dst)) {
+                size_t offset = 0;
+                for (uint32_t part = 0; part < 2; ++part) {
+                    auto * src = sources.at(source_idx++);
+                    std::vector<uint8_t> bytes(ggml_nbytes(src));
+                    ggml_backend_tensor_get(src, bytes.data(), 0, bytes.size());
+                    ggml_backend_tensor_set(dst, bytes.data(), offset, bytes.size());
+                    offset += bytes.size();
+                }
+                GGML_ASSERT(offset == ggml_nbytes(dst));
+            }
+            auto cparams = llama_context_default_params();
+            cparams.n_threads = cparams.n_threads_batch = 4;
+            cparams.n_ubatch = 64;
+            ctx.reset(llama_init_from_model(model.get(), cparams));
+            GGML_ASSERT(ctx);
+            auto fused_logits = get_logits(model.get(), ctx.get(), {1, 2, 3, 4, 5});
+            GGML_ASSERT(nmse(logits, fused_logits) <= 1e-6);
+            report("packed", fused_logits);
+            ctx.reset();
+
+        }
+        for (const auto & d : cases) {
+            auto malformed = get_gguf_ctx(arch, arch != LLM_ARCH_QWEN35);
+            kv_writer ms(arch, malformed.get());
+            ms.add_kv(LLM_KV_SSM_STATE_SIZE, d.state);
+            ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, d.rank);
+            ms.add_kv(LLM_KV_SSM_GROUP_COUNT, d.group);
+            ms.add_kv(LLM_KV_SSM_INNER_SIZE, d.inner);
+            ms.add_kv(LLM_KV_SSM_CONV_KERNEL, d.conv);
+            llama_model_ptr accepted;
+            try {
+                accepted = load_metadata(malformed.get());
+            } catch (const std::runtime_error & err) {
+                const std::string message = err.what();
+                GGML_ASSERT(message.find("Qwen gated delta net") != std::string::npos ||
+                        (arch == LLM_ARCH_QWEN4EXP && d.rank == 0 && message.find("must be greater than zero") != std::string::npos));
+                // The same recoverable metadata exception must be caught by
+                // the public loader, before its tensor creation phase.
+                llama_model_ptr rejected(llama_model_init_from_user(malformed.get(), no_tensor_data, nullptr, params));
+                GGML_ASSERT(!rejected);
+                continue;
+            }
+            fprintf(stderr, "%s accepted malformed %s: cache row widths conv=%u state=%u\n",
+                    llama_arch_name(arch), d.name, accepted->hparams.n_embd_r(), accepted->hparams.n_embd_s());
+            if (std::strcmp(d.name, "value-width-overflow") == 0) {
+                // The old cache constructor allocates only a dummy buffer;
+                // its shape is observable without materializing giant weights.
+                llama_memory_recurrent memory(*accepted, true, GGML_TYPE_F32, GGML_TYPE_F32,
+                        false, 1, 1, 0, false, [](int32_t il) { return il == 0; });
+                fprintf(stderr, "actual noalloc cache state row=%" PRId64 ", required exact row=%" PRIu64 "\n",
+                        memory.s_l[0]->ne[0], uint64_t(d.state)*d.inner);
+            }
+            ok = false;
+        }
+    }
+    return ok ? 0 : 1;
+}
+
+#endif
 
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
 // returns the llama_process() error code
@@ -2318,6 +2497,9 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+#ifdef LLAMA_TEST_QWEN_GDN_METADATA
+    bool qwen_gdn = false;
+#endif
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2397,6 +2579,10 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+#ifdef LLAMA_TEST_QWEN_GDN_METADATA
+        } else if (strcmp(argv[i], "--qwen-gdn") == 0) {
+            qwen_gdn = true;
+#endif
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2415,6 +2601,11 @@ int main(int argc, char ** argv) {
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
         }
+#ifdef LLAMA_TEST_QWEN_GDN_METADATA
+        if (qwen_gdn) {
+            return test_qwen_gdn_metadata(seed, stdev);
+        }
+#endif
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }

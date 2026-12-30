@@ -74,6 +74,10 @@ jobs:
           ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-http-proxy-config|test-model-resolution)$'
       - name: Run llama2.c checkpoint conversion regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-convert-llama2c-checkpoint$'
+      - name: Run Qwen GDN metadata and packed projection regression
+        run: |
+          cmake --build build --parallel 2 --target test-llama-archs
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-qwen-gdn-metadata$'
       - name: Run RWKV graph view arithmetic regression
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-rwkv-graph$'
       - name: Run embedding math gradual-underflow regression
