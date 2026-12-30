@@ -385,7 +385,7 @@ llama_model_minimax_01::graph::graph(const llm_graph_params & params) : llm_grap
             ggml_build_forward_expand(gf,
                                      ggml_cpy(ctx0, kv_new,
                                               ggml_view_1d(ctx0, la_states_all, hparams.n_embd_s() * n_seqs,
-                                                           kv_head * hparams.n_embd_s() * ggml_element_size(la_states_all))));
+                                                           kv_head * la_states_all->nb[1])));
 
             qkv = ggml_cont(ctx0, ggml_permute(ctx0, qkv, 0, 2, 1, 3));
             cb(qkv, "qkv_permuted", il);
