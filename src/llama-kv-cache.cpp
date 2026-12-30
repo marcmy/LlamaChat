@@ -20,36 +20,51 @@
 #include <unistd.h>
 #endif
 
-static bool ggml_is_power_of_2(int n) {
-    return (n & (n - 1)) == 0;
+static size_t checked_kv_mul(size_t a, size_t b) {
+    if (b != 0 && a > std::numeric_limits<size_t>::max()/b) {
+        throw std::overflow_error("KV cache size overflow");
+    }
+    return a*b;
+}
+
+static constexpr int64_t kv_stream_offset(llama_seq_id stream, uint32_t kv_size) {
+    return int64_t(stream)*kv_size;
+}
+
+// The complete transposed backing tensor's byte size is checked at construction.
+static constexpr size_t kv_transposed_v_offset(uint32_t row, uint32_t cell, uint32_t kv_size, size_t element_size) {
+    return (size_t(row)*kv_size + cell)*element_size;
+}
+
+// These address computations must not depend on a large allocation for coverage.
+static_assert(kv_stream_offset(255, uint32_t{1} << 25) == int64_t{255}*(int64_t{1} << 25));
+static_assert(sizeof(size_t) < 8 ||
+        kv_transposed_v_offset(131072, 1, 65536, 2) == uint64_t{2}*((uint64_t{1} << 33) + 1));
+
+static bool ggml_is_power_of_2(int64_t n) {
+    return n > 0 && (n & (n - 1)) == 0;
 }
 
 // orthonormal Walsh-Hadamard rotation matrix
 // note: res^2 == I
 static void ggml_gen_hadamard(ggml_tensor * tensor) {
-    assert(tensor->type == GGML_TYPE_F32);
+    // This helper only fills the preallocated F32 rotation matrix.
+    GGML_ASSERT(tensor->type == GGML_TYPE_F32);
 
-    const int n = tensor->ne[0];
+    const int64_t n = tensor->ne[0];
 
-    assert(ggml_is_power_of_2(n));
-    assert(tensor->ne[1] == n);
-    assert(tensor->ne[2] == 1);
-    assert(tensor->ne[3] == 1);
-
-    std::vector<float> data_f32;
+    GGML_ASSERT(ggml_is_power_of_2(n));
+    GGML_ASSERT(tensor->ne[1] == n);
+    GGML_ASSERT(tensor->ne[2] == 1);
+    GGML_ASSERT(tensor->ne[3] == 1);
 
     float * data = (float *) tensor->data;
 
-    if (tensor->type != GGML_TYPE_F32) {
-        data_f32.resize(n*n);
-        data = data_f32.data();
-    }
+    data[0] = 1.0 / sqrtf(n);
 
-    data[0*n + 0] = 1.0 / sqrtf(n);
-
-    for (int s = 1; s < n; s *= 2) {
-        for (int i = 0; i < s; i++) {
-            for (int j = 0; j < s; j++) {
+    for (int64_t s = 1; s < n; s *= 2) {
+        for (int64_t i = 0; i < s; i++) {
+            for (int64_t j = 0; j < s; j++) {
                 const float val = data[i*n + j];
 
                 data[(i + s)*n + (j    )] =  val;
@@ -57,10 +72,6 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
                 data[(i + s)*n + (j + s)] = -val;
             }
         }
-    }
-
-    if (tensor->type != GGML_TYPE_F32) {
-        ggml_quantize_chunk(tensor->type, data, tensor->data, 0, 1, n*n, nullptr);
     }
 }
 
@@ -108,6 +119,10 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const uint32_t n_layer = hparams.n_layer_all;
+    // K, V and their stream views, for each layer. Use the allocation's
+    // size domain throughout; layer and stream counts are bounded by the model
+    // and context limits.
+    const size_t ctx_size = checked_kv_mul(checked_kv_mul(2*(size_t(1) + n_stream), n_layer), ggml_tensor_overhead());
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -122,7 +137,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ ctx_size,
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -242,7 +257,7 @@ llama_kv_cache::llama_kv_cache(
         if (in_file) {
             if (!ctx_file) {
                 ggml_init_params params = {
-                    /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                    /*.mem_size   =*/ ctx_size,
                     /*.mem_buffer =*/ NULL,
                     /*.no_alloc   =*/ true,
                 };
@@ -259,6 +274,20 @@ llama_kv_cache::llama_kv_cache(
 
         const bool has_k = true;
         const bool has_v = !is_mla;
+
+        // Transposed values are indexed as individual elements, including by
+        // the state I/O methods. Validate the whole backing layout before
+        // ggml computes its strides.
+        if (has_v && v_trans) {
+            if (ggml_blck_size(type_v) != 1) {
+                throw std::runtime_error("quantized V cache requires Flash Attention");
+            }
+            const size_t elements = checked_kv_mul(checked_kv_mul(n_embd_v_gqa, kv_size), n_stream);
+            if (uint64_t(elements) > uint64_t(INT64_MAX)) {
+                throw std::overflow_error("KV cache value index overflow");
+            }
+            checked_kv_mul(elements, ggml_type_size(type_v));
+        }
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
@@ -444,7 +473,7 @@ llama_kv_cache::llama_kv_cache(
     // pre-compute the haramard matrices and keep them in host memory
     if (n_rot_k || n_rot_v) {
         for (int64_t n = 64; n <= std::max(n_embd_head_k_all, n_embd_head_v_all); n *= 2) {
-            attn_rot_hadamard[n] = std::vector<float>(n*n);
+            attn_rot_hadamard[n] = std::vector<float>(checked_kv_mul(size_t(n), size_t(n)));
 
             ggml_init_params params = {
                 /* .mem_size   = */ 1*ggml_tensor_overhead(),
@@ -1739,7 +1768,12 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
     if (!v_trans) {
         v_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
     } else {
-        v_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens*hparams.n_embd_v_gqa_max());
+        const size_t count = checked_kv_mul(n_tokens, hparams.n_embd_v_gqa_max());
+        checked_kv_mul(count, sizeof(int64_t));
+        if (uint64_t(count) > uint64_t(INT64_MAX)) {
+            throw std::overflow_error("KV cache value index overflow");
+        }
+        v_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, int64_t(count));
     }
 
     ggml_set_input(v_idxs);
@@ -1772,7 +1806,7 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     int64_t * data = (int64_t *) dst->data;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-        const int64_t offs = sinfo.strm[s]*get_size();
+        const int64_t offs = kv_stream_offset(sinfo.strm[s], get_size());
 
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
             data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
@@ -1789,7 +1823,7 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
 
     if (!v_trans) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-            const int64_t offs = sinfo.strm[s]*get_size();
+            const int64_t offs = kv_stream_offset(sinfo.strm[s], get_size());
 
             for (uint32_t i = 0; i < sinfo.size(); ++i) {
                 data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
@@ -2138,16 +2172,15 @@ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch 
 
     int32_t * data = (int32_t *) dst->data;
 
-    const int32_t n_kv = dst->ne[0];
+    const int64_t n_kv = dst->ne[0];
 
-    for (int h = 0; h < 1; ++h) {
-        for (int i = 0; i < n_tokens; ++i) {
-            for (int j = 0; j < n_kv; ++j) {
-                // the position when the cells is empty is irrelevant - it will be masked out later in the attention
-                const llama_pos p0 = cells.is_empty(j) ? -1 : cells.pos_get(j);
+    // The graph input is [n_kv, n_tokens], with no per-head dimension.
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        for (int64_t j = 0; j < n_kv; ++j) {
+            // the position when the cells is empty is irrelevant - it will be masked out later in the attention
+            const llama_pos p0 = cells.is_empty(j) ? -1 : cells.pos_get(j);
 
-                data[h*(n_kv*n_tokens) + i*n_kv + j] = llama_relative_position_bucket(p0, ubatch->pos[i], hparams.n_rel_attn_bkts, false);
-            }
+            data[i*n_kv + j] = llama_relative_position_bucket(p0, ubatch->pos[i], hparams.n_rel_attn_bkts, false);
         }
     }
 }
@@ -2156,6 +2189,7 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
         const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const {
     GGML_ASSERT(n_stream == 1 && "TODO: support multiple streams");
     GGML_ASSERT(pool_idxs->ne[0] == kpool && tail_idxs->ne[0] == kpool);
+    GGML_ASSERT(kpool > 0 && kpool <= INT32_MAX && n_kv <= INT32_MAX);
     GGML_ASSERT(pool_mask->type == GGML_TYPE_F16);
     GGML_ASSERT(sinfo.idxs.size() == 1 && sinfo.idxs[0].size() == ubatch->n_tokens);
 
@@ -2205,7 +2239,7 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
             rnk[ord[r]] = (int32_t) r;
         }
 
-        for (int32_t g = 0; (size_t) (g + 1)*kpool <= ord.size(); ++g) {
+        for (size_t g = 0; g < ord.size()/kpool; ++g) {
             const auto beg = ord.begin() + g*kpool;
             const auto end = beg + kpool;
             int32_t k = (int32_t) first.size();
@@ -2261,7 +2295,7 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
 
         // the token's own pool, up to the token itself, the token's cell again for the members it does not have yet
         for (int32_t m = 0; m < (int32_t) kpool; ++m) {
-            const int32_t rm = group*(int32_t) kpool + m;
+            const int64_t rm = int64_t(group)*kpool + m;
             tail_idxs_data[i*kpool + m] = rm <= r ? order[s][rm] : (int32_t) sinfo.idxs[0][i];
         }
     }
@@ -2294,8 +2328,12 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
+    const size_t count = checked_kv_mul(n_tokens, n);
+    if (n > INT32_MAX || count > res.max_size()) {
+        throw std::overflow_error("KV cache token history size overflow");
+    }
     res.clear();
-    res.resize(n_tokens*n, LLAMA_TOKEN_NULL);
+    res.resize(count, LLAMA_TOKEN_NULL);
 
     if (n == 0) {
         return;
@@ -2345,7 +2383,7 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
                 continue;
             }
 
-            res[i*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
+            res[size_t(i)*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
         }
     }
 }
@@ -2806,7 +2844,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
                 // Read each range of cells of v_size_el length and write out
                 for (const auto & range : cr.data) {
                     const size_t range_size = range.second - range.first;
-                    const size_t src_offset = (range.first + j * kv_size) * v_size_el;
+                    const size_t src_offset = kv_transposed_v_offset(j, range.first, kv_size, v_size_el);
                     const size_t buf_size = range_size * v_size_el;
                     io.write_tensor(v, src_offset, buf_size);
                 }
@@ -3153,7 +3191,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
             for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
                 for (const auto & r : runs) {
-                    const size_t dst_offset = ((size_t) r.from + j * cells.size()) * v_size_el;
+                    const size_t dst_offset = kv_transposed_v_offset(j, r.from, cells.size(), v_size_el);
                     io.read_tensor(v, dst_offset, (size_t) (r.to - r.from) * v_size_el);
                 }
             }
@@ -3256,12 +3294,12 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
                 const uint32_t h = sinfo.head();
 
                 for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                    ggml_backend_tensor_memset(v, 0, (h + j * cells.size()) * v_size_el, cell_count * v_size_el);
+                    ggml_backend_tensor_memset(v, 0, kv_transposed_v_offset(j, h, cells.size(), v_size_el), cell_count * v_size_el);
                 }
             } else {
                 for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
                     for (uint32_t i = 0; i < cell_count; ++i) {
-                        ggml_backend_tensor_memset(v, 0, (sinfo.idxs[0][i] + j * cells.size()) * v_size_el, v_size_el);
+                        ggml_backend_tensor_memset(v, 0, kv_transposed_v_offset(j, sinfo.idxs[0][i], cells.size(), v_size_el), v_size_el);
                     }
                 }
             }
