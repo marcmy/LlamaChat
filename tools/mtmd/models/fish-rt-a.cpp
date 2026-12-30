@@ -63,7 +63,7 @@ ggml_cgraph * mtmd_graph_fish_rt_a::build() {
         // the cached window goes in front, the tail is kept for the next call
         const std::string k_name = "k_" + std::to_string(il);
         const std::string v_name = "v_" + std::to_string(il);
-        const int64_t n_embd_kv = d_head * n_head_kv;
+        const int64_t n_embd_kv = layer.k_w->ne[1]; // validated against the head geometry by the loader
         ggml_tensor * K = ggml_concat(ctx0, state_in.at(k_name), ggml_reshape_2d(ctx0, Kcur, n_embd_kv, n_pos), 1);
         ggml_tensor * V = ggml_concat(ctx0, state_in.at(v_name), Vcur, 1);
         state_out.push_back({k_name, ggml_cont(ctx0, ggml_view_2d(ctx0, K, n_embd_kv, prefix, K->nb[1], (size_t) n_pos * K->nb[1]))});
