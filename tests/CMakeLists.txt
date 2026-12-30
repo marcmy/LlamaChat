@@ -253,6 +253,8 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
             ARGS --qwen-gdn -s 1)
         llama_test(test-llama-archs NAME test-indexer-metadata LABEL "main behavior backend"
             ARGS --indexer-metadata -s 1)
+        llama_test(test-llama-archs NAME test-rwkv-shift-views LABEL "main behavior backend"
+            ARGS --rwkv-shift-views -s 1)
         llama_test(test-llama-archs NAME test-deepseek41-engram-metadata LABEL "main behavior backend"
             ARGS --deepseek41-engram-metadata -s 1)
         llama_test(test-llama-archs NAME test-deepseek41-engram-inference LABEL "main behavior backend"

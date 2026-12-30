@@ -152,7 +152,7 @@ llama_model_arwkv7::graph::graph(const llm_graph_params & params) : llm_build_rw
 
         cur = build_rwkv7_time_mix(rs_inp, att_norm, x_prev, v_first, ubatch, il);
 
-        token_shift = ggml_view_3d(ctx0, att_norm, n_embd, 1, n_seqs, att_norm->nb[1], att_norm->nb[2], (n_seq_tokens-1)*n_embd*ggml_element_size(att_norm));
+        token_shift = build_rwkv_token_shift_last(att_norm);
         ggml_build_forward_expand(gf, build_rwkv_token_shift_store(token_shift, ubatch, il));
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);

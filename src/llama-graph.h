@@ -1574,6 +1574,9 @@ struct llm_graph_context {
         const llama_ubatch & ubatch,
                        int   il) const;
 
+    // Last token of each sequence, preserving the normalized tensor's strides.
+    ggml_tensor * build_rwkv_token_shift_last(ggml_tensor * norm) const;
+
     ggml_tensor * build_rwkv_token_shift_store(
              ggml_tensor * token_shift,
       const llama_ubatch & ubatch,

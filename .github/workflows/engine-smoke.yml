@@ -87,7 +87,7 @@ jobs:
           cmake --build build --parallel 2 --target llama-imatrix test-llama-archs
           ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^test-imatrix-chunk-range$'
       - name: Run recurrent and QSA graph view arithmetic and inference regressions
-        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-rwkv-graph|test-qsa-pool-layout|test-recurrent-store-inference|test-recurrent-rollback-inference)$'
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 -R '^(test-rwkv-graph|test-rwkv-shift-views|test-qsa-pool-layout|test-recurrent-store-inference|test-recurrent-rollback-inference)$'
       - name: Run embedding math gradual-underflow regression
         shell: bash
         run: |
