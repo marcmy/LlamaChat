@@ -8,7 +8,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
-#ifdef LLAMA_TEST_QWEN_GDN_METADATA
+#ifdef LLAMA_TEST_MODEL_METADATA
 #include "../src/llama-model.h"
 #include "../src/llama-model-loader.h"
 #include "../src/llama-memory-recurrent.h"
@@ -197,8 +197,9 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
-#ifdef LLAMA_TEST_QWEN_GDN_METADATA
+#ifdef LLAMA_TEST_MODEL_METADATA
     LOG("  --qwen-gdn               Validate Qwen GDN metadata and run small CPU inference controls\n");
+    LOG("  --dflash2-metadata       Validate DFlash2 selector lattice metadata\n");
 #endif
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
@@ -1180,7 +1181,7 @@ static std::vector<float> get_logits(
     return ret;
 }
 
-#ifdef LLAMA_TEST_QWEN_GDN_METADATA
+#ifdef LLAMA_TEST_MODEL_METADATA
 // Exercise the model loader with metadata only, never allocating the
 // malformed recurrent tensors. Valid controls use real CPU graph execution.
 static int test_qwen_gdn_metadata(size_t seed, float stdev) {
@@ -2483,6 +2484,78 @@ static bool add_rpc_devices(const std::string & endpoints) {
     return true;
 }
 
+#ifdef LLAMA_TEST_MODEL_METADATA
+static int test_dflash2_metadata() {
+    const auto arch = LLM_ARCH_DFLASH;
+    struct test_case {
+        uint32_t top_k;
+        bool selector;
+        bool valid;
+    };
+    const test_case cases[] = {
+        {1, true, true},
+        {15, true, true}, // 15 * 16 <= 256 hidden elements
+        {16, true, false},
+        {65536, true, false},
+        {UINT32_MAX, true, false},
+        {0, false, true}, // the original DFlash variant has no selector lattice
+    };
+    bool ok = true;
+    for (const auto & c : cases) {
+        auto common = get_gguf_ctx(arch, false);
+        gguf_context_ptr data(gguf_init_empty());
+        gguf_set_kv(data.get(), common.get());
+        kv_writer ms(arch, data.get());
+        gguf_remove_key(data.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_KV_LORA_RANK).c_str());
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, 0u);
+        ms.add_kv(LLM_KV_TARGET_LAYERS, std::vector<int32_t>{0});
+        ms.add_kv(LLM_KV_DFLASH_BLOCK_SIZE, 4u);
+        ms.add_kv(LLM_KV_DFLASH_CONV_KERNEL_SIZE, 3u);
+        ms.add_kv(LLM_KV_DFLASH_CONV_GROUP_SIZE, 16u);
+        ms.add_kv(LLM_KV_DFLASH_SELECTOR_RANK, 8u);
+        ms.add_kv(LLM_KV_DFLASH_SELECTOR_TOP_K, c.top_k);
+
+        // A real, tiny tensor descriptor distinguishes the DFlash2 variant.
+        // Only the metadata loader is exercised; no model tensors are allocated.
+        ggml_context_ptr tensor_ctx(ggml_init({ggml_tensor_overhead() + 256 * 8 * sizeof(float) + 64, nullptr, false}));
+        if (c.selector) {
+            auto * marker = ggml_new_tensor_2d(tensor_ctx.get(), GGML_TYPE_F32, 256, 8);
+            ggml_set_name(marker, "selector_hidden.weight");
+            std::memset(marker->data, 0, ggml_nbytes(marker));
+            gguf_add_tensor(data.get(), marker);
+        }
+
+        const auto close_file = [](FILE * f) { fclose(f); };
+        std::unique_ptr<FILE, decltype(close_file)> file(tmpfile(), close_file);
+        GGML_ASSERT(file && gguf_write_to_file_ptr(data.get(), file.get(), false));
+        std::rewind(file.get());
+        auto params = llama_model_default_params();
+        params.no_alloc = true;
+        params.load_mode = LLAMA_LOAD_MODE_NONE;
+        std::vector<std::string> splits;
+        bool accepted = false;
+        try {
+            llama_model_loader loader(nullptr, nullptr, nullptr, "", splits, file.get(),
+                    params.load_mode, params.check_tensors, params.no_alloc, params.load_mtp, nullptr, nullptr);
+            llama_model_ptr model(llama_model_create(loader, params));
+            model->load_hparams(loader);
+            accepted = true;
+            GGML_ASSERT(model->hparams.dflash_selector_top_k == c.top_k);
+        } catch (const std::runtime_error & err) {
+            if (std::string(err.what()).find("DFlash2 hidden size is too small for the selector lattice") == std::string::npos) {
+                fprintf(stderr, "unexpected metadata error: %s\n", err.what());
+                return 1;
+            }
+        }
+        const bool pass = accepted == c.valid;
+        printf("DFlash2 selector metadata top_k=%" PRIu32 " selector=%d accepted=%d expected=%d %s\n",
+                c.top_k, c.selector, accepted, c.valid, pass ? "OK" : "FAIL");
+        ok &= pass;
+    }
+    return ok ? 0 : 1;
+}
+#endif
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2497,8 +2570,9 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
-#ifdef LLAMA_TEST_QWEN_GDN_METADATA
+#ifdef LLAMA_TEST_MODEL_METADATA
     bool qwen_gdn = false;
+    bool dflash2_metadata = false;
 #endif
 
     int verbosity = LOG_LEVEL_ERROR;
@@ -2579,9 +2653,11 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
-#ifdef LLAMA_TEST_QWEN_GDN_METADATA
+#ifdef LLAMA_TEST_MODEL_METADATA
         } else if (strcmp(argv[i], "--qwen-gdn") == 0) {
             qwen_gdn = true;
+        } else if (strcmp(argv[i], "--dflash2-metadata") == 0) {
+            dflash2_metadata = true;
 #endif
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
@@ -2601,7 +2677,10 @@ int main(int argc, char ** argv) {
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
         }
-#ifdef LLAMA_TEST_QWEN_GDN_METADATA
+#ifdef LLAMA_TEST_MODEL_METADATA
+        if (dflash2_metadata) {
+            return test_dflash2_metadata();
+        }
         if (qwen_gdn) {
             return test_qwen_gdn_metadata(seed, stdev);
         }
