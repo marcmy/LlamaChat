@@ -139,7 +139,7 @@
 		"remark-html": "16.0.1",
 		"remark-math": "6.0.0",
 		"remark-rehype": "11.1.2",
-		"sass": "2.3.0",
+		"sass": "1.109.0",
 		"storybook": "11.1.0",
 		"svelte": "5.63.0",
 		"svelte-check": "4.8.2",
