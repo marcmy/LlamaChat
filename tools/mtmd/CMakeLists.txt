@@ -128,6 +128,17 @@ set_target_properties(mtmd PROPERTIES
 set_source_files_properties(${MTMD_CORE_SOURCES}
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
+# Audio spectrum validation relies on the compiler honoring NaN and infinity.
+# Preserve the other optimization flags, including any fast-math options used
+# by the Snapdragon toolchains, but disable the finite-only assumption here.
+if (CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang|IntelLLVM)$")
+    if (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        set_property(SOURCE mtmd-audio.cpp APPEND PROPERTY COMPILE_OPTIONS /clang:-fno-finite-math-only)
+    else()
+        set_property(SOURCE mtmd-audio.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-finite-math-only)
+    endif()
+endif()
+
 target_link_libraries     (mtmd PUBLIC ggml llama)
 target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::wuffs vendor::sheredom)
 target_include_directories(mtmd PUBLIC  .)

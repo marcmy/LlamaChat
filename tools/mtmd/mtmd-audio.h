@@ -62,7 +62,8 @@ void mtmd_audio_fft(const mtmd_audio_cache & cache, const float * in, int N, flo
 void mtmd_audio_ifft(const mtmd_audio_cache & cache, const float * in, int N, float * out);
 
 // compute one log10-mel frame from n_fft windowed samples, cache must be initialized for n_fft
-void mtmd_audio_log_mel_frame(const mtmd_audio_cache & cache, const float * samples, int n_fft, int n_mel, float * out);
+// returns false for a non-finite spectrum; out is not written in that case
+bool mtmd_audio_log_mel_frame(const mtmd_audio_cache & cache, const float * samples, int n_fft, int n_mel, float * out);
 
 struct mtmd_audio_mel_config {
     int64_t n_mel            = 0;
