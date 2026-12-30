@@ -49,6 +49,13 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         }
     } else if (has_selector) {
         variant = VARIANT_DFLASH2;
+        // Validate before tensor creation. The selector packs top_k candidate
+        // IDs and top_k squared transition scores into one hidden row.
+        // Both inputs are uint32_t; the full product (including +1) fits in uint64_t.
+        const uint64_t top_k = hparams.dflash_selector_top_k;
+        if (top_k * (top_k + 1) > hparams.n_embd) {
+            throw std::runtime_error("DFlash2 hidden size is too small for the selector lattice");
+        }
         ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post, false);
     } else if (has_lilicorr) {
         variant = VARIANT_LILICORR;
