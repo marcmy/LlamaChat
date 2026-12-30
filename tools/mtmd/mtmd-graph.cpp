@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -15,15 +16,48 @@
 // mtmd_graph
 //
 
+// Shape arithmetic for the graph's existing int64 tensor and size_t byte ABI.
+static int64_t checked_graph_product(int64_t a, int64_t b) {
+    if (a < 0 || b < 0 || (b != 0 && a > std::numeric_limits<int64_t>::max() / b)) {
+        throw std::runtime_error("MTMD graph dimension product is out of range");
+    }
+    return a * b;
+}
+
+static size_t checked_graph_row_size(ggml_type type, int64_t n) {
+    const int64_t block = ggml_blck_size(type);
+    const size_t type_size = ggml_type_size(type);
+    if (n <= 0 || uint64_t(n) > SIZE_MAX || n % block != 0 ||
+            uint64_t(n / block) > SIZE_MAX / type_size) {
+        throw std::runtime_error("MTMD graph tensor storage is out of range");
+    }
+    return ggml_row_size(type, n);
+}
+
+static int checked_patch_dimension(int dim, int patch) {
+    if (dim < 0 || patch <= 0) {
+        throw std::runtime_error("MTMD graph patch geometry is invalid");
+    }
+    return dim / patch;
+}
+
+static int checked_patch_count(int width, int height) {
+    const int64_t n = checked_graph_product(width, height);
+    if (n > std::numeric_limits<int>::max()) {
+        throw std::runtime_error("MTMD graph patch count is out of range");
+    }
+    return static_cast<int>(n);
+}
+
 mtmd_graph::mtmd_graph(mtmd_subcontext * ctx, const mtmd_image_f32 & img) :
         model(ctx->model),
         hparams(model.hparams),
         proj_type(ctx->model.proj_type),
         img(img),
         patch_size(hparams.patch_size),
-        n_patches_x(img.nx() / patch_size),
-        n_patches_y(img.ny() / patch_size),
-        n_patches(n_patches_x * n_patches_y),
+        n_patches_x(checked_patch_dimension(img.nx(), patch_size)),
+        n_patches_y(checked_patch_dimension(img.ny(), patch_size)),
+        n_patches(checked_patch_count(n_patches_x, n_patches_y)),
         n_embd(hparams.n_embd),
         n_head(hparams.n_head),
         n_head_kv(hparams.n_head_kv),
@@ -81,8 +115,8 @@ void mtmd_graph::cb(ggml_tensor * cur, const char * name, int il) const {
 // siglip2 naflex
 ggml_tensor * mtmd_graph::resize_position_embeddings(uint32_t interpolation_mode) {
     ggml_tensor * pos_embd = model.position_embeddings;
-    const int height       = img.ny() / patch_size;
-    const int width        = img.nx() / patch_size;
+    const int height       = n_patches_y;
+    const int width        = n_patches_x;
     const uint32_t mode    = interpolation_mode;
     const int n_per_side   = (int)std::sqrt(pos_embd->ne[1]);
 
@@ -96,7 +130,7 @@ ggml_tensor * mtmd_graph::resize_position_embeddings(uint32_t interpolation_mode
     pos_embd = ggml_permute(ctx0, pos_embd, 2, 0, 1, 3);                         // -> (n_per_side, n_per_side, n_embd)
     pos_embd = ggml_interpolate(ctx0, pos_embd, width, height, n_embd, 1, mode); // -> (width, height, n_embd)
     pos_embd = ggml_permute(ctx0, pos_embd, 1, 2, 0, 3);                         // -> (n_embd, width, height)
-    pos_embd = ggml_cont_2d(ctx0, pos_embd, n_embd, width * height);             // -> (n_embd, width * height)
+    pos_embd = ggml_cont_2d(ctx0, pos_embd, n_embd, n_patches);                  // -> (n_embd, width * height)
 
     return pos_embd;
 }
@@ -158,24 +192,37 @@ ggml_tensor * mtmd_graph::build_vit(
                     cur = ggml_add(ctx0, cur, layer.qkv_b);
                 }
 
-                // Q/K/V as [d_head, n_head, n_pos, B], the batch stride is cur->nb[1]*n_pos.
+                // Fused Q/K/V use three equally sized [d_head, n_head, n_pos, B]
+                // views. Check their full width against the actual matmul result.
+                // The separate-projection path below handles grouped KV heads.
+                const int64_t head_width = checked_graph_product(n_head, d_head);
+                if (head_width <= 0 || head_width > cur->ne[0] / 3) {
+                    throw std::runtime_error("MTMD fused QKV dimensions exceed tensor width");
+                }
+                const size_t head_bytes = checked_graph_row_size(cur->type, d_head);
+                const size_t projection_bytes = checked_graph_row_size(cur->type, head_width);
+                if (projection_bytes > cur->nb[1] / 3 || n_pos <= 0 ||
+                        uint64_t(n_pos) > SIZE_MAX / cur->nb[1]) {
+                    throw std::runtime_error("MTMD fused QKV tensor strides are out of range");
+                }
+                const size_t batch_stride = cur->nb[1] * size_t(n_pos);
                 Qcur = ggml_view_4d(ctx0, cur, d_head, n_head, n_pos, B,
-                /* nb1    */ ggml_row_size(cur->type, d_head),
+                /* nb1    */ head_bytes,
                 /* nb2    */ cur->nb[1],
-                /* nb3    */ cur->nb[1] * n_pos,
+                /* nb3    */ batch_stride,
                 /* offset */ 0);
 
                 Kcur = ggml_view_4d(ctx0, cur, d_head, n_head, n_pos, B,
-                /* nb1    */ ggml_row_size(cur->type, d_head),
+                /* nb1    */ head_bytes,
                 /* nb2    */ cur->nb[1],
-                /* nb3    */ cur->nb[1] * n_pos,
-                /* offset */ ggml_row_size(cur->type, n_head * d_head));
+                /* nb3    */ batch_stride,
+                /* offset */ projection_bytes);
 
                 Vcur = ggml_view_4d(ctx0, cur, d_head, n_head, n_pos, B,
-                /* nb1    */ ggml_row_size(cur->type, d_head),
+                /* nb1    */ head_bytes,
                 /* nb2    */ cur->nb[1],
-                /* nb3    */ cur->nb[1] * n_pos,
-                /* offset */ ggml_row_size(cur->type, 2 * n_head * d_head));
+                /* nb3    */ batch_stride,
+                /* offset */ 2 * projection_bytes);
 
                 if (layer.q_norm) {
                     GGML_ASSERT(layer.q_norm->ne[0] == Qcur->ne[0]);
@@ -360,13 +407,19 @@ ggml_tensor * mtmd_graph::build_inp_raw(int channels) {
 
 // qwen-vl style temporal merge: Conv3D(kt=2) split into 2 Conv2D
 ggml_tensor * mtmd_graph::build_inp_temporal_merge() {
+    const int64_t align = 2 * int64_t(patch_size);
+    if (img.nx() <= 0 || img.ny() <= 0 || img.nx() % align != 0 || img.ny() % align != 0 ||
+            (n_batch != 1 && n_batch != 2)) {
+        throw std::runtime_error("MTMD temporal merge geometry is invalid");
+    }
+    const int64_t plane = checked_graph_product(img.nx(), img.ny());
+    const int64_t elements = checked_graph_product(plane, 3 * n_batch);
+    checked_graph_row_size(GGML_TYPE_F32, elements);
     ggml_tensor * inp_raw = build_inp_raw();
 
-    GGML_ASSERT(img.nx() % (patch_size * 2) == 0);
-    GGML_ASSERT(img.ny() % (patch_size * 2) == 0);
-
-    const size_t nb1 = ggml_row_size(inp_raw->type, img.nx());
-    const size_t nb2 = ggml_row_size(inp_raw->type, img.nx() * img.ny());
+    // build_inp_raw creates a contiguous [width, height, 3, batch] F32 tensor.
+    const size_t nb1 = inp_raw->nb[1];
+    const size_t nb2 = inp_raw->nb[2];
 
     if (n_batch == 1) {
         // still image input
@@ -379,7 +432,7 @@ ggml_tensor * mtmd_graph::build_inp_temporal_merge() {
                                     img.nx(), img.ny(), 3, nb1, nb2, 0);
         ggml_tensor * inp_1 = ggml_view_3d(ctx0, inp_raw,
                                     img.nx(), img.ny(), 3, nb1, nb2,
-                                    nb2 * 3); // move to the second frame
+                                    inp_raw->nb[3]); // move to the second frame
         return ggml_add(ctx0,
             ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_0, patch_size, patch_size, 0, 0, 1, 1),
             ggml_conv_2d(ctx0, model.patch_embeddings_1, inp_1, patch_size, patch_size, 0, 0, 1, 1));
@@ -684,22 +737,30 @@ ggml_tensor * mtmd_graph::build_stack(ggml_tensor * cur, int32_t stack_factor, i
         return cur;
     }
 
-    int64_t total_elements = ggml_nelements(cur);
-    int64_t stride = n_embed * stack_factor;
+    const int64_t total_elements = ggml_nelements(cur);
+    const int64_t stride = checked_graph_product(n_embed, stack_factor);
+    if (stride <= 0 || total_elements <= 0) {
+        throw std::runtime_error("MTMD audio stack geometry is invalid");
+    }
 
-    // Calculate padded length
-    int64_t padded_len = GGML_PAD(total_elements, stride);
-    int64_t pad = padded_len - total_elements;
+    // The stack factor is not necessarily a power of two (e.g. MERaLiON).
+    // Round to whole groups, and check ggml_pad's int argument before narrowing.
+    const int64_t pad = (stride - total_elements % stride) % stride;
+    if (pad > std::numeric_limits<int>::max() || total_elements > std::numeric_limits<int64_t>::max() - pad) {
+        throw std::runtime_error("MTMD audio stack padding is out of range");
+    }
+    const int64_t padded_len = total_elements + pad;
+    const size_t row_bytes = checked_graph_row_size(cur->type, stride);
+    checked_graph_row_size(cur->type, padded_len);
 
     if (pad > 0) {
         // Pad the tensor to make it divisible by stride
         cur = ggml_view_1d(ctx0, cur, total_elements, 0);
-        cur = ggml_pad(ctx0, cur, pad, 0, 0, 0);
+        cur = ggml_pad(ctx0, cur, static_cast<int>(pad), 0, 0, 0);
     }
 
     // Reshape to [stride, padded_len / stride]
-    cur = ggml_view_2d(ctx0, cur, stride, padded_len / stride,
-                        ggml_row_size(cur->type, stride), 0);
+    cur = ggml_view_2d(ctx0, cur, stride, padded_len / stride, row_bytes, 0);
     return cur;
 }
 
@@ -716,15 +777,23 @@ ggml_tensor * mtmd_graph::build_suffix(ggml_tensor * cur) {
 }
 
 ggml_tensor * mtmd_graph::build_patch_merge_permute(ggml_tensor * cur, int scale_factor) {
-    GGML_ASSERT(scale_factor > 1);
+    const int64_t n_embd = cur->ne[0];
+    int64_t width  = n_patches_x;
+    int64_t height = n_patches_y;
+    if (scale_factor <= 1 || n_embd <= 0 || width <= 0 || height <= 0 ||
+            checked_graph_product(n_embd, n_patches) != ggml_nelements(cur)) {
+        throw std::runtime_error("MTMD patch merge geometry is invalid");
+    }
 
-    const int n_embd = cur->ne[0];
-    int width  = img.nx() / patch_size;
-    int height = img.ny() / patch_size;
-
-    // pad width and height to factor
-    const int64_t pad_width  = MTMD_ALIGN(width,  scale_factor) - width;
-    const int64_t pad_height = MTMD_ALIGN(height, scale_factor) - height;
+    // The padding is strictly smaller than scale_factor and so fits ggml_pad's
+    // int ABI. Keep the padded dimensions and embedding products wide.
+    const int pad_width  = static_cast<int>((scale_factor - width % scale_factor) % scale_factor);
+    const int pad_height = static_cast<int>((scale_factor - height % scale_factor) % scale_factor);
+    const int64_t merged_h = checked_graph_product(n_embd, scale_factor);
+    const int64_t merged_hw = checked_graph_product(merged_h, scale_factor);
+    const int64_t padded_count = checked_graph_product(n_embd,
+        checked_graph_product(width + pad_width, height + pad_height));
+    checked_graph_row_size(cur->type, padded_count);
     cur = ggml_reshape_3d(ctx0, cur, n_embd, width, height);
     if (pad_width || pad_height) {
         cur     = ggml_pad(ctx0, cur, 0, pad_width, pad_height, 0);
@@ -733,11 +802,11 @@ ggml_tensor * mtmd_graph::build_patch_merge_permute(ggml_tensor * cur, int scale
     }
 
     // unshuffle h
-    cur = ggml_reshape_3d(ctx0, cur, n_embd * scale_factor, width / scale_factor, height);
+    cur = ggml_reshape_3d(ctx0, cur, merged_h, width / scale_factor, height);
     cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
 
     // unshuffle w
-    cur = ggml_cont_3d(ctx0, cur, n_embd * scale_factor * scale_factor, height / scale_factor, width / scale_factor);
+    cur = ggml_cont_3d(ctx0, cur, merged_hw, height / scale_factor, width / scale_factor);
     cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
 
     cur = ggml_cont_2d(ctx0, cur, cur->ne[0], cur->ne[1] * cur->ne[2]);
