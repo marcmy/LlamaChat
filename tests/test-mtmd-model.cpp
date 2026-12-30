@@ -148,13 +148,14 @@ struct vit_opts {
     bool post_ln   = true;
 };
 
-static void add_vit(mmproj_writer & w, const char * prefix, int n_layer, int64_t n_embd, int64_t n_ff, const vit_opts & o) {
+static void add_vit(mmproj_writer & w, const char * prefix, int n_layer, int64_t n_embd, int64_t n_ff, const vit_opts & o, int64_t kv_width = 0) {
     for (int il = 0; il < n_layer; il++) {
         for (const char * x : {"q", "k", "v"}) {
-            w.tensor(fmt("%s.blk.%d.attn_%s.weight", prefix, il, x), {n_embd, n_embd});
+            const int64_t width = kv_width > 0 && strcmp(x, "q") != 0 ? kv_width : n_embd;
+            w.tensor(fmt("%s.blk.%d.attn_%s.weight", prefix, il, x), {n_embd, width});
             const bool bias = o.qkv_bias && (o.k_bias || strcmp(x, "k") != 0);
             if (bias) {
-                w.tensor(fmt("%s.blk.%d.attn_%s.bias", prefix, il, x), {n_embd});
+                w.tensor(fmt("%s.blk.%d.attn_%s.bias", prefix, il, x), {width});
             }
         }
         w.tensor(fmt(TN_ATTN_OUTPUT, prefix, il, "weight"), {n_embd, n_embd});
@@ -1744,7 +1745,7 @@ static void g4_add_conformer(mmproj_writer & w, const enc_hparams & hp, int64_t 
     }
 }
 
-static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & tm) {
+static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & tm, bool streaming_gqa = false) {
     enc_hparams hp;
     tm.n_embd_out = hp.n_proj;
     switch (proj) {
@@ -1851,7 +1852,12 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                         w.kv(KEY_A_ATTN_WINDOW_SIZE, uint32_t(8));
                         tm.stream = true;
                     }
-                    add_vit(w, "a", hp.n_layer, hp.n_embd, hp.n_ff, {});
+                    const bool gqa = proj == PROJECTOR_TYPE_FISH_RT_A && streaming_gqa;
+                    if (gqa) {
+                        w.kv(fmt(KEY_N_HEAD_KV, "audio"), uint32_t(1));
+                        w.kv(fmt(KEY_N_EMBD_HEAD, "audio"), hp.n_embd / hp.n_head);
+                    }
+                    add_vit(w, "a", hp.n_layer, hp.n_embd, hp.n_ff, {}, gqa ? hp.n_embd / 2 : 0);
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 1, "weight"), {hp.n_embd, hp.n_proj});
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 1, "bias"),   {hp.n_proj});
                     w.tensor(fmt(TN_MM_AUDIO_MLP, 2, "weight"), {hp.n_proj, hp.n_proj});
@@ -2175,6 +2181,10 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                 const int64_t  d_head = hp.n_embd / hp.n_head;
                 add_audio_kv(w, proj, hp, n_mel);
                 w.kv(KEY_A_ATTN_WINDOW_SIZE, uint32_t(16));
+                if (streaming_gqa) {
+                    w.kv(fmt(KEY_N_HEAD_KV, "audio"), uint32_t(1));
+                    w.kv(fmt(KEY_N_EMBD_HEAD, "audio"), uint32_t(d_head));
+                }
                 g4_add_pre_encode(w, hp, n_mel, n_ch);
                 for (int il = 0; il < (int) hp.n_layer; il++) {
                     auto lin = [&](const char * tn, int64_t n_in, int64_t n_out) {
@@ -2188,7 +2198,8 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                         w.tensor(fmt(TN_CONV_DW, "a", il, "weight"), {3, hp.n_embd});
                     } else {
                         for (const char * tn : {TN_ATTN_Q, TN_ATTN_K, TN_ATTN_V, TN_ATTN_OUTPUT}) {
-                            lin(tn, hp.n_embd, hp.n_embd);
+                            const bool kv = strcmp(tn, TN_ATTN_K) == 0 || strcmp(tn, TN_ATTN_V) == 0;
+                            lin(tn, hp.n_embd, streaming_gqa && kv ? d_head : hp.n_embd);
                         }
                         w.norm(fmt(TN_ATTN_Q_NORM, "a", il, "weight"), d_head);
                         w.norm(fmt(TN_ATTN_K_NORM, "a", il, "weight"), d_head);
@@ -5295,6 +5306,66 @@ int main(int argc, char ** argv) {
                 const double err = nmse(out_ref[i], out[i]);
                 if (!(err <= tm.nmse_max)) {
                     printf("    %s: input %zu: NMSE vs CPU = %.3e\n", backends[ib].name.c_str(), i, err);
+                    ok = false;
+                }
+            }
+        }
+        if (proj == PROJECTOR_TYPE_FISH_RT_A || proj == PROJECTOR_TYPE_LFM3A) {
+            // Real GQA (as well as the original MHA control), with native
+            // encoding and streaming state. Both retain their ordinary outputs.
+            mmproj_writer gqa;
+            test_model gqa_tm;
+            GGML_ASSERT(make_mmproj_g4(proj, gqa, gqa_tm, true));
+            gguf_write_to_file(gqa.gguf.get(), fname.c_str(), false);
+            std::vector<std::vector<float>> out;
+            const bool gqa_ok = run_model(fname, text_model.get(), gqa_tm, backends.front(), out);
+            ok = gqa_ok && !out.empty() && ok;
+            for (size_t i = 0; i < out.size(); ++i) {
+                ok = dump_or_compare(name + "_gqa", "CPU", i, out[i]) && ok;
+            }
+            printf("    CPU: grouped-query streaming control %s\n", gqa_ok ? "passed" : "failed");
+
+            // All malformed cases keep the original small weight tensors.
+            // The real loader must reject metadata/descriptor disagreement
+            // before reading weights, allocating an encoder cache, or building
+            // the warmup graph. No huge tensors are created or computed.
+            struct bad_layout {
+                uint32_t embd, heads, kv_heads, head_dim;
+            };
+            const bad_layout bad[] = {
+                {64, 4, 4, 1073741840}, // true product 2^32 + 64, old narrow product 64
+                {64, 0, 2, 32},
+                {64, 2, 0, 32},
+                {64, 3, 2, 32},
+                {64, 4, 2, 32}, // KV width matches, Q width does not
+                {64, 2, 2, 31},
+                {65, 2, 2, 0},
+                {64, 2, 2, 16}, // both widths disagree with the weight descriptors
+            };
+            for (const auto & b : bad) {
+                w.kv(fmt(KEY_N_EMBD, "audio"), b.embd);
+                w.kv(fmt(KEY_N_HEAD, "audio"), b.heads);
+                w.kv(fmt(KEY_N_HEAD_KV, "audio"), b.kv_heads);
+                w.kv(fmt(KEY_N_EMBD_HEAD, "audio"), b.head_dim);
+                gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
+                bool started_loading = false;
+                mtmd_model_params params;
+                params.no_alloc = true;
+                params.progress_callback = [](float, void * p) {
+                    *static_cast<bool *>(p) = true;
+                    return true;
+                };
+                params.progress_callback_user_data = &started_loading;
+                std::string diagnostic;
+                try {
+                    auto model = mtmd_model_load(fname.c_str(), params,
+                        ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)));
+                } catch (const std::runtime_error & e) {
+                    diagnostic = e.what();
+                }
+                if (started_loading || diagnostic.find("streaming audio attention") == std::string::npos) {
+                    printf("    CPU: invalid head layout not rejected before allocation: %u/%u/%u/%u (%s)\n",
+                        b.embd, b.heads, b.kv_heads, b.head_dim, diagnostic.c_str());
                     ok = false;
                 }
             }

@@ -26,6 +26,53 @@
 #include <functional>
 #include <float.h>
 
+// The streaming encoders carry flattened K/V rows across calls. Validate the
+// metadata and the actual projection descriptors before allocating weights or
+// building a reshape/cache. A narrow product can otherwise match a tiny
+// malicious descriptor even though its logical head geometry is much larger.
+static void validate_streaming_audio_attention(const mtmd_hparams & hp, const mtmd_layer & layer, bool fish) {
+    if (hp.n_embd <= 0 || hp.n_head <= 0 || hp.n_head_kv <= 0 ||
+            hp.n_head % hp.n_head_kv != 0 || hp.n_embd_head < 0 ||
+            (hp.n_embd_head == 0 && hp.n_embd % hp.n_head != 0)) {
+        throw std::runtime_error("invalid streaming audio attention head geometry");
+    }
+    const int64_t head = hp.n_embd_head > 0 ? hp.n_embd_head : hp.n_embd / hp.n_head;
+    const int64_t q_width = head * hp.n_head;
+    const int64_t kv_width = head * hp.n_head_kv;
+    // RoPE requires paired dimensions; CPU graph kernels use signed row widths.
+    if (head <= 0 || head % 2 != 0 || q_width > INT32_MAX || kv_width > INT32_MAX) {
+        throw std::runtime_error("invalid streaming audio attention projection width");
+    }
+
+    // These graphs split input into at most max_frames. The cache and the
+    // host window mask must be representable before adding the current chunk.
+    const int64_t max_pos = fish
+        ? mtmd_graph_qwen3a::qwen3a_tokens_for_frames(mtmd_graph_fish_rt_a::max_frames)
+        : (mtmd_graph_lfm3a::max_frames + 7) / 8;
+    const int64_t cache_rows = int64_t(hp.attn_window_size) - 1 + max_pos;
+    constexpr uint64_t max_elements = uint64_t(PTRDIFF_MAX) / sizeof(float);
+    if (hp.attn_window_size <= 0 || cache_rows > INT32_MAX ||
+            uint64_t(q_width) > max_elements / max_pos ||
+            uint64_t(kv_width) > max_elements / cache_rows ||
+            uint64_t(max_pos) * hp.n_head > max_elements / cache_rows) {
+        throw std::runtime_error("invalid streaming audio attention cache geometry");
+    }
+    const auto mat = [](const ggml_tensor * t, int64_t in, int64_t out) {
+        return t && ggml_is_matrix(t) && t->ne[0] == in && t->ne[1] == out;
+    };
+    const auto vec = [](const ggml_tensor * t, int64_t width) {
+        return t && ggml_is_vector(t) && t->ne[0] == width;
+    };
+    if (!mat(layer.q_w, hp.n_embd, q_width) ||
+            !mat(layer.k_w, hp.n_embd, kv_width) || !mat(layer.v_w, hp.n_embd, kv_width) ||
+            !mat(layer.o_w, q_width, hp.n_embd) ||
+            (fish && (!vec(layer.q_b, q_width) || !vec(layer.k_b, kv_width) ||
+                      !vec(layer.v_b, kv_width) || !vec(layer.o_b, hp.n_embd))) ||
+            (!fish && (!vec(layer.q_norm, head) || !vec(layer.k_norm, head)))) {
+        throw std::runtime_error("invalid streaming audio attention projection tensors");
+    }
+}
+
 //
 // mtmd_model_loader
 //
@@ -2779,14 +2826,11 @@ struct mtmd_model_loader {
                     model.mm_2_b = get_tensor(mtmd_format(TN_MM_AUDIO_MLP, 2, "bias"));
                     if (model.proj_type == PROJECTOR_TYPE_FISH_RT_A) {
                         // the streaming graph builds its own layers, see mtmd_graph_fish_rt_a
-                        const int d_head    = hparams.n_embd_head > 0 ? hparams.n_embd_head : (hparams.n_head > 0 ? hparams.n_embd / hparams.n_head : 0);
-                        const int n_embd_kv = d_head * hparams.n_head_kv;
-                        bool ok = n_embd_kv > 0 && !model.layers.empty() && model.post_ln_w && model.post_ln_b;
+                        bool ok = !model.layers.empty() && model.post_ln_w && model.post_ln_b;
                         for (const auto & layer : model.layers) {
-                            ok = ok && layer.q_w && layer.q_b && layer.k_w && layer.k_b && layer.v_w && layer.v_b && layer.o_w && layer.o_b &&
-                                 layer.ln_1_w && layer.ln_1_b && layer.ln_2_w && layer.ln_2_b &&
-                                 layer.ff_up_w && layer.ff_up_b && layer.ff_down_w && layer.ff_down_b &&
-                                 layer.k_w->ne[1] == n_embd_kv && layer.v_w->ne[1] == n_embd_kv;
+                            validate_streaming_audio_attention(hparams, layer, true);
+                            ok = ok && layer.ln_1_w && layer.ln_1_b && layer.ln_2_w && layer.ln_2_b &&
+                                 layer.ff_up_w && layer.ff_up_b && layer.ff_down_w && layer.ff_down_b;
                         }
                         if (!ok) {
                             throw std::runtime_error(mtmd_format("%s: fish_rt_a: missing or invalid encoder tensors\n", __func__));
@@ -4439,6 +4483,9 @@ struct mtmd_model_loader {
                         const bool is_attn = layer.q_w && layer.k_w && layer.v_w && layer.o_w && layer.q_norm && layer.k_norm;
                         if (is_conv == is_attn) {
                             throw std::runtime_error(mtmd_format("%s: lfm3a layer %d is neither a complete conv nor a complete attention block\n", __func__, il));
+                        }
+                        if (is_attn) {
+                            validate_streaming_audio_attention(hparams, layer, false);
                         }
                     }
                 } break;

@@ -87,3 +87,9 @@ jobs:
           set -o pipefail
           timeout 120s build-mtmd/bin/test-mtmd-model -p '^ultravox$' -v | tee build-mtmd/ultravox-debug-results.log
           grep -Fx '1 OK, 0 FAIL, 0 TODO, 0 not covered' build-mtmd/ultravox-debug-results.log
+      - name: Run streaming audio head and cache geometry regressions
+        shell: bash
+        run: |
+          set -o pipefail
+          timeout 120s build-mtmd/bin/test-mtmd-model -p '^(fish_rt_a|lfm3a)$' -v | tee build-mtmd/streaming-head-results.log
+          grep -Fx '2 OK, 0 FAIL, 0 TODO, 0 not covered' build-mtmd/streaming-head-results.log
