@@ -1197,6 +1197,8 @@ static int test_qwen_gdn_metadata(size_t seed, float stdev) {
         {"kernel-width-overflow", 1, 1, 1, 1, 2147483648u},
         {"history-width-overflow", 128, 2, 2, 256, 5592407},
         {"state-width-overflow", 65536, 1, 1, 65536, 4},
+        {"history-signed-width-overflow", 1, 1, 1, 1, uint32_t(INT32_MAX / 3 + 2)},
+        {"state-signed-width-overflow", 32768, 3, 1, 98304, 2},
         {"mismatched-value-width", 128, 2, 2, 384, 4},
         {"nonintegral-head-groups", 128, 3, 2, 384, 4},
         {"zero-value-heads", 128, 0, 2, 256, 4},
@@ -1231,7 +1233,7 @@ static int test_qwen_gdn_metadata(size_t seed, float stdev) {
             GGML_ASSERT(model->hparams.n_embd_r() == 0);
             GGML_ASSERT(model->hparams.n_embd_s() == 32768);
         }
-        // The cache row representation accepts its exact uint32_t limit
+        // The cache row accepts the largest three-channel history below INT32_MAX
         // without allocating that (deliberately impractical) tensor.
         {
             auto boundary = get_gguf_ctx(arch, arch != LLM_ARCH_QWEN35);
@@ -1240,9 +1242,9 @@ static int test_qwen_gdn_metadata(size_t seed, float stdev) {
             ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, 1u);
             ms.add_kv(LLM_KV_SSM_GROUP_COUNT, 1u);
             ms.add_kv(LLM_KV_SSM_INNER_SIZE, 1u);
-            ms.add_kv(LLM_KV_SSM_CONV_KERNEL, UINT32_MAX / 3 + 1);
+            ms.add_kv(LLM_KV_SSM_CONV_KERNEL, uint32_t(INT32_MAX / 3 + 1));
             auto model = load_metadata(boundary.get());
-            GGML_ASSERT(model->hparams.n_embd_r() == UINT32_MAX);
+            GGML_ASSERT(model->hparams.n_embd_r() == uint32_t(INT32_MAX / 3 * 3));
         }
         for (uint32_t rank : {2u, 4u}) {
             kv_writer ms(arch, metadata.get());
@@ -2136,7 +2138,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
                         if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_GLM_LOOP ||
-                                 arch == LLM_ARCH_NEMOCHONK) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                                 arch == LLM_ARCH_NEMOCHONK || (arch == LLM_ARCH_LFM2 && dc.devs.size() == 1 &&
+                                 ggml_backend_dev_type(dc.devs[0]) == GGML_BACKEND_DEVICE_TYPE_CPU)) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {

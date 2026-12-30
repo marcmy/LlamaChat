@@ -296,6 +296,112 @@ static void test_delta_net_store(uint32_t dim, uint32_t heads, uint32_t cache_he
     }
 }
 
+// These exercise the real cache constructor with no tensor allocation.
+// All dimensions are theoretical; valid neighboring cases check the layout.
+static void test_recurrent_cache_capacity() {
+    struct test_case {
+        const char * name;
+        uint32_t dim, rank, group, conv, cells, rollback;
+        bool replay, valid;
+        int64_t r, s, rows;
+    };
+    const test_case cases[] = {
+        {"ordinary-snapshot", 64, 2, 2, 4, 3, 2, false, true, 1152, 8192, 9},
+        {"ordinary-replay", 64, 2, 2, 4, 3, 2, true, true, 2304, 8192, 3},
+        {"history-signed-boundary", 1, 1, 1, uint32_t(INT32_MAX / 3 + 1), 1, 0, false, true, INT32_MAX / 3 * int64_t(3), 1, 1},
+        {"history-signed-overflow", 1, 1, 1, uint32_t(INT32_MAX / 3 + 2), 1, 0, false, false, 0, 0, 0},
+        {"state-signed-overflow", 32768, 3, 1, 2, 1, 0, false, false, 0, 0, 0},
+        {"snapshot-index-boundary", 1, 1, 1, 2, 2, uint32_t(INT32_MAX / 2), false, true, 3, 1, int64_t(INT32_MAX) + 1},
+        {"snapshot-index-overflow", 1, 1, 1, 2, 2, uint32_t(INT32_MAX), false, false, 0, 0, 0},
+        {"snapshot-add-overflow", 1, 1, 1, 2, 2, UINT32_MAX, false, false, 0, 0, 0},
+        {"replay-history-overflow", 1, 1, 1, uint32_t(INT32_MAX / 3 + 1), 1, 1, true, false, 0, 0, 0},
+        {"replay-key-overflow", 64, 1, 1, 1, 1, 33554431u, true, false, 0, 0, 0},
+        {"replay-value-overflow", 64, 2, 1, 1, 1, 16777215u, true, false, 0, 0, 0},
+        {"replay-gate-overflow", 1, 1, 1, 1, 1, uint32_t(INT32_MAX / 2), true, false, 0, 0, 0},
+        {"replay-add-overflow", 1, 1, 1, 2, 1, UINT32_MAX, true, false, 0, 0, 0},
+    };
+    bool ok = true;
+    for (const auto & c : cases) {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN35, llama_model_default_params()));
+        auto & hp = model->hparams;
+        hp = {};
+        hp.n_layer_all = 1;
+        hp.n_embd = c.dim;
+        hp.ssm_d_state = c.dim;
+        hp.ssm_dt_rank = c.rank;
+        hp.ssm_n_group = c.group;
+        hp.ssm_d_inner = c.dim*c.rank;
+        hp.ssm_d_conv = c.conv;
+        hp.is_recr_impl[0] = true;
+        model->layers.resize(1);
+        try {
+            llama_memory_recurrent mem(*model, true, GGML_TYPE_F32, GGML_TYPE_F32, false, c.cells, c.cells, c.rollback, c.replay, nullptr);
+            llama_memory_recurrent_context mctx(&mem, {});
+            if (!c.valid) {
+                std::printf("%s: unexpectedly accepted\n", c.name);
+                ok = false;
+                continue;
+            }
+            GGML_ASSERT(mctx.get_r_l(0)->ne[0] == c.r && mctx.get_s_l(0)->ne[0] == c.s);
+            GGML_ASSERT(mctx.get_r_l(0)->ne[1] == c.rows && mctx.get_s_l(0)->ne[1] == c.rows);
+            if (std::strcmp(c.name, "snapshot-index-boundary") == 0) {
+                mem.cells[1].src0 = 1;
+                mem.cells[1].seq_id.insert(1);
+                mem.set_rs_idx(1, c.rollback);
+                GGML_ASSERT(mctx.s_copy(1) == INT32_MAX);
+            }
+            if (c.replay) {
+                GGML_ASSERT(mctx.get_spk_l(0)->ne[0] == 384);
+                GGML_ASSERT(mctx.get_spv_l(0)->ne[0] == 384);
+                GGML_ASSERT(mctx.get_spgb_l(0)->ne[0] == 12);
+            }
+            std::printf("%s: valid cache dimensions\n", c.name);
+        } catch (const std::runtime_error & e) {
+            if (c.valid) {
+                throw;
+            }
+            GGML_ASSERT(std::strstr(e.what(), "recurrent cache") != nullptr);
+            std::printf("%s: rejected: %s\n", c.name, e.what());
+        }
+    }
+    // PLE owns a separate convolution row. Its expanded replay history
+    // can exceed the signed gather width even when the base row fits.
+    for (const uint32_t kernel : {3u, 16777216u}) {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+        auto & hp = model->hparams;
+        hp = {};
+        hp.n_layer_all = 1;
+        hp.n_embd = 64;
+        hp.ssm_d_state = 64;
+        hp.ssm_dt_rank = hp.ssm_n_group = 2;
+        hp.ssm_d_inner = 128;
+        hp.ssm_d_conv = 4;
+        hp.is_recr_impl[0] = hp.is_ple_impl[0] = true;
+        hp.dsv4_hc_mult = 1;
+        hp.ple_n_heads = 1;
+        hp.ple_ngram_size = 2;
+        hp.ple_conv_kernel = kernel;
+        model->layers.resize(1);
+        bool rejected = false;
+        try {
+            llama_memory_recurrent mem(*model, true, GGML_TYPE_F32, GGML_TYPE_F32, false, 1, 1, 2, true, nullptr);
+            llama_memory_recurrent_context mctx(&mem, {});
+            if (kernel == 3) {
+                GGML_ASSERT(mctx.get_p_l(0)->ne[0] == 448);
+            }
+        } catch (const std::runtime_error & e) {
+            GGML_ASSERT(std::strstr(e.what(), "recurrent cache PLE replay") != nullptr);
+            rejected = true;
+            std::printf("PLE replay width: %s\n", e.what());
+        }
+        if (rejected != (kernel != 3)) {
+            std::printf("PLE replay width: unexpected acceptance or rejection\n");
+            ok = false;
+        }
+    }
+    GGML_ASSERT(ok);
+}
+
 int main() {
     llama_backend_init();
     for (bool version7 : {false, true}) {
@@ -313,6 +419,9 @@ int main() {
                 }
             }
         }
+    }
+    if (sizeof(size_t) >= 8) {
+        test_recurrent_cache_capacity();
     }
     test_delta_net_store(64, 2, 2, true);
     if (sizeof(size_t) >= 8) {
