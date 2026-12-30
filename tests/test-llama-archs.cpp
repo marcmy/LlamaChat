@@ -200,6 +200,7 @@ static void usage(char ** argv) {
 #ifdef LLAMA_TEST_MODEL_METADATA
     LOG("  --qwen-gdn               Validate Qwen GDN metadata and run small CPU inference controls\n");
     LOG("  --indexer-metadata        Validate sparse indexer projection metadata\n");
+    LOG("  --gemma4-ple-metadata     Validate Gemma4 PLE and shared KV geometry\n");
     LOG("  --kpool-metadata          Validate QSA and GLM k-pool metadata\n");
     LOG("  --dflash2-metadata       Validate DFlash2 selector lattice metadata\n");
     LOG("  --t5-bucket-metadata     Validate T5 relative attention buckets\n");
@@ -1777,6 +1778,100 @@ static int test_kpool_metadata(size_t seed, float stdev) {
     return ok ? 0 : 1;
 }
 
+static int test_gemma4_ple_metadata(size_t seed, float stdev) {
+    constexpr llm_arch arch = LLM_ARCH_GEMMA4;
+    auto params = llama_model_default_params();
+    params.no_alloc = true;
+    auto no_data = [](ggml_tensor *, void *) { GGML_ABORT("metadata test must not allocate tensors"); };
+    auto load_metadata = [&](gguf_context * data) {
+        std::vector<std::string> splits;
+        llama_model_loader loader(data, no_data, nullptr, "", splits, nullptr,
+                params.load_mode, params.check_tensors, params.no_alloc, params.load_mtp, nullptr, nullptr);
+        llama_model_ptr model(llama_model_create(loader, params));
+        model->load_hparams(loader);
+        return model;
+    };
+    auto ordinary = get_gguf_ctx(arch, true);
+    auto normal = load_metadata(ordinary.get());
+    const uint32_t layers = normal->hparams.n_layer();
+    bool ok = true;
+    for (uint32_t width : {UINT32_MAX / layers + 1, uint32_t(INT32_MAX) / layers + 1}) {
+        auto data = get_gguf_ctx(arch, true);
+        kv_writer ms(arch, data.get());
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, width);
+        try {
+            auto accepted = load_metadata(data.get());
+            fprintf(stderr, "Gemma4 accepted malformed PLE width=%" PRIu64 "\n", uint64_t(width)*layers);
+            if (uint64_t(width)*layers > UINT32_MAX) {
+                // Real descriptor creation with zero-byte dummy buffers, not a large allocation.
+                llama_model_ptr virtual_model(llama_model_init_from_user(data.get(), no_data, nullptr, params));
+                GGML_ASSERT(virtual_model && virtual_model->per_layer_tok_embd && virtual_model->per_layer_model_proj);
+                fprintf(stderr, "Gemma4 actual PLE descriptors: %" PRId64 ", %" PRId64 ", required=%" PRIu64 "\n",
+                        virtual_model->per_layer_tok_embd->ne[0], virtual_model->per_layer_model_proj->ne[1],
+                        uint64_t(width)*layers);
+            }
+            ok = false;
+        } catch (const std::runtime_error & err) {
+            GGML_ASSERT(std::strstr(err.what(), "PLE") != nullptr);
+            llama_model_ptr rejected(llama_model_init_from_user(data.get(), no_data, nullptr, params));
+            GGML_ASSERT(!rejected);
+            printf("Gemma4 rejected unsupported PLE width before tensor creation\n");
+        }
+    }
+    for (uint32_t shared : {UINT32_MAX, layers - 1, layers}) {
+        auto data = get_gguf_ctx(arch, true);
+        kv_writer ms(arch, data.get());
+        ms.add_kv(LLM_KV_ATTENTION_SHARED_KV_LAYERS, shared);
+        try {
+            auto accepted = load_metadata(data.get());
+            fprintf(stderr, "Gemma4 accepted invalid KV sharing; own layers=%d\n", accepted->hparams.n_layer_kv_from_start);
+            ok = false;
+        } catch (const std::runtime_error & err) {
+            GGML_ASSERT(std::strstr(err.what(), "shared KV") != nullptr);
+            llama_model_ptr rejected(llama_model_init_from_user(data.get(), no_data, nullptr, params));
+            GGML_ASSERT(!rejected);
+            printf("Gemma4 rejected invalid shared KV layers before tensor creation\n");
+        }
+    }
+    auto boundary = get_gguf_ctx(arch, true);
+    kv_writer ms(arch, boundary.get());
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, uint32_t(INT32_MAX) / layers);
+    auto accepted = load_metadata(boundary.get());
+    GGML_ASSERT(accepted->hparams.n_embd_per_layer == uint32_t(INT32_MAX) / layers);
+    printf("Gemma4 valid signed PLE boundary (metadata only)\n");
+    for (uint32_t shared : {0u, layers - 2}) {
+        auto data = get_gguf_ctx(arch, true);
+        kv_writer ms(arch, data.get());
+        ms.add_kv(LLM_KV_ATTENTION_SHARED_KV_LAYERS, shared);
+        if (shared == layers - 2) {
+            // Supply one owning layer of each attention kind at the boundary.
+            std::vector<uint32_t> pattern(layers, 1);
+            pattern[1] = 0;
+            ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
+        }
+        auto valid = load_metadata(data.get());
+        GGML_ASSERT(valid->hparams.n_layer_kv_from_start == int32_t(layers - shared));
+    }
+
+    for (uint32_t width : {normal->hparams.n_embd_per_layer, 0u}) {
+        auto data = get_gguf_ctx(arch, true);
+        kv_writer ms(arch, data.get());
+        ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, width);
+        auto [model, ctx] = get_model_and_ctx(data.get(), nullptr, seed, stdev, {});
+        const auto logits = get_logits(model.get(), ctx.get(), {1, 2, 3, 4, 5});
+        GGML_ASSERT(!logits.empty());
+        uint64_t hash = 1469598103934665603ull;
+        for (float x : logits) {
+            GGML_ASSERT(std::isfinite(x));
+            uint32_t bits;
+            std::memcpy(&bits, &x, sizeof(bits));
+            hash = (hash ^ bits)*1099511628211ull;
+        }
+        printf("Gemma4 PLE control %u %zu %016" PRIx64 "\n", width, logits.size(), hash);
+    }
+    return ok ? 0 : 1;
+}
+
 #endif
 
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
@@ -3095,6 +3190,7 @@ int main(int argc, char ** argv) {
     bool qwen_gdn = false;
     bool indexer_metadata = false;
     bool kpool_metadata = false;
+    bool gemma4_ple_metadata = false;
     bool dflash2_metadata = false;
     bool t5_bucket_metadata = false;
 #endif
@@ -3182,6 +3278,8 @@ int main(int argc, char ** argv) {
             qwen_gdn = true;
         } else if (strcmp(argv[i], "--indexer-metadata") == 0) {
             indexer_metadata = true;
+        } else if (strcmp(argv[i], "--gemma4-ple-metadata") == 0) {
+            gemma4_ple_metadata = true;
         } else if (strcmp(argv[i], "--kpool-metadata") == 0) {
             kpool_metadata = true;
         } else if (strcmp(argv[i], "--dflash2-metadata") == 0) {
@@ -3219,6 +3317,9 @@ int main(int argc, char ** argv) {
         }
         if (indexer_metadata) {
             return test_indexer_metadata(seed, stdev);
+        }
+        if (gemma4_ple_metadata) {
+            return test_gemma4_ple_metadata(seed, stdev);
         }
         if (kpool_metadata) {
             return test_kpool_metadata(seed, stdev);
