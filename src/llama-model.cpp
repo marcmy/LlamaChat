@@ -752,25 +752,87 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
     };
 
+    // Model metadata is uint32_t, but split dimensions are int64_t. Check
+    // products before evaluating them, including the convolution/gate factors.
+    auto split_mul = [&](int64_t a, int64_t b) -> int64_t {
+        if (a < 0 || b < 0 || (b != 0 && a > INT64_MAX / b)) {
+            throw std::runtime_error("invalid tensor split dimension for " + tensor_name);
+        }
+        return a * b;
+    };
+    auto split_lcm = [&](int64_t a, int64_t b) -> int64_t {
+        return a == 0 || b == 0 ? 0 : split_mul(a / std::gcd(a, b), b);
+    };
+
+    auto glm_inner_size = [&](uint32_t il) -> int64_t {
+        const int64_t inner = split_mul(hparams.n_head(il), hparams.n_embd_head_kda);
+        if (inner == 0) {
+            throw std::runtime_error("invalid KDA head dimension for " + tensor_name);
+        }
+        return inner;
+    };
+    auto glm_conv_state_size = [&](int64_t inner) -> int64_t {
+        if (hparams.ssm_d_conv == 0) {
+            throw std::runtime_error("invalid KDA convolution window for " + tensor_name);
+        }
+        return split_mul(inner, int64_t(hparams.ssm_d_conv) - 1);
+    };
+    auto glm_repeated_segment = [&](int64_t width, int64_t total) -> std::vector<std::pair<int64_t, uint32_t>> {
+        if (total <= 0 || total % width != 0 || total / width > UINT32_MAX) {
+            throw std::runtime_error("invalid KDA replay split dimension for " + tensor_name);
+        }
+        return {{width, uint32_t(total / width)}};
+    };
+
+    auto qkv_segments = [&](int axis, uint32_t il, bool gate) -> std::vector<std::pair<int64_t, uint32_t>> {
+        const uint32_t heads = hparams.n_head(il);
+        const uint32_t kv_heads = hparams.n_head_kv(il);
+        // The matching Q/K/V split granularity requires whole groups of heads.
+        if (heads == 0 || kv_heads == 0 || heads % kv_heads != 0) {
+            throw std::runtime_error("invalid QKV head groups for " + tensor_name);
+        }
+        const int64_t q = split_mul(split_mul(heads, hparams.n_embd_head_k(il)), gate ? 2 : 1);
+        const int64_t k = split_mul(kv_heads, hparams.n_embd_head_k(il));
+        const int64_t v = split_mul(kv_heads, hparams.n_embd_head_v(il));
+        // K/V dimensions are also consumed via uint32_t hparams.n_embd_*_gqa().
+        // Do not accept a split shape based on a wrapped result from those getters.
+        const int64_t total = tensor->ne[axis];
+        if (q <= 0 || k <= 0 || v <= 0 || k > UINT32_MAX || v > UINT32_MAX ||
+                total < q || total - q < k || total - q - k != v || (gate && k != v)) {
+            throw std::runtime_error("invalid QKV tensor split dimensions for " + tensor_name);
+        }
+        if (k == v) {
+            return {{q, 1}, {k, 2}};
+        }
+        // Uneven K/V head sizes need separate segments so that devices retain
+        // matching whole-head slices.
+        return {{q, 1}, {k, 1}, {v, 1}};
+    };
+
     // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
         if (is_glm5_next && std::regex_match(tensor_name, pattern_r_cache)) {
             // the conv state holds the q, k and v windows one after the other
-            const int64_t d_inner         = hparams.n_head(il) * hparams.n_embd_head_kda;
-            const int64_t conv_state_size = (hparams.ssm_d_conv - 1) * d_inner;
-            if (tensor->ne[axis] != 3*conv_state_size) {
-                // replay: q, k and v histories [d_inner, window + pending], every column is a block of heads
-                GGML_ASSERT(tensor->ne[axis] % (3*d_inner) == 0);
-                return {{d_inner, uint32_t(tensor->ne[axis] / d_inner)}};
+            const int64_t d_inner         = glm_inner_size(il);
+            const int64_t conv_state_size = glm_conv_state_size(d_inner);
+            const int64_t snapshot_size   = split_mul(3, conv_state_size);
+            if (tensor->ne[axis] != snapshot_size) {
+                // replay: q, k and v histories [d_inner, window + pending], every column is a block of heads.
+                // Replay extends the complete snapshot window; a smaller (possibly wrapped) width is not replay.
+                if (tensor->ne[axis] < snapshot_size || tensor->ne[axis] % split_mul(3, d_inner) != 0) {
+                    throw std::runtime_error("invalid KDA convolution replay layout for " + tensor_name);
+                }
+                return glm_repeated_segment(d_inner, tensor->ne[axis]);
+            }
+            if (conv_state_size == 0) {
+                throw std::runtime_error("empty KDA convolution state for " + tensor_name);
             }
             return {{conv_state_size, 3}};
         }
         if (is_glm5_next && (std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache) ||
                 std::regex_match(tensor_name, pattern_spgb_cache))) {
             // replay pending inputs, per token: k [S_k, H], v [S_v, H], then the gates [S_v, H] and the betas (in element 0)
-            const int64_t d_inner = hparams.n_head(il) * hparams.n_embd_head_kda;
-            GGML_ASSERT(tensor->ne[axis] % d_inner == 0);
-            return {{d_inner, uint32_t(tensor->ne[axis] / d_inner)}};
+            return glm_repeated_segment(glm_inner_size(il), tensor->ne[axis]);
         }
         // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
         // zonos3 has the qwen35 GDN layout, its attention layers have no fused qkv
@@ -779,11 +841,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
             // fused full attention layers with Q gate tensors that need n_embd doubled:
             if (!hparams.is_recr(il) && (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_bias))) {
-                const int64_t n_embd      = hparams.n_head(il) * hparams.n_embd_head_k(il) * 2;
-                const int64_t n_embd_gqa  = hparams.n_embd_v_gqa(il);
-                GGML_ASSERT(hparams.n_embd_k_gqa(il) == n_embd_gqa);
-                GGML_ASSERT(tensor->ne[axis] == n_embd + 2*n_embd_gqa);
-                return {{n_embd, 1}, {n_embd_gqa, 2}};
+                return qkv_segments(axis, il, true);
             }
 
             const int64_t head_k_dim = hparams.ssm_d_state;
@@ -860,16 +918,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         if (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_bias)) {
-            const int64_t n_embd_q = hparams.n_head(il) * hparams.n_embd_head_k(il);
-            const int64_t n_embd_k = hparams.n_embd_k_gqa(il);
-            const int64_t n_embd_v = hparams.n_embd_v_gqa(il);
-            GGML_ASSERT(tensor->ne[axis] == n_embd_q + n_embd_k + n_embd_v);
-            if (n_embd_k == n_embd_v) {
-                return {{n_embd_q, 1}, {n_embd_k, 2}};
-            }
-            // uneven K/V head sizes (e.g. MiMo d_k=192 d_v=128): split K and V as separate
-            // segments so each device gets whole heads of both
-            return {{n_embd_q, 1}, {n_embd_k, 1}, {n_embd_v, 1}};
+            return qkv_segments(axis, il, false);
         }
         if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias)) {
             const int64_t n_ff = hparams.n_ff(il);
@@ -904,9 +953,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
             if (std::regex_match(tensor_name, pattern_r_cache)) {
                 // replay: channels first, each segment is a single conv column
-                const int64_t conv_state_size = (hparams.ssm_d_conv - 1) * hparams.n_head(il) * head_dim;
-                const bool    replay          = tensor->ne[0] != 3*conv_state_size;
-                return std::vector<int64_t>(segments.size(), granularity_qkv * (replay ? 1 : hparams.ssm_d_conv - 1));
+                const int64_t conv_state_size = glm_conv_state_size(glm_inner_size(il));
+                const bool    replay          = tensor->ne[0] != split_mul(3, conv_state_size);
+                return std::vector<int64_t>(segments.size(), split_mul(granularity_qkv, replay ? 1 : int64_t(hparams.ssm_d_conv) - 1));
             }
             if (std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache) ||
                     std::regex_match(tensor_name, pattern_spgb_cache)) {
@@ -963,16 +1012,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
         } else {
             // regular attention
-            const uint32_t n_gqa    = hparams.n_gqa(il);
-            const uint32_t n_embd_q = n_gqa * hparams.n_embd_head_k(il);
+            const uint32_t n_gqa   = hparams.n_gqa(il);
+            const int64_t n_embd_q = split_mul(n_gqa, hparams.n_embd_head_k(il));
 
             // to handle head sizes like 80, only increase granularity while it doesn't cause underutilization
             int64_t blck_size_perf = blck_size;
-            while (blck_size_perf < 128 && blck_size_perf*ud->n_devices < n_embd_q) {
+            while (blck_size_perf < 128 && blck_size_perf*ud->n_devices < uint64_t(n_embd_q)) {
                 blck_size_perf *= 2;
             }
 
-            const int64_t granularity_q    = std::lcm(n_embd_q, blck_size_perf);
+            const int64_t granularity_q    = split_lcm(n_embd_q, blck_size_perf);
             const int64_t granularity_head = granularity_q / hparams.n_embd_head_k(il); // for tensors with one value per head
             if (std::regex_match(tensor_name, pattern_attn_gate_bias)) {
                 GGML_ASSERT(segments.size() == 1);
@@ -1010,7 +1059,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
                 if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
                         ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_CLEF2) {
-                    return {std::lcm(2*n_embd_q, blck_size_perf)};
+                    return {split_lcm(split_mul(2, n_embd_q), blck_size_perf)};
                 }
                 return {granularity_q};
             }
@@ -1044,7 +1093,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
                 if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
                         ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_CLEF2) {
-                    return {std::lcm(2*n_embd_q, blck_size_perf), granularity_kv};
+                    return {split_lcm(split_mul(2, n_embd_q), blck_size_perf), granularity_kv};
                 }
                 if (segments.size() == 3) {
                     // uneven K/V head sizes: per-segment granularity, V aligned to whole V heads
