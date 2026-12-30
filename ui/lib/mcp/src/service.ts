@@ -547,7 +547,7 @@ export class MCPService {
 		config: MCPServerConfig,
 		onStep?: (message: string) => void
 	): McpOAuthProvider | undefined {
-		if (transportOf(config) === MCPTransportType.WEBSOCKET || typeof window === 'undefined') {
+		if (config.disableOAuth || config.customFetch || transportOf(config) === MCPTransportType.WEBSOCKET || typeof window === 'undefined') {
 			return undefined;
 		}
 
@@ -1201,7 +1201,7 @@ export class MCPService {
 				}
 
 				try {
-					const response = await fetch(input, {
+					const response = await (config.customFetch ?? fetch)(input, {
 						...baseInit,
 						...init,
 						headers: requestHeaders

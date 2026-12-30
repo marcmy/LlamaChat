@@ -6,36 +6,13 @@
 
 import type { HfAccount as HfAccountState } from '@ggml-org/llama-huggingface/svelte';
 
-type HfAccountApp = Pick<
-	HfAccountState,
-	| 'accessToken'
-	| 'completeSignInFromLocation'
-	| 'freshToken'
-	| 'grants'
-	| 'restoreSession'
-	| 'signOut'
-	| 'user'
->;
-
+type HfAccountApp = Pick<HfAccountState, 'grants' | 'restoreSession' | 'signOut' | 'user' | 'refreshStatus'>;
 export class HfAccount implements HfAccountApp {
-	accessToken = null;
 	user = null;
-
-	async completeSignInFromLocation(): Promise<null> {
-		return null;
-	}
-
-	async freshToken(): Promise<null> {
-		return null;
-	}
-
-	grants(): boolean {
-		return false;
-	}
-
+	grants(): boolean { return false; }
 	async restoreSession(): Promise<void> {}
-
-	signOut(): void {}
+	async refreshStatus(): Promise<void> {}
+	async signOut(): Promise<void> {}
 }
 
 /** A component that draws nothing: a Svelte component is a function of its anchor and props. */

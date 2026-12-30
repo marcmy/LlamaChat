@@ -95,6 +95,10 @@ export type MCPServerConfig = {
 	protocols?: string | string[];
 	headers?: Record<string, string>;
 	credentials?: RequestCredentials;
+	/** App-provided transport for a scoped local credential broker. Not persisted configuration. */
+	customFetch?: typeof fetch;
+	/** The app's account broker owns authentication for this endpoint. */
+	disableOAuth?: boolean;
 	handshakeTimeoutMs?: number;
 	requestTimeoutMs?: number;
 	capabilities?: ClientCapabilities;

@@ -23,15 +23,12 @@ import {
 } from '../constants.js';
 import { HfTokenRole } from '../enums.js';
 import { HfNotWritableError } from '../errors.js';
-import { listDatasets, uploadTrace, whoAmI } from '../hub.js';
 import { HF_MESSAGE } from '../messages.js';
-import { HfOAuthSignIn } from '../sign-in.js';
+import type { HfBrokerStatus, HfBrokerTransport } from '../broker-client.js';
 import { readJsonStorage, readStorage, writeJsonStorage, writeStorage } from '../storage.js';
 import type {
 	HfAccountOptions,
 	HfDataset,
-	HfOAuthCallbackOutcome,
-	HfOAuthResult,
 	HfTraceUpload,
 	HfUser
 } from '../types.js';
@@ -78,9 +75,18 @@ export class HfAccount {
 
 	#datasetKey: string;
 	#defaultDatasetName: string;
-	#oauth: HfOAuthSignIn;
-	/** The pasted access token; a sign-in with Hugging Face keeps its own. */
-	#pastedToken = $state<string | null>(null);
+	#broker: HfBrokerTransport;
+	#kind = $state<'pat' | 'oauth' | null>(null);
+	#scopes = $state<string[]>([]);
+	#scopesKnown = $state(false);
+	#revision = 0;
+	#generation = $state(-1);
+	get accountGeneration(): number { return this.#generation; }
+	#flowId: string | null = null;
+	#flowKey: string;
+	brokerAvailable = $state<boolean | null>(null);
+	rememberAvailable = $state(false);
+	remembered = $state(false);
 	/** The datasets the Hub turned each account's sign-in down for, until it signs in anew. */
 	#refused = $state<Record<string, string[]>>({});
 	#refusedKey: string;
@@ -88,49 +94,35 @@ export class HfAccount {
 	#shared = $state<Record<string, string[]>>({});
 	#sharedKey: string;
 	#shareScope: string | undefined;
-	#tokenKey: string;
 
 	constructor(options: HfAccountOptions) {
-		const { defaultDatasetName, shareScope, storagePrefix, ...signIn } = options;
+		const { defaultDatasetName, shareScope, storagePrefix, broker } = options;
 		const key = (name: string) => [storagePrefix, name].join(HF_STORAGE_KEY_SEPARATOR);
 
 		this.#datasetKey = key(HF_STORAGE_KEY_DATASET);
-		this.#tokenKey = key(HF_STORAGE_KEY_TOKEN);
+		this.#flowKey = key('huggingFaceBrokerFlow');
+		this.#broker = broker;
 		this.#sharedKey = key(HF_STORAGE_KEY_SHARED_DATASETS);
 		this.#refusedKey = key(HF_STORAGE_KEY_REFUSED_DATASETS);
 		this.#defaultDatasetName = defaultDatasetName;
 		this.#shareScope = shareScope;
 		this.#shared = readDatasetsByAccount(this.#sharedKey);
 		this.#refused = readDatasetsByAccount(this.#refusedKey);
-		this.#pastedToken = readStorage(this.#tokenKey);
+		// Clear legacy HF account credentials; never promote plaintext to remembered credentials.
+		for (const legacy of [key(HF_STORAGE_KEY_TOKEN), key(HF_STORAGE_KEY_OAUTH)]) {
+			for (const name of [legacy, legacy + '.remembered', legacy + '.session', legacy + '.pending']) {
+				try { localStorage.removeItem(name); } catch {}
+				try { sessionStorage.removeItem(name); } catch {}
+			}
+		}
 		this.lastDataset = readStorage(this.#datasetKey);
-		this.#oauth = new HfOAuthSignIn({
-			...signIn,
-			onResult: (result) => this.#settle(result),
-			storageKey: key(HF_STORAGE_KEY_OAUTH)
-		});
 	}
 
-	/**
-	 * The token held right now, not renewed: the pasted one, else the sign-in's. For where a
-	 * request is built without waiting; call freshToken() first to have it current.
-	 */
-	get accessToken(): string | null {
-		return this.#pastedToken ?? this.#oauth.accessToken;
-	}
-
-	/**
-	 * Whether the token carries a scope. A pasted token does not say which it carries: it is let
-	 * through, and the Hub refuses what it cannot do.
-	 */
 	grants(scope: string): boolean {
-		return this.#pastedToken ? true : this.#oauth.grants(scope);
+		return !!this.user && (this.#kind === 'pat' || !this.#scopesKnown || this.#scopes.includes(scope));
 	}
 
-	/** Signed in with a pasted access token, not with Hugging Face. */
-	get usesAccessToken(): boolean {
-		return this.#pastedToken !== null;
-	}
+	get usesAccessToken(): boolean { return this.#kind === 'pat'; }
 
 	/**
 	 * Signed in, but cannot share: a read-only access token, or a sign-in with Hugging Face that
@@ -206,132 +198,175 @@ export class HfAccount {
 		return this.#reachesAll || isKnown ? first.id : null;
 	}
 
-	/** Stop waiting for a sign-in the user gave up on, e.g. by closing the popup. */
-	cancelSignInWithHf(): void {
-		this.isSigningInWithHf = false;
-	}
-
-	/** Finish a sign-in with Hugging Face when this page load is its callback; null otherwise. */
-	completeSignInFromLocation(location?: URL): Promise<HfOAuthCallbackOutcome | null> {
-		return this.#oauth.complete(location);
-	}
-
-	/**
-	 * The token to call the Hub with: the pasted one, else the sign-in's, renewed when due.
-	 * @returns Null when no one is signed in
-	 */
-	freshToken(): Promise<string | null> {
-		return this.#pastedToken ? Promise.resolve(this.#pastedToken) : this.#oauth.freshToken();
-	}
-
-	/** Lists the account's datasets. A failed list leaves it empty, so a new one can be named. */
-	async loadDatasets(): Promise<void> {
-		const user = this.user;
-
-		if (!user || this.isLoadingDatasets) return;
-
-		this.isLoadingDatasets = true;
-
-		try {
-			const token = await this.freshToken();
-			const datasets = token ? await listDatasets(token, user.name) : [];
-
-			// the account may have changed while the list was on its way
-			if (this.user === user) this.datasets = datasets;
-		} catch {
-			if (this.user === user) this.datasets = [];
-		} finally {
-			if (this.user === user) this.hasListedDatasets = true;
-
+	#applyStatus(status: HfBrokerStatus): void {
+		const changed = this.user?.name !== status.user?.name || this.#generation !== status.generation;
+		if (changed) {
+			this.datasets = [];
+			this.hasListedDatasets = false;
 			this.isLoadingDatasets = false;
 		}
+		this.user = status.user;
+		this.#kind = status.kind;
+		this.#scopes = status.scopes;
+		this.#scopesKnown = status.scopesKnown;
+		this.#generation = status.generation;
+		this.remembered = status.remembered;
+		this.rememberAvailable = status.rememberAvailable;
+		this.brokerAvailable = true;
 	}
 
-	/**
-	 * Checks a remembered token once, to know who is signed in. Only a token the Hub rejects is
-	 * forgotten: a Hub that cannot be reached leaves it for the next try.
-	 */
-	async restoreSession(): Promise<void> {
-		if (this.user || this.isCheckingToken) return;
-
-		this.isCheckingToken = true;
-
+	#saveFlow(id: string | null): void {
+		this.#flowId = id;
 		try {
-			const token = await this.freshToken();
+			if (id) sessionStorage.setItem(this.#flowKey, id);
+			else sessionStorage.removeItem(this.#flowKey);
+		} catch {}
+	}
 
-			if (!token) return;
+	cancelSignInWithHf(): void {
+		const id = this.#flowId;
+		this.#revision++;
+		this.isLoadingDatasets = false;
+		this.#saveFlow(null);
+		this.isSigningInWithHf = false;
+		this.isCheckingToken = false;
+		if (id) void this.#broker.cancelOAuth(id).catch(() => {});
+	}
 
-			const user = await whoAmI(token);
-
-			if (user) this.user = user;
-			else this.signOut();
+	async refreshStatus(): Promise<void> {
+		const revision = this.#revision;
+		try {
+			const status = await this.#broker.status();
+			if (revision === this.#revision) this.#applyStatus(status);
 		} catch {
-			// offline, or the Hub is down
-		} finally {
-			this.isCheckingToken = false;
+			if (revision === this.#revision) { this.#forgetAccount(); this.brokerAvailable = false; }
 		}
 	}
 
-	/**
-	 * Checks a pasted access token with the Hub and remembers it.
-	 * @throws When the Hub rejects the token
-	 */
-	async signIn(token: string): Promise<void> {
-		const trimmed = token.trim();
-
-		this.isCheckingToken = true;
-
+	async loadDatasets(): Promise<void> {
+		if (!this.user || this.isLoadingDatasets) return;
+		const revision = this.#revision;
+		const generation = this.#generation;
+		this.isLoadingDatasets = true;
 		try {
-			const user = await whoAmI(trimmed);
-
-			if (!user) throw new Error(HF_MESSAGE.TOKEN_REJECTED);
-
-			// one way of signing in at a time
-			this.#oauth.signOut();
-			this.#forgetRefused();
-			this.hasListedDatasets = false;
-			this.#pastedToken = trimmed;
-			writeStorage(this.#tokenKey, trimmed);
-			this.user = user;
+			const datasets = await this.#broker.listDatasets();
+			if (revision === this.#revision && generation === this.#generation) this.datasets = datasets;
+		} catch {
+			if (revision === this.#revision && generation === this.#generation) this.datasets = [];
 		} finally {
-			this.isCheckingToken = false;
+			if (revision === this.#revision && generation === this.#generation) {
+				this.hasListedDatasets = true;
+				this.isLoadingDatasets = false;
+			}
 		}
-
-		void this.loadDatasets();
 	}
 
-	/**
-	 * Start a sign-in with Hugging Face. Call it from the click that asks for it, with the popup
-	 * opened in that same click; without one, this tab goes to the authorization page.
-	 */
-	async signInWithHuggingFace(popup: Window | null): Promise<void> {
+	async restoreSession(): Promise<void> {
+		if (this.isCheckingToken) return;
+		const revision = this.#revision;
+		this.isCheckingToken = true;
+		try {
+			let pending: string | null = null;
+			try { pending = sessionStorage.getItem(this.#flowKey); } catch {}
+			const validPending = pending && /^[A-Za-z0-9_-]{8,128}$/.test(pending);
+			const status = await (validPending ? this.#broker.status() : this.#broker.restore());
+			if (revision !== this.#revision) return;
+			this.#applyStatus(status);
+			if (pending && validPending) {
+				this.#flowId = pending;
+				this.isSigningInWithHf = true;
+				void this.#poll(pending, revision);
+			}
+		} catch (error) {
+			if (revision === this.#revision) {
+				this.oauthError = errorMessage(error);
+				try {
+					const status = await this.#broker.status();
+					if (revision === this.#revision) this.#applyStatus(status);
+				} catch { if (revision === this.#revision) this.brokerAvailable = false; }
+			}
+		} finally { if (revision === this.#revision) this.isCheckingToken = false; }
+	}
+
+	async signIn(token: string, remember = false): Promise<void> {
+		this.cancelSignInWithHf();
+		const revision = this.#revision;
+		this.isCheckingToken = true;
+		try {
+			const status = await this.#broker.signInPat(token.trim(), remember);
+			if (revision !== this.#revision) return;
+			this.#forgetRefused();
+			this.#applyStatus(status);
+			void this.loadDatasets();
+		} finally { if (revision === this.#revision) this.isCheckingToken = false; }
+	}
+
+	async #poll(id: string, revision: number): Promise<void> {
+		const expires = Date.now() + 10 * 60_000;
+		try {
+			while (this.#revision === revision && this.#flowId === id && Date.now() < expires) {
+				const result = await this.#broker.claimOAuth(id);
+				if (this.#revision !== revision || this.#flowId !== id) return;
+				if (result.state === 'complete' && result.status) {
+					this.#forgetRefused();
+					this.#applyStatus(result.status);
+					void this.loadDatasets();
+					return;
+				}
+				if (result.state === 'failed') throw new Error('Hugging Face sign-in was not completed.');
+				await new Promise(resolve => setTimeout(resolve, 750));
+			}
+		} catch (error) {
+			if (this.#revision === revision) this.oauthError = errorMessage(error);
+		} finally {
+			if (this.#revision === revision && this.#flowId === id) {
+				this.#saveFlow(null);
+				this.isSigningInWithHf = false;
+			}
+		}
+	}
+
+	async signInWithHuggingFace(popup: Window | null, remember = false): Promise<void> {
+		this.cancelSignInWithHf();
+		const revision = this.#revision;
 		this.oauthError = null;
 		this.isSigningInWithHf = true;
-
 		try {
-			await this.#oauth.start(popup);
+			const flow = await this.#broker.startOAuth(remember);
+			if (revision !== this.#revision) { void this.#broker.cancelOAuth(flow.id).catch(() => {}); return; }
+			const authorization = new URL(flow.authorizationUrl);
+			if (authorization.origin !== 'https://huggingface.co' || authorization.pathname !== '/oauth/authorize') throw new Error('Invalid authorization URL.');
+			this.#saveFlow(flow.id);
+			if (popup) { popup.location.href = authorization.href; void this.#poll(flow.id, revision); }
+			else if (typeof window !== 'undefined') window.location.assign(authorization.href);
 		} catch (error) {
-			this.#settle({ error: errorMessage(error), ok: false });
+			try { popup?.close(); } catch {}
+			if (revision === this.#revision) {
+				this.isSigningInWithHf = false;
+				this.oauthError = `${errorMessage(error)} ${HF_MESSAGE.SIGN_IN_FAILED_FALLBACK}`;
+			}
 		}
 	}
 
-	/** Signs in with Hugging Face in a popup of its own. For a click: a popup opened later is blocked. */
-	signInWithHuggingFacePopup(): void {
-		const popup = window.open(
-			HF_OAUTH_POPUP_BLANK_URL,
-			HF_OAUTH_POPUP_NAME,
-			HF_OAUTH_POPUP_FEATURES
-		);
-
-		void this.signInWithHuggingFace(popup);
+	signInWithHuggingFacePopup(remember = false): void {
+		const popup = window.open(HF_OAUTH_POPUP_BLANK_URL, HF_OAUTH_POPUP_NAME, HF_OAUTH_POPUP_FEATURES);
+		void this.signInWithHuggingFace(popup, remember);
 	}
+	async forgetRemembered(): Promise<void> { const revision = this.#revision; const status = await this.#broker.forget(); if (revision === this.#revision) this.#applyStatus(status); }
 
-	signOut(): void {
+	async signOut(): Promise<void> {
+		this.cancelSignInWithHf();
+		const revision = this.#revision;
 		this.#forgetAccount();
 		this.#forgetRefused();
-		this.#oauth.signOut();
-		// the next account has its own datasets
 		this.#rememberDataset(null);
+		try {
+			const status = await this.#broker.signOut();
+			if (revision === this.#revision) this.#applyStatus(status);
+		} catch (error) {
+			if (revision === this.#revision) this.oauthError = errorMessage(error);
+			throw error;
+		}
 	}
 
 	/**
@@ -339,17 +374,18 @@ export class HfAccount {
 	 * @returns The URL of the trace file on the Hub
 	 */
 	async uploadTrace(upload: HfTraceUpload): Promise<string> {
-		const token = await this.freshToken();
-
-		if (!token) throw new Error(HF_MESSAGE.SIGN_IN_REQUIRED);
+		if (!this.user) throw new Error(HF_MESSAGE.SIGN_IN_REQUIRED);
+		const revision = this.#revision;
+		const generation = this.#generation;
 
 		let url: string;
 
 		try {
-			url = await uploadTrace(token, upload);
+			url = await this.#broker.uploadTrace(upload);
+			if (revision !== this.#revision || generation !== this.#generation) throw new Error('Account changed.');
 		} catch (error) {
 			// the Hub says this dataset is not one the account can write to: stop offering it
-			if (error instanceof HfNotWritableError) {
+			if (revision === this.#revision && generation === this.#generation && error instanceof HfNotWritableError) {
 				this.#rememberShared(upload.repoId, false);
 				this.#rememberRefused(upload.repoId);
 
@@ -379,8 +415,9 @@ export class HfAccount {
 		this.user = null;
 		this.datasets = [];
 		this.hasListedDatasets = false;
-		this.#pastedToken = null;
-		writeStorage(this.#tokenKey, null);
+		this.#kind = null;
+		this.#scopes = [];
+		this.remembered = false;
 	}
 
 	/** Another sign-in may reach what the last one could not: its refusals are forgotten. */
@@ -414,16 +451,4 @@ export class HfAccount {
 		writeJsonStorage(this.#sharedKey, this.#shared);
 	}
 
-	/** A sign-in with Hugging Face ended, in this tab or another one. */
-	#settle(result: HfOAuthResult): void {
-		this.isSigningInWithHf = false;
-		this.oauthError = result.ok ? null : `${result.error} ${HF_MESSAGE.SIGN_IN_FAILED_FALLBACK}`;
-
-		if (!result.ok) return;
-
-		// one way of signing in at a time; the tab that came back stored the tokens
-		this.#forgetAccount();
-		this.#forgetRefused();
-		void this.restoreSession().then(() => this.loadDatasets());
-	}
 }

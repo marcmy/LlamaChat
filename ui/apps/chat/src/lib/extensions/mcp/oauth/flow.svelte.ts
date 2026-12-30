@@ -159,6 +159,10 @@ class McpOAuthFlow {
 		}
 
 		const { record, serverId } = found;
+		if (isHuggingFaceMcpUrl(record.serverUrl)) {
+			mcpOAuthStorage.remove(serverId);
+			return { closeWindow: pending.mode === McpOAuthFlowMode.POPUP, result: { ok: false, serverId, error: 'Use the local Hugging Face account to sign in again.' } };
+		}
 		const closeWindow = pending.mode === McpOAuthFlowMode.POPUP;
 		const failure = params.get('error');
 
@@ -264,6 +268,11 @@ class McpOAuthFlow {
 	 * one, this tab goes to the authorization page itself.
 	 */
 	async signIn(server: McpOAuthServer, popup: Window | null): Promise<void> {
+		if (isHuggingFaceMcpUrl(server.url)) {
+			popup?.close();
+			this.errors.set(server.id, 'Use the local Hugging Face account to sign in.');
+			return;
+		}
 		const useProxy = server.useProxy ?? false;
 		const mode = popup ? McpOAuthFlowMode.POPUP : McpOAuthFlowMode.REDIRECT;
 		const provider = new McpOAuthProvider({

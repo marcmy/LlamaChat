@@ -1,287 +1,78 @@
-import { HfOAuthSignIn, type HfOAuthResult } from '../src/index.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { HfBrokerClient } from '../src/index.js';
+import type { HfBrokerStatus } from '../src/index.js';
 
-const APP_URL = 'http://localhost:8080/';
-const STORAGE_KEY = 'test.hfOAuth';
-const SCOPE = 'openid profile contribute-repos';
-
-let requests: { body?: string; url: string }[];
-let results: HfOAuthResult[];
-let storage: Map<string, string>;
-let tokenResponse: () => Response;
-let registerResponse: () => Response;
-
-function json(body: unknown, status = 200): Response {
-	return new Response(JSON.stringify(body), { status });
+const empty: HfBrokerStatus = { user: null, kind: null, scopes: [], scopesKnown: false, remembered: false, rememberAvailable: true, generation: 1 };
+const signed: HfBrokerStatus = { ...empty, user: { name: 'fixture' }, kind: 'oauth', scopesKnown: true, scopes: ['openid', 'profile', 'read-mcp'], generation: 2 };
+function setup() {
+	const calls: { route: string; data: unknown }[] = [];
+	const handler = vi.fn(async (url: string, init?: RequestInit) => {
+		const route = new URL(url).pathname;
+		const body = init?.body ? JSON.parse(String(init.body)) : null;
+		calls.push({ route, data: body });
+		if (route.endsWith('/oauth/start')) return Response.json({ id: 'fixture-opaque-flow', authorizationUrl: 'https://huggingface.co/oauth/authorize?state=fixture' });
+		if (route.endsWith('/oauth/claim')) return Response.json({ state: 'complete', status: signed });
+		if (route.endsWith('/oauth/cancel')) return Response.json({ ok: true });
+		if (route.endsWith('/status')) return Response.json(empty);
+		if (route.endsWith('/restore')) return Response.json(signed);
+		if (route.endsWith('/signout')) return Response.json(empty);
+		return Response.json({}, { status: 404 });
+	});
+	const storage = new Map<string, string>();
+	const broker = new HfBrokerClient({
+		baseUrl: () => 'http://127.0.0.1:8081', bootstrap: async () => ({ csrfToken: 'fixture-csrf' }),
+		fetcher: handler,
+		storage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => { storage.set(key, value); }, removeItem: key => { storage.delete(key); } }
+	});
+	return { broker, calls, handler, storage };
 }
 
-function createSignIn(logoUrl?: string): HfOAuthSignIn {
-	return new HfOAuthSignIn({
-		callbackUrl: () => APP_URL,
-		clientName: 'Test app',
-		logoUrl,
-		onResult: (result) => results.push(result),
-		requiredScope: 'contribute-repos',
-		scopes: SCOPE.split(' '),
-		storageKey: STORAGE_KEY
+describe('OAuth sign-in through the local credential broker', () => {
+	it('starts without remember by default; the URL and non-authorizing flow ID are the only result', async () => {
+		const { broker, calls, storage } = setup();
+		const result = await broker.startOAuth();
+		expect(Object.keys(result).sort()).toEqual(['authorizationUrl', 'id']);
+		expect(calls[0].data).toEqual({ remember: false });
+		expect(new URL(result.authorizationUrl).origin).toBe('https://huggingface.co');
+		expect([...storage.values()]).toHaveLength(1);
+		expect(JSON.stringify([...storage])).not.toContain('fixture-opaque-flow');
 	});
-}
-
-function fakePopup() {
-	return { close: vi.fn(), location: { href: '' } };
-}
-
-function stored() {
-	return JSON.parse(storage.get(STORAGE_KEY) ?? '{}');
-}
-
-/** Starts a sign-in in a popup and returns the address Hugging Face would send it back to. */
-async function start(signIn: HfOAuthSignIn, popup = fakePopup()): Promise<URL> {
-	await signIn.start(popup as unknown as Window);
-
-	const callback = new URL(signIn.redirectUrl);
-
-	callback.searchParams.set('code', 'code-1');
-	callback.searchParams.set('state', new URL(popup.location.href).searchParams.get('state') ?? '');
-
-	return callback;
-}
-
-beforeEach(() => {
-	requests = [];
-	results = [];
-	storage = new Map();
-	registerResponse = () => json({ client_id: 'client-1' }, 201);
-	tokenResponse = () =>
-		json({
-			access_token: 'hf_oauth_a',
-			expires_in: 3600,
-			refresh_token: 'r1',
-			scope: SCOPE
-		});
-
-	vi.stubGlobal('localStorage', {
-		getItem: (key: string) => storage.get(key) ?? null,
-		setItem: (key: string, value: string) => void storage.set(key, value)
+	it('passes explicit remember consent only when selected', async () => {
+		const { broker, calls } = setup();
+		await broker.startOAuth(true);
+		expect(calls[0].data).toEqual({ remember: true });
 	});
-	vi.stubGlobal('window', {
-		history: { replaceState: vi.fn(), state: null },
-		location: { assign: vi.fn(), href: APP_URL, replace: vi.fn() }
+	it('does not exchange a callback code in the browser; only asks the broker to claim its flow', async () => {
+		const { broker, calls } = setup();
+		const flow = await broker.startOAuth();
+		const result = await broker.claimOAuth(flow.id);
+		expect(result.status?.user?.name).toBe('fixture');
+		expect(result.status?.scopes).toContain('read-mcp');
+		expect(calls[1].data).toEqual({ id: flow.id });
+		expect(JSON.stringify(calls)).not.toContain('codeVerifier');
+		expect(JSON.stringify(result)).not.toContain('accessToken');
 	});
-	vi.stubGlobal(
-		'fetch',
-		vi.fn(async (url: string, init?: RequestInit) => {
-			requests.push({ body: init?.body as string | undefined, url });
-
-			return url.endsWith('/oauth/register') ? registerResponse() : tokenResponse();
-		})
-	);
-});
-
-afterEach(() => {
-	vi.unstubAllGlobals();
-});
-
-describe('HfOAuthSignIn', () => {
-	it('signs in through a popup', async () => {
-		const signIn = createSignIn();
-		const popup = fakePopup();
-		const callback = await start(signIn, popup);
-		const authorization = new URL(popup.location.href);
-
-		expect(authorization.origin + authorization.pathname).toBe(
-			'https://huggingface.co/oauth/authorize'
-		);
-		expect(authorization.searchParams.get('redirect_uri')).toBe(`${APP_URL}?hf_oauth=1`);
-
-		expect(await signIn.complete(callback)).toEqual({
-			closeWindow: true,
-			result: { ok: true }
-		});
-		expect(results).toEqual([{ ok: true }]);
-		expect(signIn.accessToken).toBe('hf_oauth_a');
-		expect(await signIn.freshToken()).toBe('hf_oauth_a');
-
-		const exchange = new URLSearchParams(requests.at(-1)?.body);
-
-		expect(exchange.get('code')).toBe('code-1');
-		expect(exchange.get('code_verifier')).toMatch(/^[\w-]{43}$/);
+	it('cancels the exact pending broker flow', async () => {
+		const { broker, calls } = setup();
+		const flow = await broker.startOAuth();
+		await broker.cancelOAuth(flow.id);
+		expect(calls[1].data).toEqual({ id: flow.id });
 	});
-
-	it('sends this tab to the authorization page without a popup, then back', async () => {
-		const signIn = createSignIn();
-
-		window.location.href = `${APP_URL}#/chat/1`;
-		await signIn.start(null);
-
-		const authorization = new URL(vi.mocked(window.location.assign).mock.calls[0][0] as string);
-		const callback = new URL(signIn.redirectUrl);
-
-		callback.searchParams.set('code', 'code-1');
-		callback.searchParams.set('state', authorization.searchParams.get('state') ?? '');
-
-		expect(await signIn.complete(callback)).toEqual({
-			closeWindow: false,
-			result: { ok: true }
-		});
-		expect(window.location.replace).toHaveBeenCalledWith(`${APP_URL}#/chat/1`);
+	it('surfaces registration refusal without exposing upstream error details', async () => {
+		const { broker, handler } = setup();
+		handler.mockResolvedValueOnce(Response.json({ code: 'provider_rejected', error: 'hf_fixture_secret' }, { status: 400 }));
+		await expect(broker.startOAuth()).rejects.toThrow('Hugging Face refused');
 	});
-
-	it('ignores page loads that are not a callback, and callbacks it did not start', async () => {
-		const signIn = createSignIn();
-		const callback = await start(signIn);
-
-		callback.searchParams.set('state', 'forged');
-
-		expect(await signIn.complete(new URL(APP_URL))).toBeNull();
-		expect(await signIn.complete(callback)).toEqual({
-			closeWindow: false,
-			result: null
-		});
-		expect(requests.some((request) => request.url.endsWith('/oauth/token'))).toBe(false);
+	it('restores profile only and signs out without receiving tokens', async () => {
+		const { broker, calls } = setup();
+		expect((await broker.restore()).user?.name).toBe('fixture');
+		expect((await broker.signOut()).user).toBeNull();
+		expect(calls.map(call => call.route)).toEqual(['/api/v1/hf/restore', '/api/v1/hf/signout']);
 	});
-
-	it('reuses the registered client on the next sign-in', async () => {
-		const signIn = createSignIn();
-
-		await signIn.complete(await start(signIn));
-		signIn.signOut();
-		await start(signIn);
-
-		expect(requests.filter((request) => request.url.endsWith('/oauth/register'))).toHaveLength(1);
-		expect(stored().tokens).toBeUndefined();
-	});
-
-	it('registers again when the app gets a logo', async () => {
-		await start(createSignIn());
-		await start(createSignIn('https://example.com/logo.svg'));
-
-		const registrations = requests.filter((request) => request.url.endsWith('/oauth/register'));
-
-		expect(registrations).toHaveLength(2);
-		expect(JSON.parse(registrations[1].body ?? '{}').logo_uri).toBe('https://example.com/logo.svg');
-	});
-
-	it('says so on a page that is not secure, and registers nothing', async () => {
-		vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) });
-
-		const popup = fakePopup();
-
-		await expect(createSignIn().start(popup as unknown as Window)).rejects.toThrow('secure page');
-		expect(popup.close).toHaveBeenCalled();
-		expect(requests).toEqual([]);
-	});
-
-	it('closes the popup when Hugging Face will not register the app', async () => {
-		registerResponse = () => json({ error: 'invalid_redirect_uri' }, 400);
-
-		const popup = fakePopup();
-
-		await expect(createSignIn().start(popup as unknown as Window)).rejects.toThrow(
-			'does not allow signing in from'
-		);
-		expect(popup.close).toHaveBeenCalled();
-	});
-
-	it('refuses tokens without the scope the app needs', async () => {
-		tokenResponse = () => json({ access_token: 'hf_oauth_a', scope: 'openid profile' });
-
-		const signIn = createSignIn();
-		const outcome = await signIn.complete(await start(signIn));
-
-		expect(outcome?.result?.ok).toBe(false);
-		expect(signIn.accessToken).toBeNull();
-	});
-
-	it('says when the user turned the sign-in down', async () => {
-		const signIn = createSignIn();
-		const callback = await start(signIn);
-
-		callback.searchParams.delete('code');
-		callback.searchParams.set('error', 'access_denied');
-
-		expect((await signIn.complete(callback))?.result).toEqual({
-			error: 'The sign-in was cancelled.',
-			ok: false
-		});
-	});
-
-	it('renews an expired token with its refresh token', async () => {
-		tokenResponse = () =>
-			json({
-				access_token: 'hf_oauth_a',
-				expires_in: 0,
-				refresh_token: 'r1',
-				scope: SCOPE
-			});
-
-		const signIn = createSignIn();
-
-		await signIn.complete(await start(signIn));
-		tokenResponse = () => json({ access_token: 'hf_oauth_b', expires_in: 3600 });
-
-		expect(await signIn.freshToken()).toBe('hf_oauth_b');
-		expect(new URLSearchParams(requests.at(-1)?.body).get('grant_type')).toBe('refresh_token');
-		expect(stored().tokens).toMatchObject({
-			accessToken: 'hf_oauth_b',
-			refreshToken: 'r1'
-		});
-	});
-
-	it('takes the token another tab renewed when its own refresh is refused', async () => {
-		tokenResponse = () =>
-			json({
-				access_token: 'hf_oauth_a',
-				expires_in: 0,
-				refresh_token: 'r1',
-				scope: SCOPE
-			});
-
-		const signIn = createSignIn();
-
-		await signIn.complete(await start(signIn));
-		tokenResponse = () => {
-			const record = stored();
-
-			storage.set(
-				STORAGE_KEY,
-				JSON.stringify({
-					...record,
-					tokens: { accessToken: 'hf_oauth_c', refreshToken: 'r2' }
-				})
-			);
-
-			return json({ error: 'invalid_grant' }, 400);
-		};
-
-		expect(await signIn.freshToken()).toBe('hf_oauth_c');
-	});
-
-	it('forgets a sign-in whose refresh token Hugging Face turned down for good', async () => {
-		tokenResponse = () =>
-			json({ access_token: 'hf_oauth_a', expires_in: 0, refresh_token: 'r1', scope: SCOPE });
-
-		const signIn = createSignIn();
-
-		await signIn.complete(await start(signIn));
-		tokenResponse = () => json({ error: 'invalid_grant' }, 400);
-
-		expect(await signIn.freshToken()).toBeNull();
-		expect(stored().tokens).toBeUndefined();
-		// the registered client stays for the next sign-in
-		expect(stored().clientId).toBe('client-1');
-	});
-
-	it('keeps a sign-in it could not renew because Hugging Face failed', async () => {
-		tokenResponse = () =>
-			json({ access_token: 'hf_oauth_a', expires_in: 0, refresh_token: 'r1', scope: SCOPE });
-
-		const signIn = createSignIn();
-
-		await signIn.complete(await start(signIn));
-		tokenResponse = () => json({ error: 'unavailable' }, 503);
-
-		await expect(signIn.freshToken()).rejects.toThrow('Renewing the sign-in failed');
-		expect(stored().tokens).toMatchObject({ accessToken: 'hf_oauth_a', refreshToken: 'r1' });
+	it('rejects expired/replayed claim instead of retrying a mutation', async () => {
+		const { broker, handler } = setup();
+		handler.mockResolvedValueOnce(Response.json({ code: 'expired' }, { status: 409 }));
+		await expect(broker.claimOAuth('fixture-opaque-flow')).rejects.toThrow('expired');
+		expect(handler).toHaveBeenCalledTimes(1);
 	});
 });

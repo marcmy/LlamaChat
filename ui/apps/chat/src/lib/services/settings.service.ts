@@ -1,5 +1,6 @@
 import { CONFIG_LOCALSTORAGE_KEY, USER_OVERRIDES_LOCALSTORAGE_KEY } from '#lib/constants/index.ts';
 import { browser } from '$app/env';
+import { sanitizeHfMcpSettings } from '#lib/utils/mcp.ts';
 
 /**
  * SettingsService - localStorage persistence layer for settings
@@ -30,6 +31,11 @@ export class SettingsService {
 			const storedConfigRaw = localStorage.getItem(CONFIG_LOCALSTORAGE_KEY);
 			const isFirstVisit = storedConfigRaw === null;
 			const config = JSON.parse(storedConfigRaw || '{}') as Record<string, unknown>;
+			const cleanedServers = sanitizeHfMcpSettings(config.mcpServers);
+			if (cleanedServers !== config.mcpServers) {
+				config.mcpServers = cleanedServers;
+				try { localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config)); } catch {}
+			}
 			const userOverrides = JSON.parse(
 				localStorage.getItem(USER_OVERRIDES_LOCALSTORAGE_KEY) || '[]'
 			) as string[];
@@ -67,7 +73,7 @@ export class SettingsService {
 		if (!browser) return;
 
 		try {
-			localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify(config));
+			localStorage.setItem(CONFIG_LOCALSTORAGE_KEY, JSON.stringify({ ...config, mcpServers: sanitizeHfMcpSettings(config.mcpServers) }));
 			localStorage.setItem(USER_OVERRIDES_LOCALSTORAGE_KEY, JSON.stringify(userOverrides));
 		} catch (error) {
 			console.error('Failed to save config to localStorage:', error);

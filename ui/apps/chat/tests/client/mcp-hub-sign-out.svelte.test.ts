@@ -20,7 +20,7 @@ describe('signing out of an MCP server or of Hugging Face', () => {
 		vi.spyOn(mcpStore, 'disconnectServer').mockResolvedValue();
 		vi.spyOn(mcpStore, 'runHealthCheck').mockResolvedValue();
 		vi.spyOn(mcpOAuthFlow, 'signOut').mockResolvedValue();
-		vi.spyOn(huggingFace, 'signOut');
+		vi.spyOn(huggingFace, 'signOut').mockImplementation(async () => { huggingFace.user = null; });
 		stop = startSignIn();
 	});
 

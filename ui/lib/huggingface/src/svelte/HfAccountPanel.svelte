@@ -20,6 +20,7 @@
 	let { account, disabled = false, onSignOut = () => account.signOut() }: Props = $props();
 
 	let token = $state('');
+	let remember = $state(false);
 	let tokenError = $state<string | null>(null);
 
 	let user = $derived(account.user);
@@ -29,7 +30,9 @@
 	function handleSignInWithHf() {
 		tokenError = null;
 
-		account.signInWithHuggingFacePopup();
+		const retain = remember && account.rememberAvailable;
+		remember = false;
+		account.signInWithHuggingFacePopup(retain);
 	}
 
 	async function handleSignInWithToken(event: SubmitEvent) {
@@ -39,10 +42,12 @@
 
 		tokenError = null;
 
+		const entered = token;
+		const retain = remember && account.rememberAvailable;
+		remember = false;
+		token = '';
 		try {
-			await account.signIn(token);
-
-			token = '';
+			await account.signIn(entered, retain);
 		} catch (error) {
 			tokenError = errorMessage(error);
 		}
@@ -61,6 +66,10 @@
 			<Button {disabled} onclick={onSignOut} size="sm" variant="ghost">Sign out</Button>
 		</div>
 
+		{#if account.remembered}
+			<Button {disabled} onclick={() => void account.forgetRemembered().catch(error => { tokenError = errorMessage(error); })} size="sm" variant="ghost">Forget saved login</Button>
+		{/if}
+		{#if tokenError}<p class="text-caption text-destructive">{tokenError}</p>{/if}
 		{#if account.isReadOnly}
 			<p class="text-caption text-destructive">
 				{#if account.usesAccessToken}
@@ -76,6 +85,11 @@
 	</div>
 {:else}
 	<form class="flex flex-col gap-4" onsubmit={handleSignInWithToken}>
+		{#if account.brokerAvailable === false}
+			<p class="text-caption text-muted-foreground">Start the local agent service to sign in to Hugging Face.</p>
+		{:else if account.rememberAvailable}
+			<label class="flex items-center gap-2 text-caption"><input type="checkbox" bind:checked={remember} disabled={isBusy} /> Remember login securely on this computer</label>
+		{/if}
 		<div class="flex flex-col gap-2">
 			<Button disabled={isBusy} onclick={handleSignInWithHf} type="button" variant="outline">
 				{#if isSigningInWithHf}
@@ -129,7 +143,7 @@
 			<p class="text-caption text-muted-foreground">
 				<a class="underline" href={HF_NEW_TOKEN_URL} rel="noopener noreferrer" target="_blank">
 					Create a token with write access
-				</a>. It stays in this browser and goes to huggingface.co.
+				</a>. It is sent only to the local credential broker and never stored in this browser.
 			</p>
 
 			{#if tokenError}

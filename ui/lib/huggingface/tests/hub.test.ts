@@ -1,12 +1,12 @@
 import {
 	ensureDataset,
-	HF_REGULAR_FILE_MAX_BYTES,
-	HfNotWritableError,
 	listDatasets,
 	uploadTrace,
 	whoAmI
-} from '../src/index.js';
+} from '../src/hub.js';
+import { HfNotWritableError } from '../src/errors.js';
 import {
+	HF_REGULAR_FILE_MAX_BYTES,
 	HF_MS_PER_SECOND,
 	HF_REQUEST_TIMEOUT_MS,
 	HF_UPLOAD_MIN_BYTES_PER_SECOND

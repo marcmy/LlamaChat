@@ -1,0 +1,16 @@
+<!doctype html><meta charset="utf-8"><button id="session">Session</button><button id="remember">Remember</button>
+<script type="module">
+import { HfBrokerClient } from '/src/broker-client.ts';
+const base = new URLSearchParams(location.search).get('broker');
+window.broker = new HfBrokerClient({baseUrl: () => base, storage: sessionStorage,
+  bootstrap: async (tabId, url) => (await fetch(url + '/api/v1/hf/session', {method:'POST', credentials:'include', headers:{'Content-Type':'application/json', 'X-Llama-Agent-Client':'1','X-CSRF-Token':'fixture-agent'},body:JSON.stringify({tabId})})).json()
+});
+window.ready = true;
+window.flow = null;
+for (const remember of [false,true]) document.querySelector(remember ? '#remember' : '#session').onclick = async () => {
+  const popup = window.open('about:blank','hf-fixture','popup');
+  const flow = await window.broker.startOAuth(remember);
+  window.flow = flow.id;
+  popup.location.href = flow.authorizationUrl;
+};
+</script>

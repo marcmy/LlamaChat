@@ -1,3 +1,4 @@
+import { isHuggingFaceMcpUrl } from '@ggml-org/llama-huggingface';
 import { MCP_SERVER_ID_PREFIX } from '#lib/constants/index.ts';
 import type { MCPServerSettingsEntry } from '#lib/types/index.ts';
 
@@ -47,4 +48,33 @@ export function parseMcpServerSettings(rawServers: unknown): MCPServerSettingsEn
 			useProxy: Boolean((entry as { useProxy?: unknown })?.useProxy)
 		} satisfies MCPServerSettingsEntry;
 	});
+}
+
+
+/** Last-line persistence guard for HF account PATs, including settings imports and old backups.
+ * Only exact Hub endpoint bearer headers are removed; unrelated headers/settings remain untouched.
+ */
+export function sanitizeHfMcpSettings(raw: unknown): unknown {
+	let parsed: unknown = raw;
+	if (typeof raw === 'string') {
+		try { parsed = JSON.parse(raw); } catch { return raw; }
+	}
+	if (!Array.isArray(parsed)) return raw;
+	let changed = false;
+	const cleaned = parsed.map(entry => {
+		if (!entry || typeof entry !== 'object' || typeof entry.url !== 'string' || !isHuggingFaceMcpUrl(entry.url)) return entry;
+		const original = entry.headers;
+		let headers = original;
+		if (typeof original === 'string') {
+			try { headers = JSON.parse(original); } catch { return entry; }
+		}
+		if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return entry;
+		const kept = Object.fromEntries(Object.entries(headers).filter(([key, value]) =>
+			!(key.trim().toLowerCase() === 'authorization' && typeof value === 'string' && /^bearer\s+/i.test(value.trim()))
+		));
+		if (Object.keys(kept).length === Object.keys(headers).length) return entry;
+		changed = true;
+		return { ...entry, headers: typeof original === 'string' ? JSON.stringify(kept) : kept };
+	});
+	return changed ? (typeof raw === 'string' ? JSON.stringify(cleaned) : cleaned) : raw;
 }

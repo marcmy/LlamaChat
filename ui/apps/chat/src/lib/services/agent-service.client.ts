@@ -595,6 +595,26 @@ export class AgentServiceClient {
 		this.csrfToken = data.csrfToken ?? null;
 	}
 
+	/** Establish a dedicated HF broker session using the existing browser authentication. */
+	async bootstrapHuggingFace(tabId: string, expectedBase: string, retried = false): Promise<{ csrfToken: string }> {
+		if (new URL(this.baseUrl).origin !== expectedBase) throw new Error('Agent service changed.');
+		await this.ensureSession();
+		const response = await fetch(`${expectedBase}/api/v1/hf/session`, {
+			method: 'POST', credentials: 'include', redirect: 'error',
+			headers: {
+				'Content-Type': 'application/json', 'X-Llama-Agent-Client': '1',
+				'X-CSRF-Token': this.csrfToken ?? ''
+			},
+			body: JSON.stringify({ tabId })
+		});
+		if ((response.status === 401 || response.status === 403) && !retried) {
+			this.csrfToken = null;
+			return this.bootstrapHuggingFace(tabId, expectedBase, true);
+		}
+		if (!response.ok) throw new Error('Hugging Face requires the local agent service.');
+		return (await response.json()) as { csrfToken: string };
+	}
+
 	private async request<T>(method: string, path: string, body?: unknown, retried = false): Promise<T> {
 		await this.ensureSession();
 

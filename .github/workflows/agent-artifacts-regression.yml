@@ -67,3 +67,6 @@ jobs:
           grep -Eq '^ok [0-9]+ - Provider fixture routing only matches the expected HTTPS origin and path$' "$result"
           grep -Eq '^ok [0-9]+ - Provider adapters reach exact fixture endpoints and health probes$' "$result"
           grep -Eq '^ok [0-9]+ - Permission boundaries keep sympy_compute, run_workspace_tests, and browser_\* out of safe reads and Plan Mode$' "$result"
+      - name: Run local Hugging Face broker and credential vault regressions
+        working-directory: installation/agent-service
+        run: node --test tests/hf-broker.test.ts tests/hf-provider.test.ts tests/hf-broker-http.test.ts

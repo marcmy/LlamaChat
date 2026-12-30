@@ -1,4 +1,5 @@
 import type { HfOAuthFlowMode, HfTokenRole } from './enums.js';
+import type { HfBrokerTransport } from './broker-client.js';
 
 /** Tokens a sign-in got, as kept in the browser. */
 export interface HfOAuthTokens {
@@ -122,10 +123,9 @@ export interface HfTraceUpload extends HfTraceFile {
 // Account (./svelte)
 
 /** What the app tells the account about itself. */
-export interface HfAccountOptions extends Omit<
-	HfOAuthSignInOptions,
-	'onResult' | 'requiredScope' | 'storageKey'
-> {
+export interface HfAccountOptions {
+	/** Required authenticated local credential broker; there is no browser-token fallback. */
+	broker: HfBrokerTransport;
 	/**
 	 * The scope a share needs. A sign-in that was not granted it still signs in, for what else
 	 * the account is used for, and cannot share.
