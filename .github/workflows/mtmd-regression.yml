@@ -1,0 +1,71 @@
+name: Native MTMD regression
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/mtmd-regression.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "tools/mtmd/**"
+      - "tests/CMakeLists.txt"
+      - "tests/test-mtmd-*"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/mtmd-regression.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "tools/mtmd/**"
+      - "tests/CMakeLists.txt"
+      - "tests/test-mtmd-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-mtmd:
+    name: CPU MTMD API and Granite4 regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure native CPU MTMD tests
+        run: |
+          cmake -S . -B build-mtmd -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_BACKEND_DL=OFF \
+            -DGGML_CCACHE=OFF \
+            -DGGML_OPENMP=ON \
+            -DLLAMA_BUILD_COMMON=ON \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_MTMD=ON \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_UI=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF \
+            -DLLAMA_OPENSSL=OFF
+      - name: Build selected native MTMD tests
+        run: cmake --build build-mtmd --parallel 2 --target test-mtmd-c-api test-mtmd-impl test-mtmd-model
+      - name: Run C API and implementation tests
+        run: |
+          ctest --test-dir build-mtmd --output-on-failure --no-tests=error --timeout 120 -R '^test-mtmd-c-api$'
+          ctest --test-dir build-mtmd --output-on-failure --no-tests=error --timeout 120 -R '^test-mtmd-impl$'
+      - name: Run Granite4 synthetic projector regression
+        shell: bash
+        run: |
+          set -o pipefail
+          timeout 120s build-mtmd/bin/test-mtmd-model -p '^granite4_vision$' -v | tee build-mtmd/granite4-results.log
+          # The model executable can otherwise succeed when its filter finds no cases.
+          grep -Fx '1 OK, 0 FAIL, 0 TODO, 0 not covered' build-mtmd/granite4-results.log
