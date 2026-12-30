@@ -3164,22 +3164,11 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_CONV_TRANSPOSE_2D:
                     {
-                        const int64_t ne00 = node->src[0]->ne[0]; // W
-                        const int64_t ne01 = node->src[0]->ne[1]; // H
-                        const int64_t ne02 = node->src[0]->ne[2]; // Channels Out
-                        const int64_t ne03 = node->src[0]->ne[3]; // Channels In
-
-                        const int64_t ne10 = node->src[1]->ne[0]; // W
-                        const int64_t ne11 = node->src[1]->ne[1]; // H
-                        const int64_t ne12 = node->src[1]->ne[2]; // Channels In
-                        const int64_t ne13 = node->src[1]->ne[3]; // Batch
-
                         GGML_ASSERT(node->src[0]->type == GGML_TYPE_F16 || node->src[0]->type == GGML_TYPE_F32);
                         GGML_ASSERT(node->src[1]->type == GGML_TYPE_F32);
 
-                        cur += sizeof(float) * ne10 * ne11 * ne12 * ne13;
-                        cur += ggml_type_size(node->src[0]->type) * ne00 * ne01 * ne02 * ne03;
-
+                        size_t src_bytes;
+                        cur = ggml_conv_transpose_2d_work_size(node->src[0], node->src[1], &src_bytes);
                     } break;
                 case GGML_OP_TOP_K:
                     {

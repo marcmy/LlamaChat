@@ -22,7 +22,41 @@ static const size_t CACHE_LINE_SIZE_F32 = CACHE_LINE_SIZE/sizeof(float);
 // Work buffer size for im2col operations in CONV2D
 #define GGML_IM2COL_WORK_SIZE (16 * 1024 * 1024)
 
+// CONV_TRANSPOSE_2D packs both tensors into a contiguous scratch buffer, even
+// when their original strides differ. Share the checked byte count between
+// planning and execution; no intermediate element count is narrowed to int.
+static inline size_t ggml_conv_transpose_2d_packed_bytes(const struct ggml_tensor * t) {
+    bool empty = false;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        GGML_ASSERT(t->ne[d] >= 0);
+        empty |= t->ne[d] == 0;
+    }
+    if (empty) {
+        return 0;
+    }
+    size_t bytes = ggml_type_size(t->type);
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        GGML_ASSERT((uint64_t) t->ne[d] <= (size_t) PTRDIFF_MAX / bytes);
+        bytes *= (size_t) t->ne[d];
+    }
+    return bytes;
+}
+
+static inline size_t ggml_conv_transpose_2d_work_size(const struct ggml_tensor * kernel,
+                                                       const struct ggml_tensor * src, size_t * src_bytes) {
+    const size_t kernel_bytes = ggml_conv_transpose_2d_packed_bytes(kernel);
+    *src_bytes = ggml_conv_transpose_2d_packed_bytes(src);
+    GGML_ASSERT(*src_bytes <= (size_t) PTRDIFF_MAX - kernel_bytes);
+    return *src_bytes + kernel_bytes;
+}
+
 #ifdef __cplusplus
+// Coordinates are in the validated int64_t tensor domain. Used for window
+// rows and convolution output coordinates, whose products may exceed int32_t.
+static constexpr int64_t ggml_cpu_index_2d(int64_t row, int64_t stride, int64_t col) {
+    return row*stride + col;
+}
+
 extern "C" {
 #endif
 
