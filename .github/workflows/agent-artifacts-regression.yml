@@ -1,0 +1,56 @@
+name: Agent artifact regression
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/agent-artifacts-regression.yml"
+      - "installation/agent-service/**"
+      - "ui/lib/harness/**"
+      - "ui/apps/chat/src/lib/utils/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/agent-artifacts-regression.yml"
+      - "installation/agent-service/**"
+      - "ui/lib/harness/**"
+      - "ui/apps/chat/src/lib/utils/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  artifacts:
+    name: Agent artifact regression (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+      - name: Install and build service harness dependency
+        working-directory: ui/lib/harness
+        run: |
+          npm ci
+          npm run build
+      - name: Check artifact query code and run unit and integration tests
+        working-directory: installation/agent-service
+        run: |
+          node --check src/artifact-regex-worker.ts
+          node --check src/artifacts.ts
+          node --check src/http-server.ts
+          node --check src/tools.ts
+          node --test tests/phase34.unit.test.ts tests/phase34.integration.test.ts
