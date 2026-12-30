@@ -212,16 +212,32 @@ function isPortrait(mp4: string): boolean {
  * large enough to read. When the tests have descriptions, a video to a row instead, with its
  * title and description beside it.
  */
-function demoSection(
+export function demoSection(
   links: { description?: string; gif: string; mp4: string; title: string }[],
   sha: string,
   columns: number,
 ): string {
-  const preview = ({ gif, mp4, title }: (typeof links)[number]) =>
-    `[![${title.replace(/[[\]|]/g, "")}](${gif})](${mp4})`;
-  // a line break would end the table row, so it becomes one inside the cell
-  const cell = (text: string) =>
-    text.replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
+  const preview = ({ gif, mp4, title }: (typeof links)[number]) => {
+    const alt = title
+      .replace(/[[\]|]/g, "")
+      .replace(/\\/g, "\\\\")
+      .replace(/\r\n|[\r\n]/g, " ");
+    return `[![${alt}](${gif})](${mp4})`;
+  };
+  const lineBreaks = (text: string) => text.replace(/\r\n|[\r\n]/g, "<br>");
+  // Titles are text: escape literal backslashes as well as pipes, so a pipe
+  // following a backslash cannot become a column separator.
+  const cell = (text: string) => lineBreaks(text.replace(/[\\|]/g, "\\$&"));
+  // Descriptions are authored Markdown. Preserve its existing backslash
+  // escapes; add an escape only to a pipe that does not already have one.
+  const descriptionCell = (text: string) =>
+    lineBreaks(
+      text.replace(/\\+\|?|\|/g, (run) =>
+        run.endsWith("|") && run.length % 2 === 1
+          ? run.slice(0, -1) + "\\|"
+          : run,
+      ),
+    );
   const rows = Array.from(
     { length: Math.ceil(links.length / columns) },
     (_, i) => links.slice(i * columns, (i + 1) * columns),
@@ -235,7 +251,7 @@ function demoSection(
     "|---|---|",
     ...links.map(
       (l) =>
-        `| ${preview(l)} | **${cell(l.title)}**${l.description ? `<br><br>${cell(l.description)}` : ""} |`,
+        `| ${preview(l)} | **${cell(l.title)}**${l.description ? `<br><br>${descriptionCell(l.description)}` : ""} |`,
     ),
   ];
   const body = links.some((l) => l.description)

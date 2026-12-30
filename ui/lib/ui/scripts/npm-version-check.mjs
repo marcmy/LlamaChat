@@ -28,8 +28,23 @@ if (!name || !version) {
 	process.exit(1);
 }
 
-// @scoped/name goes in the registry path with only the slash escaped
-const url = `${REGISTRY}/${name.replace('/', '%2F')}`;
+// The registry lookup must name one package, optionally with a scope. Reject
+// malformed URL paths (including dot segments) rather than looking up another
+// resource. Keep legacy URL-friendly package name characters accepted.
+const packageNamePattern = /^(?:@[A-Za-z0-9._~!'()*-]+\/)?[A-Za-z0-9._~!'()*-]+$/;
+if (
+	typeof name !== 'string' ||
+	!packageNamePattern.test(name) ||
+	name.split('/').some((part) => part === '.' || part === '..')
+) {
+	console.error('Invalid package.json package name.');
+	process.exit(1);
+}
+
+// Encode the entire package name as one registry path component, retaining
+// the conventional leading @ and %2F separator for scoped package names.
+const encodedName = name.startsWith('@') ? '@' + encodeURIComponent(name.slice(1)) : encodeURIComponent(name);
+const url = `${REGISTRY}/${encodedName}`;
 let doc;
 try {
 	const res = await fetch(url);
