@@ -3,6 +3,7 @@
 #include "sampling.h"
 #include "log.h"
 #include "llama.h"
+#include "lookahead-ngram.h"
 
 #include <algorithm>
 #include <clocale>
@@ -17,24 +18,6 @@ struct ngram_data {
 
     std::vector<int> i_batch;
 
-    std::vector<llama_token> tokens;
-};
-
-// n-gram container
-struct ngram_container {
-    ngram_container(int n_vocab, int N, int G) {
-        cnt.resize(n_vocab);
-        head.resize(n_vocab);
-        tokens.resize(n_vocab * G * (N - 1));
-    }
-
-    int n_total = 0;
-
-    std::vector<int> cnt;
-    std::vector<int> head;
-
-    // [n_vocab][G][N - 1]
-    // for each token of the vocab, keep a ring-buffer of capacity G of n-grams of size N - 1
     std::vector<llama_token> tokens;
 };
 
@@ -72,6 +55,13 @@ int main(int argc, char ** argv) {
     auto * mem = llama_get_memory(ctx);
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
+    const auto ngram_layout = lookahead_ngram_layout::make(llama_vocab_n_tokens(vocab), N, G,
+        std::vector<llama_token>().max_size(), std::vector<int>().max_size());
+    if (!ngram_layout) {
+        LOG_ERR("%s: unsupported lookahead vocabulary/ring dimensions\n", __func__);
+        common_log_flush(common_log_main());
+        return 1;
+    }
 
     // Tokenize the prompt
     std::vector<llama_token> inp;
@@ -150,7 +140,7 @@ int main(int argc, char ** argv) {
                 tokens_j[j][i] = all[1 + rand() % (all.size() - 1)];
             } else {
                 // initialize with a sequence of increasing numbers
-                tokens_j[j][i] = 100 + i;
+                tokens_j[j][i] = ngram_layout->seed_token(i);
             }
         }
     }
@@ -164,7 +154,7 @@ int main(int argc, char ** argv) {
     }
 
     // here we keep adding new n-grams as we go
-    ngram_container ngrams_observed(llama_vocab_n_tokens(vocab), N, G);
+    ngram_container ngrams_observed(*ngram_layout);
 
     const auto t_dec_start = ggml_time_us();
 
@@ -230,7 +220,7 @@ int main(int argc, char ** argv) {
 
                 for (int j = 0; j < N - 1; j++) {
                     for (int g = 0; g < g_cur; g++) {
-                        const int idx = id*(N - 1)*G + g*(N - 1);
+                        const size_t idx = ngrams_observed.offset(id, g);
 
                         const llama_token t = ngrams_observed.tokens[idx + j];
 
@@ -341,7 +331,7 @@ int main(int argc, char ** argv) {
                 for (int i = 0; i < ngrams_observed.cnt[id]; i++) {
                     LOG("   - ngram %2d: ", i);
 
-                    const int idx = id*(N - 1)*G + i*(N - 1);
+                    const size_t idx = ngrams_observed.offset(id, i);
 
                     for (int j = 0; j < N - 1; j++) {
                         const std::string token_str = common_token_to_piece(ctx, ngrams_observed.tokens[idx + j]);
@@ -401,7 +391,7 @@ int main(int argc, char ** argv) {
                         bool is_unique = true;
 
                         for (int k = 0; k < ngrams_observed.cnt[ft]; ++k) {
-                            const int idx = ft*(N - 1)*G + k*(N - 1);
+                            const size_t idx = ngrams_observed.offset(ft, k);
 
                             bool is_match = true;
                             for (int j = 0; j < N - 1; ++j) {
@@ -423,7 +413,7 @@ int main(int argc, char ** argv) {
                     }
 
                     const int head = ngrams_observed.head[ft];
-                    const int idx  = ft*(N - 1)*G + head*(N - 1);
+                    const size_t idx = ngrams_observed.offset(ft, head);
 
                     for (int i = 0; i < N - 1; i++) {
                         ngrams_observed.tokens[idx + i] = ngram[i];
