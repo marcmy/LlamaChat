@@ -17,6 +17,7 @@
 #include <vector>
 #include <optional>
 #include <algorithm>
+#include <limits>
 
 #define FILENAME "jinja-value"
 
@@ -303,6 +304,16 @@ static void common_string_mark(const value & val, uint32_t & mark, bool & has_st
     }
 }
 
+// Keep every indentation width representable throughout the existing recursion
+// limit. Validate the original integer before narrowing or producing any output.
+static int checked_json_indent(int64_t indent) {
+    constexpr int max_indent = std::numeric_limits<int>::max() / JINJA_RECURSIVE_LIMIT;
+    if (indent > max_indent) {
+        throw std::runtime_error("JSON indentation exceeds supported width");
+    }
+    return indent < 0 ? -1 : static_cast<int>(indent);
+}
+
 static value tojson(const func_args & args) {
     args.ensure_count(1, 5);
     value val_ascii      = args.get_kwarg_or_pos("ensure_ascii", 1);
@@ -316,7 +327,7 @@ static value tojson(const func_args & args) {
         value_t::stats_t::mark_used(val_input, true);
     }
     if (is_val<value_int>(val_indent)) {
-        indent = static_cast<int>(val_indent->as_int());
+        indent = checked_json_indent(val_indent->as_int());
     }
     const bool sort_keys = val_sort->as_bool(); // undefined == false
     const bool ensure_ascii = val_ascii->as_bool(); // undefined == false
@@ -1948,8 +1959,10 @@ static std::string float_json(double val) {
 // recursively convert value to JSON string
 // TODO: avoid circular references
 static void value_to_json_internal(std::ostringstream & oss, const value & val, int curr_lvl, int indent, const std::string_view item_sep, const std::string_view key_sep, bool sort_keys) {
-    auto indent_str = [indent, curr_lvl]() -> std::string {
-        return (indent > 0) ? std::string(curr_lvl * indent, ' ') : "";
+    auto indent_str = [indent](int level) -> std::string {
+        // Containers only reach this helper below the recursion limit; their
+        // child indentation is at most JINJA_RECURSIVE_LIMIT levels deep.
+        return (indent > 0) ? std::string(static_cast<size_t>(level) * static_cast<size_t>(indent), ' ') : "";
     };
     auto newline = [indent]() -> std::string {
         return (indent >= 0) ? "\n" : "";
@@ -1993,14 +2006,14 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val, 
         if (!arr.empty()) {
             oss << newline();
             for (size_t i = 0; i < arr.size(); ++i) {
-                oss << indent_str() << (indent > 0 ? std::string(indent, ' ') : "");
+                oss << indent_str(curr_lvl + 1);
                 value_to_json_internal(oss, arr[i], curr_lvl + 1, indent, item_sep, key_sep, sort_keys);
                 if (i < arr.size() - 1) {
                     oss << item_sep;
                 }
                 oss << newline();
             }
-            oss << indent_str();
+            oss << indent_str(curr_lvl);
         }
         oss << "]";
     } else if (is_val<value_object>(val)) {
@@ -2019,7 +2032,7 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val, 
             oss << newline();
             size_t i = 0;
             for (const auto & [key, item] : items) {
-                oss << indent_str() << (indent > 0 ? std::string(indent, ' ') : "");
+                oss << indent_str(curr_lvl + 1);
                 value_to_json_internal(oss, mk_val<value_string>(key), curr_lvl + 1, indent, item_sep, key_sep, sort_keys);
                 oss << key_sep;
                 value_to_json_internal(oss, item, curr_lvl + 1, indent, item_sep, key_sep, sort_keys);
@@ -2029,7 +2042,7 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val, 
                 oss << newline();
                 ++i;
             }
-            oss << indent_str();
+            oss << indent_str(curr_lvl);
         }
         oss << "}";
     } else {
@@ -2039,7 +2052,7 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val, 
 
 std::string value_to_json(const value & val, int indent, const std::string_view item_sep, const std::string_view key_sep, bool sort_keys) {
     std::ostringstream oss;
-    value_to_json_internal(oss, val, 0, indent, item_sep, key_sep, sort_keys);
+    value_to_json_internal(oss, val, 0, checked_json_indent(indent), item_sep, key_sep, sort_keys);
     JJ_DEBUG("value_to_json: result=%s", oss.str().c_str());
     return oss.str();
 }

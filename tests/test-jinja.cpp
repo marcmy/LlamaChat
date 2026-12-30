@@ -6,6 +6,7 @@
 #include <array>
 #include <fstream>
 #include <iterator>
+#include <limits>
 
 #include "chat-tts-norm.h"
 #include "json.h"
@@ -1573,6 +1574,58 @@ static void test_filters(testing & t) {
         {{"data", {{"a", 1}, {"b", json::array({1, 2})}}}},
         "{\n    \"a\": 1,\n    \"b\": [\n        1,\n        2\n    ]\n}"
     );
+
+    if (!g_python_mode) {
+        // Stay within the formatter's signed width domain at every supported depth.
+        const int max_indent = std::numeric_limits<int>::max() / JINJA_RECURSIVE_LIMIT;
+        const std::string too_wide = std::to_string(max_indent + 1);
+        const std::string error = "JSON indentation exceeds supported width";
+        test_template_error(t, "tojson rejects wrapped positive indentation",
+            "{{ [1]|tojson(indent=4294967298) }}", error);
+        test_template_error(t, "tojson rejects wrapped positional indentation",
+            "{{ [1]|tojson(false, 4294967296) }}", error);
+        test_template_error(t, "tojson rejects excessive positive indentation before rendering",
+            "{{ 1|tojson(indent=" + too_wide + ") }}", error);
+        test_template_error(t, "tojson rejects maximum int64 indentation",
+            "{{ 1|tojson(indent=9223372036854775807) }}", error);
+        test_template(t, "tojson large negative indentation remains compact",
+            "{{ [1, 2]|tojson(indent=-4294967294) }}", json::object(), "[1, 2]");
+        test_template(t, "tojson zero indentation preserves line breaks",
+            "{{ [1, {'a': 2}]|tojson(indent=0) }}", json::object(),
+            "[\n1,\n{\n\"a\": 2\n}\n]");
+        test_template(t, "tojson maximum supported indent accepted for scalar",
+            "{{ 1|tojson(indent=" + std::to_string(max_indent) + ") }}", json::object(), "1");
+        t.test("direct JSON formatter validates width without allocating", [=](testing & t) {
+            auto scalar = jinja::mk_val<jinja::value_int>(1);
+            bool rejected = false;
+            try {
+                jinja::value_to_json(scalar, max_indent + 1);
+            } catch (const std::runtime_error & e) {
+                rejected = std::string(e.what()).find(error) != std::string::npos;
+            }
+            t.assert_true("direct unsupported indent rejected", rejected);
+            t.assert_true("direct boundary accepted", jinja::value_to_json(scalar, max_indent) == "1");
+        });
+        t.test("direct JSON formatter preserves deepest supported indentation", [](testing & t) {
+            jinja::value nested = jinja::mk_val<jinja::value_int>(1);
+            std::string expected = "1";
+            const int indent = 3;
+            for (int level = JINJA_RECURSIVE_LIMIT - 1; level >= 0; --level) {
+                nested = jinja::mk_val<jinja::value_array>(std::vector<jinja::value>{nested});
+                expected = "[\n" + std::string((level + 1) * indent, ' ') + expected +
+                           "\n" + std::string(level * indent, ' ') + "]";
+            }
+            t.assert_true("depth-limit whitespace", jinja::value_to_json(nested, indent) == expected);
+            nested = jinja::mk_val<jinja::value_array>(std::vector<jinja::value>{nested});
+            bool rejected = false;
+            try {
+                jinja::value_to_json(nested, indent);
+            } catch (const std::runtime_error & e) {
+                rejected = std::string(e.what()).find("levels deep") != std::string::npos;
+            }
+            t.assert_true("existing depth limit unchanged", rejected);
+        });
+    }
 
     test_template(t, "tojson separators=(',',':')",
         "{{ data|tojson(separators=(',',':')) }}",
