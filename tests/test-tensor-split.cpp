@@ -71,7 +71,9 @@ static void test_glm(uint32_t heads, uint32_t dim, uint32_t conv, size_t devices
     const int64_t state = inner * (conv - 1);
     if (replay) {
         // Pending columns use the same whole-head granularity, not a conv-window stride.
-        expect_segments(f.split("cache_r_l0", inner * 15), devices, 0, {{inner, 15}}, {gran});
+        // Replay retains the full window and at least the pending sequence slots.
+        const uint32_t cols = 3 * (conv - 1 + 2);
+        expect_segments(f.split("cache_r_l0", inner * cols), devices, 0, {{inner, cols}}, {gran});
         for (const auto * name : {"cache_spk_l0", "cache_spv_l0", "cache_spgb_l0"}) {
             expect_segments(f.split(name, inner * 3), devices, 0, {{inner, 3}}, {gran});
         }
@@ -120,6 +122,8 @@ int main(int argc, char ** argv) {
     run("controls", [] {
         test_glm(32, 128, 4, 3, false);
         test_glm(32, 128, 4, 3, true);
+        test_glm(32, 128, 2, 3, true);
+        test_glm(32, 128, 5, 2, true);
         test_qkv(LLM_ARCH_QWEN35, 16, 4, 64, 64, true);
         test_qkv(LLM_ARCH_FALCON, 16, 4, 64, 64, false);
         test_qkv(LLM_ARCH_MIMO2, 16, 4, 64, 32, false);
@@ -133,6 +137,11 @@ int main(int argc, char ** argv) {
         test_qkv(LLM_ARCH_QWEN35, 65536, 8, 65536, 65536, true);
     });
     run("qkv-width", [] { test_qkv(LLM_ARCH_MIMO2, 65536, 8, 65536, 32768, false); });
+    run("undersized-replay", [] {
+        fixture f(LLM_ARCH_GLM5_NEXT, 32, 0, 128, 128, 2);
+        // One column short of the non-replay history is not a replay layout.
+        expect_rejected(f, "cache_r_l0", int64_t{32} * 128 * 3 * 2);
+    });
     run("invalid-head-ratio", [] {
         fixture f(LLM_ARCH_FALCON, 1, 2, 128, 128, 2);
         expect_rejected(f, "blk.0.attn_qkv.bias", 640);
@@ -145,6 +154,9 @@ int main(int argc, char ** argv) {
         fixture kernel(LLM_ARCH_GLM5_NEXT, 4, 0, 128, 1, 2);
         kernel.model->hparams.ssm_d_conv = 0;
         expect_rejected(kernel, "cache_r_l0", 384);
+        fixture empty_window(LLM_ARCH_GLM5_NEXT, 4, 0, 128, 1, 2);
+        empty_window.model->hparams.ssm_d_conv = 1;
+        expect_rejected(empty_window, "cache_r_l0", 0);
         fixture repeats(LLM_ARCH_GLM5_NEXT, 1, 0, 128, 1, 2);
         expect_rejected(repeats, "cache_spk_l0", int64_t{128} * (int64_t{UINT32_MAX} + 1));
         fixture truncated(LLM_ARCH_FALCON, 65536, 65536, 65536, 65536, 2);

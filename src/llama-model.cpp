@@ -815,9 +815,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // the conv state holds the q, k and v windows one after the other
             const int64_t d_inner         = glm_inner_size(il);
             const int64_t conv_state_size = glm_conv_state_size(d_inner);
-            if (tensor->ne[axis] != split_mul(3, conv_state_size)) {
-                // replay: q, k and v histories [d_inner, window + pending], every column is a block of heads
-                if (tensor->ne[axis] % split_mul(3, d_inner) != 0) {
+            const int64_t snapshot_size   = split_mul(3, conv_state_size);
+            if (tensor->ne[axis] != snapshot_size) {
+                // replay: q, k and v histories [d_inner, window + pending], every column is a block of heads.
+                // Replay extends the complete snapshot window; a smaller (possibly wrapped) width is not replay.
+                if (tensor->ne[axis] < snapshot_size || tensor->ne[axis] % split_mul(3, d_inner) != 0) {
                     throw std::runtime_error("invalid KDA convolution replay layout for " + tensor_name);
                 }
                 return glm_repeated_segment(d_inner, tensor->ne[axis]);
