@@ -43,6 +43,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Run Hexagon diagnostic host regression
+        run: |
+          cc -std=c11 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -I tests/hexagon-stubs -I ggml/src/ggml-hexagon/htp \
+            tests/test-hex-dump.c -o "$RUNNER_TEMP/test-hex-dump"
+          "$RUNNER_TEMP/test-hex-dump"
       - name: Configure CPU tests
         run: |
           cmake -S . -B build -G Ninja \
