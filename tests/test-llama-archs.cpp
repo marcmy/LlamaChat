@@ -199,6 +199,7 @@ static void usage(char ** argv) {
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
 #ifdef LLAMA_TEST_MODEL_METADATA
     LOG("  --qwen-gdn               Validate Qwen GDN metadata and run small CPU inference controls\n");
+    LOG("  --indexer-metadata        Validate sparse indexer projection metadata\n");
     LOG("  --dflash2-metadata       Validate DFlash2 selector lattice metadata\n");
     LOG("  --t5-bucket-metadata     Validate T5 relative attention buckets\n");
 #endif
@@ -1575,6 +1576,138 @@ static int test_qwen_gdn_metadata(size_t seed, float stdev) {
     return ok ? 0 : 1;
 }
 
+// Verify real model metadata and virtual no-allocation tensor descriptors;
+// malformed model data never needs to be materialized.
+static int test_indexer_metadata(size_t seed, float stdev) {
+    const llm_arch arches[] = {
+        LLM_ARCH_DEEPSEEK32, LLM_ARCH_DOTS3NOTE, LLM_ARCH_GLM_DSA, LLM_ARCH_GLM_LOOP, LLM_ARCH_MINIMAX_M3,
+    };
+    struct geometry {
+        const char * name;
+        uint32_t heads, width;
+        bool descriptor;
+    };
+    const geometry cases[] = {
+        {"wrapped-projection", 65537, 65536, true},
+        {"signed-projection-width", 32768, 65536, false},
+        {"zero-head-count", 0, 128, false},
+        {"zero-head-width", 64, 0, false},
+        {"short-rotary-head", 64, 1, false},
+    };
+    bool ok = true;
+    for (llm_arch arch : arches) {
+        auto params = llama_model_default_params();
+        params.no_alloc = true;
+        auto no_data = [](ggml_tensor *, void *) { GGML_ABORT("metadata test must not allocate tensors"); };
+        auto load_metadata = [&](gguf_context * data) {
+            std::vector<std::string> splits;
+            llama_model_loader loader(data, no_data, nullptr, "", splits, nullptr,
+                    params.load_mode, params.check_tensors, params.no_alloc, params.load_mtp, nullptr, nullptr);
+            llama_model_ptr model(llama_model_create(loader, params));
+            model->load_hparams(loader);
+            return model;
+        };
+        auto ordinary = get_gguf_ctx(arch, true);
+        auto normal_metadata = load_metadata(ordinary.get());
+        GGML_ASSERT(normal_metadata->hparams.indexer_n_head > 0 && normal_metadata->hparams.indexer_head_size > 0);
+        for (const auto & c : cases) {
+            auto data = get_gguf_ctx(arch, true);
+            kv_writer ms(arch, data.get());
+            ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, c.heads);
+            ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, c.width);
+            llama_model_ptr accepted;
+            try {
+                accepted = load_metadata(data.get());
+            } catch (const std::runtime_error & err) {
+                GGML_ASSERT(std::strstr(err.what(), "indexer") != nullptr);
+                llama_model_ptr rejected(llama_model_init_from_user(data.get(), no_data, nullptr, params));
+                GGML_ASSERT(!rejected);
+                printf("%s rejected %s before tensors\n", llama_arch_name(arch), c.name);
+                continue;
+            }
+            fprintf(stderr, "%s accepted malformed %s\n", llama_arch_name(arch), c.name);
+            if (c.descriptor) {
+                // A virtual model creates descriptors with a zero-byte
+                // dummy buffer. The old flattened shape is observably wrong.
+                llama_model_ptr virtual_model(llama_model_init_from_user(data.get(), no_data, nullptr, params));
+                GGML_ASSERT(virtual_model);
+                const ggml_tensor * projection = nullptr;
+                for (const auto & layer : virtual_model->layers) {
+                    projection = arch == LLM_ARCH_MINIMAX_M3 ? layer.index_q_proj : layer.indexer_attn_q_b;
+                    if (projection) {
+                        break;
+                    }
+                }
+                GGML_ASSERT(projection);
+                fprintf(stderr, "%s actual noalloc projection=%" PRId64 ", required=%" PRIu64 "\n",
+                        llama_arch_name(arch), projection->ne[1], uint64_t(c.heads)*c.width);
+            }
+            ok = false;
+        }
+
+        {
+            // Metadata-only near-boundary shape. Keep the architecture's
+            // normal head count; do not allocate or compute the huge row.
+            auto boundary = get_gguf_ctx(arch, true);
+            kv_writer ms(arch, boundary.get());
+            const uint32_t heads = normal_metadata->hparams.indexer_n_head;
+            const uint32_t head_width = uint32_t(INT32_MAX) / heads;
+            ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, head_width);
+            auto accepted = load_metadata(boundary.get());
+            GGML_ASSERT(uint64_t(accepted->hparams.indexer_n_head)*accepted->hparams.indexer_head_size ==
+                        uint64_t(heads)*head_width);
+            printf("%s valid signed projection boundary (metadata only)\n", llama_arch_name(arch));
+        }
+        if (arch == LLM_ARCH_MINIMAX_M3) {
+            auto wrong_groups = get_gguf_ctx(arch, true);
+            kv_writer ms(arch, wrong_groups.get());
+            ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, normal_metadata->hparams.indexer_n_head + 1);
+            try {
+                auto accepted = load_metadata(wrong_groups.get());
+                fprintf(stderr, "MiniMax-M3 accepted mismatched GQA indexer groups\n");
+                ok = false;
+            } catch (const std::runtime_error & err) {
+                GGML_ASSERT(std::strstr(err.what(), "indexer requires one head per GQA group") != nullptr);
+                llama_model_ptr rejected(llama_model_init_from_user(wrong_groups.get(), no_data, nullptr, params));
+                GGML_ASSERT(!rejected);
+                printf("MiniMax-M3 rejected mismatched GQA indexer groups before tensors\n");
+            }
+        }
+        if (arch == LLM_ARCH_MINIMAX_M3 || arch == LLM_ARCH_DOTS3NOTE) {
+            auto unused = get_gguf_ctx(arch, true);
+            kv_writer ms(arch, unused.get());
+            const uint32_t n_layer = normal_metadata->hparams.n_layer();
+            ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES, std::vector<uint32_t>(n_layer, 0));
+            if (arch == LLM_ARCH_DOTS3NOTE) {
+                ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>(n_layer, 1));
+            }
+            ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, 0u);
+            auto accepted = load_metadata(unused.get());
+            GGML_ASSERT(accepted->hparams.indexer_n_head == 0);
+            llama_model_ptr virtual_model(llama_model_init_from_user(unused.get(), no_data, nullptr, params));
+            GGML_ASSERT(virtual_model);
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                GGML_ASSERT(!virtual_model->layers[il].indexer_attn_q_b && !virtual_model->layers[il].index_q_proj);
+            }
+            printf("%s unused indexer metadata accepted with no projection tensors\n", llama_arch_name(arch));
+        }
+
+        // Real CPU controls: keep normal architecture-specific head geometry.
+        auto [model, ctx] = get_model_and_ctx(ordinary.get(), nullptr, seed, stdev, {});
+        const auto logits = get_logits(model.get(), ctx.get(), {1, 2, 3, 4, 5});
+        GGML_ASSERT(!logits.empty());
+        uint64_t hash = 1469598103934665603ull;
+        for (const float x : logits) {
+            GGML_ASSERT(std::isfinite(x));
+            uint32_t bits;
+            std::memcpy(&bits, &x, sizeof(bits));
+            hash = (hash ^ bits)*1099511628211ull;
+        }
+        printf("Indexer control %s %zu %016" PRIx64 "\n", llama_arch_name(arch), logits.size(), hash);
+    }
+    return ok ? 0 : 1;
+}
+
 #endif
 
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
@@ -2891,6 +3024,7 @@ int main(int argc, char ** argv) {
     bool kv_shift = false;
 #ifdef LLAMA_TEST_MODEL_METADATA
     bool qwen_gdn = false;
+    bool indexer_metadata = false;
     bool dflash2_metadata = false;
     bool t5_bucket_metadata = false;
 #endif
@@ -2976,6 +3110,8 @@ int main(int argc, char ** argv) {
 #ifdef LLAMA_TEST_MODEL_METADATA
         } else if (strcmp(argv[i], "--qwen-gdn") == 0) {
             qwen_gdn = true;
+        } else if (strcmp(argv[i], "--indexer-metadata") == 0) {
+            indexer_metadata = true;
         } else if (strcmp(argv[i], "--dflash2-metadata") == 0) {
             dflash2_metadata = true;
         } else if (strcmp(argv[i], "--t5-bucket-metadata") == 0) {
@@ -3008,6 +3144,9 @@ int main(int argc, char ** argv) {
         }
         if (qwen_gdn) {
             return test_qwen_gdn_metadata(seed, stdev);
+        }
+        if (indexer_metadata) {
+            return test_indexer_metadata(seed, stdev);
         }
 #endif
         if (kv_shift) {
