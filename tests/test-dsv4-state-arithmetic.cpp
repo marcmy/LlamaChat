@@ -107,8 +107,9 @@ static void test_plans(llm_arch arch, uint32_t rollback) {
         const uint32_t total = rows * (1 + rollback);
         GGML_ASSERT(plan.state_restore_src_idxs.size() == (rollback ? rows : 0));
         GGML_ASSERT(plan.state_restore_dst_idxs.size() == (rollback ? rows : 0));
-        GGML_ASSERT(plan.state_snapshot_src_idxs.size() == rollback * rows);
-        GGML_ASSERT(plan.state_snapshot_dst_idxs.size() == rollback * rows);
+        const uint64_t snapshot_rows = uint64_t(rollback) * rows;
+        GGML_ASSERT(plan.state_snapshot_src_idxs.size() == snapshot_rows);
+        GGML_ASSERT(plan.state_snapshot_dst_idxs.size() == snapshot_rows);
         GGML_ASSERT(plan.n_visible.size() == n_tokens);
         uint64_t checksum = 0;
         const auto check_idxs = [&](const std::vector<int32_t> & values, uint32_t bound) {
