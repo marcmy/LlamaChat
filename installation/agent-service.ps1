@@ -8,7 +8,8 @@ param(
 )
 
 $script:AgentEntry = "$PSScriptRoot\agent-service\src\index.ts"
-$script:NodeExe    = 'C:\Program Files\nodejs\node.exe'
+# the downloaded package brings its own Node.js
+$script:NodeExe    = if (Test-Path "$PSScriptRoot\node\node.exe") { "$PSScriptRoot\node\node.exe" } else { 'C:\Program Files\nodejs\node.exe' }
 $script:DefaultDataDir = if ($DataDir) { $DataDir } else { Join-Path $env:LOCALAPPDATA 'llama-cpp-agent' }
 
 function Get-AgentHealth {
@@ -85,7 +86,7 @@ function Start-LocalAgentService {
     }
   }
   # Ctrl+Alt+Shift+Esc stops computer use from anywhere; '0' gives the key back
-  $env:AGENT_STOP_KEY = '1'
+  if (-not $env:AGENT_STOP_KEY) { $env:AGENT_STOP_KEY = '1' }
   $args = @($script:AgentEntry, '--port', "$Port", '--llama-url', $LlamaUrl, '--data-dir', $targetDataDir)
   $quotedArgs = ($args | ForEach-Object {
     if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }

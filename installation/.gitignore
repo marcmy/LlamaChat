@@ -1,5 +1,6 @@
 ﻿# Allow only project files at the install root.
 /*
+!/release/
 !/.gitignore
 !/README.md
 !/*.ps1
