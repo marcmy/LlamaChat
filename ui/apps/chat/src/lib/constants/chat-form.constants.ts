@@ -25,6 +25,12 @@ export const CHAT_FORM_PICKER_WIDTH_CLASS =
  */
 export const CHAT_FORM_PATH_PICKER_WIDTH_CLASS = 'w-[min(36rem,var(--bits-popover-anchor-width))]';
 export const NEW_CHAT_DRAFT_KEY = '__new_chat__';
+/** How long after a change the typed text is saved, so a burst of typing is one write. */
+export const DRAFT_SAVE_DELAY_MS = 400;
+/** Saved texts kept at most, the ones changed last. */
+export const DRAFT_SAVED_MAX_COUNT = 200;
+/** All saved texts together, in characters: local storage is small and holds the settings too. */
+export const DRAFT_SAVED_MAX_CHARS = 1_000_000;
 /** What a markdown link's target ends with: `[name](target)`. */
 export const MARKDOWN_LINK_TARGET_END = ')';
 /** The toast when a file picked with an `@` mention cannot be read from the server. */

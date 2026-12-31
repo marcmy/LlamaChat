@@ -11,13 +11,15 @@ import {
 import { CODE_BLOCK_NAMES, collectBlocks, type MarkdownBlock } from './markdown-blocks';
 import { syntaxTree } from '@codemirror/language';
 import {
+	EditorSelection,
 	type EditorState,
 	type Extension,
+	Prec,
 	type Range,
 	StateEffect,
 	StateField
 } from '@codemirror/state';
-import { Decoration, type DecorationSet, EditorView, WidgetType } from '@codemirror/view';
+import { Decoration, type DecorationSet, EditorView, keymap, WidgetType } from '@codemirror/view';
 
 export interface MarkdownLivePreviewOptions extends MarkdownBlockWidgetOptions {
 	/**
@@ -158,6 +160,67 @@ function buildPreview(
 	};
 }
 
+/**
+ * Moves the cursor one line up or down into a rendered block, or extends the selection there
+ * (`extend`). The editor's own movement goes by what is on screen, where a rendered block is one
+ * piece, so it would skip the block with all its lines. This goes to the line of text next to the
+ * cursor instead, which turns the block raw. Any other move is left to the editor.
+ */
+function moveIntoRendered(
+	view: EditorView,
+	{ blocks, raw }: LivePreview,
+	forward: boolean,
+	extend: boolean
+): boolean {
+	const { doc, selection } = view.state;
+	const { main } = selection;
+
+	// arrows without Shift collapse a selection
+	if (selection.ranges.length > 1 || (!extend && !main.empty)) return false;
+
+	const line = doc.lineAt(main.head);
+	const number = line.number + (forward ? 1 : -1);
+
+	if (number < 1 || number > doc.lines) return false;
+
+	const target = doc.line(number);
+
+	if (!blocks.some((block, i) => !raw[i] && block.from <= target.to && block.to >= target.from)) {
+		return false;
+	}
+
+	const next = view.moveVertically(main, forward).head;
+
+	// a wrapped line has another row to go to first
+	if (next !== main.head && next >= line.from && next <= line.to) return false;
+
+	const left = view.contentDOM.getBoundingClientRect().left;
+	const goal =
+		main.goalColumn ?? (view.coordsAtPos(main.head, main.assoc || 1)?.left ?? left) - left;
+	const moveTo = (head: number) =>
+		view.dispatch({
+			scrollIntoView: true,
+			// a bare range would lose the column to keep on the next move
+			selection: EditorSelection.create([
+				extend
+					? EditorSelection.range(main.anchor, head, goal)
+					: EditorSelection.cursor(head, 0, undefined, goal)
+			]),
+			userEvent: 'select'
+		});
+	const edge = forward ? target.from : target.to;
+
+	moveTo(edge);
+
+	// the line shows as text now, so the column can be found in its nearest row
+	const row = view.coordsAtPos(edge, forward ? 1 : -1);
+	const pos = row && view.posAtCoords({ x: left + goal, y: (row.top + row.bottom) / 2 }, false);
+
+	if (pos !== null && pos !== edge && pos >= target.from && pos <= target.to) moveTo(pos);
+
+	return true;
+}
+
 export function markdownLivePreview(options: MarkdownLivePreviewOptions = {}): Extension {
 	const field = StateField.define<LivePreview>({
 		create(state) {
@@ -181,8 +244,17 @@ export function markdownLivePreview(options: MarkdownLivePreviewOptions = {}): E
 			return buildPreview(tr.state, blocks, raw, options);
 		}
 	});
+	const move = (forward: boolean, extend: boolean) => (view: EditorView) =>
+		moveIntoRendered(view, view.state.field(field), forward, extend);
+	// ahead of the default keymap, which takes every arrow key
+	const lineKeys = Prec.high(
+		keymap.of([
+			{ key: 'ArrowUp', run: move(false, false), shift: move(false, true) },
+			{ key: 'ArrowDown', run: move(true, false), shift: move(true, true) }
+		])
+	);
 
-	return [focusTracking, copyRenderedSelection, field];
+	return [focusTracking, copyRenderedSelection, field, lineKeys];
 }
 
 /**

@@ -1,7 +1,8 @@
+import { DRAFT_SAVE_DELAY_MS } from '#lib/constants/index.ts';
 import { draftMessagesStore, mergeReturnedMessage } from '#lib/stores/chat/drafts.svelte.ts';
 import type { DatabaseMessageExtra } from '#lib/types/index.ts';
 import { afterNavigate, beforeNavigate } from '$app/navigation';
-import { onMount, untrack } from 'svelte';
+import { onDestroy, onMount, untrack } from 'svelte';
 
 interface UseDraftMessagesOptions {
 	getChatId: () => string | undefined;
@@ -14,27 +15,71 @@ interface UseDraftMessagesOptions {
 }
 
 export function useDraftMessages(options: UseDraftMessagesOptions) {
-	function restoreDraft() {
-		const draft = draftMessagesStore.getDraftMessage(options.getChatId());
+	// The conversation whose text is in the form. During a navigation the route names the next
+	// one while the form still holds this one's text.
+	let shownChatId = untrack(options.getChatId);
+	/** The text as last saved or restored. */
+	let savedMessage = '';
+	let saveTimer: ReturnType<typeof setTimeout> | undefined;
 
+	function cancelSave() {
+		clearTimeout(saveTimer);
+		saveTimer = undefined;
+	}
+
+	/** Saves the typed text if a change is waiting for it. */
+	function flushSave() {
+		if (saveTimer === undefined) return;
+
+		cancelSave();
+		savedMessage = options.getMessage();
+		draftMessagesStore.saveText(shownChatId, savedMessage);
+	}
+
+	function restoreDraft() {
+		const draft = draftMessagesStore.getDraftMessage(shownChatId);
+
+		cancelSave();
+		savedMessage = draft.message;
 		options.setMessage(draft.message);
 		options.setFiles(draft.files);
 		options.setAttachments(draft.extras ?? []);
 	}
 
 	onMount(() => {
-		const draft = draftMessagesStore.getDraftMessage(options.getChatId());
+		const draft = draftMessagesStore.getDraftMessage(shownChatId);
 
 		if (draft.message || draft.files.length > 0 || (draft.extras?.length ?? 0) > 0) {
 			restoreDraft();
 		}
 	});
 
-	beforeNavigate(() => {
-		const chatId = options.getChatId();
+	// Typed text is saved for after a reload shortly after it changes, and at once when the page
+	// goes away: a phone may never bring a hidden one back
+	$effect(() => {
+		if (options.getMessage() === savedMessage) cancelSave();
+		else saveTimer ??= setTimeout(flushSave, DRAFT_SAVE_DELAY_MS);
+	});
 
+	onMount(() => {
+		const onHidden = () => document.hidden && flushSave();
+
+		window.addEventListener('pagehide', flushSave);
+		document.addEventListener('visibilitychange', onHidden);
+
+		return () => {
+			window.removeEventListener('pagehide', flushSave);
+			document.removeEventListener('visibilitychange', onHidden);
+		};
+	});
+
+	onDestroy(cancelSave);
+
+	beforeNavigate(() => {
+		cancelSave();
+		savedMessage = options.getMessage();
 		draftMessagesStore.saveDraftMessage(
-			chatId,
+			shownChatId,
 			options.getMessage(),
 			options.getFiles(),
 			options.getAttachments()
@@ -42,6 +87,8 @@ export function useDraftMessages(options: UseDraftMessagesOptions) {
 	});
 
 	afterNavigate((navigation) => {
+		shownChatId = options.getChatId();
+
 		if (navigation?.from != null) restoreDraft();
 	});
 
@@ -63,9 +110,9 @@ export function useDraftMessages(options: UseDraftMessagesOptions) {
 	});
 
 	function clearDraft() {
-		const chatId = options.getChatId();
-
-		draftMessagesStore.clearDraftMessage(chatId);
+		cancelSave();
+		savedMessage = '';
+		draftMessagesStore.clearDraftMessage(shownChatId);
 	}
 
 	return { clearDraft };

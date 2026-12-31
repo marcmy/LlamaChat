@@ -8,7 +8,7 @@ import ChatFormInput from '#lib/components/app/chat/ChatForm/ChatFormInput/ChatF
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { tick } from 'svelte';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
@@ -129,6 +129,104 @@ describe('ChatFormInput', () => {
 		expect(content.getAttribute('spellcheck')).toBe('true');
 		expect(content.getAttribute('autocorrect')).toBe('on');
 		expect(content.getAttribute('autocapitalize')).toBe('on');
+	});
+
+	describe.each([false, true])('arrow keys (live preview: %s)', (livePreview) => {
+		beforeEach(() => settingsStore.updateConfig(SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW, livePreview));
+		afterEach(() => settingsStore.updateConfig(SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW, false));
+
+		/** The selection's anchor and head as `line:column`, before and after each of `count` presses. */
+		async function press(value: string, start: number, key: string, count: number) {
+			const screen = await render(ChatFormInput, { value });
+			const editor = editorIn(screen.container);
+			const at = (offset: number) => {
+				const line = editor.state.doc.lineAt(offset);
+
+				return `${line.number}:${offset - line.from}`;
+			};
+
+			editor.focus();
+			editor.dispatch({ selection: { anchor: start } });
+			await settle();
+
+			const anchors = new Set<string>();
+			const heads = [at(start)];
+
+			for (let i = 0; i < count; i++) {
+				await userEvent.keyboard(key);
+				await settle();
+				anchors.add(at(editor.state.selection.main.anchor));
+				heads.push(at(editor.state.selection.main.head));
+			}
+
+			expect(editor.state.doc.toString()).toBe(value);
+
+			return { anchors: [...anchors], heads };
+		}
+
+		it.each([
+			['line breaks', 'aaa\naaa\naaa', ['3:3', '2:3', '1:3']],
+			['blank lines', 'aaa\n\naaa\n\naaa', ['5:3', '4:0', '3:3', '2:0', '1:3']],
+			[
+				'a list and a code block',
+				'- a\n- a\n\n~~~\naaa\n~~~',
+				['6:3', '5:3', '4:3', '3:0', '2:3', '1:3']
+			]
+		])('go one line at a time over %s, keeping the column', async (_name, value, up) => {
+			// `~`, `-` and `a` differ in width: compare columns only where the letters are the same
+			const lines = (steps: string[]) =>
+				value.includes('~') ? steps.map((step) => step.split(':')[0]) : steps;
+			const count = up.length - 1;
+
+			expect(lines((await press(value, value.length, '{ArrowUp}', count)).heads)).toEqual(
+				lines(up)
+			);
+			expect(lines((await press(value, value.indexOf('\n'), '{ArrowDown}', count)).heads)).toEqual(
+				lines([...up].reverse())
+			);
+		});
+
+		// @codemirror/view before 6.44.5 hung here and lost the letter
+		it('types on the empty line the arrows lead to, above another block', async () => {
+			const screen = await render(ChatFormInput, { value: 'aaa\n\nbbb\n\nccc' });
+			const editor = editorIn(screen.container);
+
+			editor.focus();
+			editor.dispatch({ selection: { anchor: editor.state.doc.length } });
+			await settle();
+			await userEvent.keyboard('{ArrowUp}x');
+			await settle();
+			expect(editor.state.doc.toString()).toBe('aaa\n\nbbb\nx\nccc');
+
+			await userEvent.keyboard('{Backspace}{ArrowUp}{ArrowUp}y');
+			await settle();
+			expect(editor.state.doc.toString()).toBe('aaa\ny\nbbb\n\nccc');
+		});
+
+		it('extends the selection one line at a time with Shift', async () => {
+			const value = 'aaa\n\naaa\n\naaa';
+			const down = await press(value, 0, '{Shift>}{ArrowDown}{/Shift}', 4);
+
+			expect(down).toEqual({ anchors: ['1:0'], heads: ['1:0', '2:0', '3:0', '4:0', '5:0'] });
+
+			const up = await press(value, value.length, '{Shift>}{ArrowUp}{/Shift}', 4);
+
+			expect(up).toEqual({ anchors: ['5:3'], heads: ['5:3', '4:0', '3:3', '2:0', '1:3'] });
+		});
+
+		it('goes through every row of a wrapped line before the next block', async () => {
+			const value = `${'word '.repeat(200)}\n\nend`;
+			const { heads } = await press(value, 0, '{ArrowDown}', 3);
+
+			expect(heads.every((head) => head.startsWith('1:'))).toBe(true);
+			expect(new Set(heads).size).toBe(4);
+
+			const back = await press(value, value.length, '{ArrowUp}', 3);
+
+			expect(back.heads.map((head) => head.split(':')[0])).toEqual(['3', '2', '1', '1']);
+			// it comes in at the last row, not at the start of the paragraph
+			expect(Number(back.heads[2].split(':')[1])).toBeGreaterThan(value.length / 2);
+		});
 	});
 
 	it('lets the form handle a key first and keeps it from the editor', async () => {
