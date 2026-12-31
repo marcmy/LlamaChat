@@ -184,6 +184,9 @@ class ConversationsStore implements ConversationsPreferencesHost {
 				tabsStore.removeTabs([...idsToRemove]);
 			}
 
+			// last: leaving the open one saves its draft
+			draftMessagesStore.forgetConversations([...idsToRemove]);
+
 			toast.success(
 				idsToRemove.size === 1
 					? 'Conversation deleted'
@@ -381,6 +384,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 			toast.success('All conversations deleted');
 
 			await goto(resolve(ROUTES.START));
+			// last: leaving the open one saves its draft
+			draftMessagesStore.forgetConversations(allIds);
 		} catch (error) {
 			console.error('Failed to delete all conversations:', error);
 			toast.error('Failed to delete conversations');
@@ -423,6 +428,7 @@ class ConversationsStore implements ConversationsPreferencesHost {
 				}
 
 				this.notifyConversationsDeleted([...idsToRemove]);
+				draftMessagesStore.forgetConversations([...idsToRemove]);
 			} else {
 				// Reparent direct children to deleted conv's parent (or promote to top-level)
 				const deletedConv = this.conversations.find((c) => c.id === convId);
@@ -444,6 +450,7 @@ class ConversationsStore implements ConversationsPreferencesHost {
 				}
 
 				this.notifyConversationsDeleted([convId]);
+				draftMessagesStore.forgetConversations([convId]);
 			}
 		} catch (error) {
 			console.error('Failed to delete conversation:', error);
@@ -477,6 +484,8 @@ class ConversationsStore implements ConversationsPreferencesHost {
 			this.clearActiveConversation();
 			await tabsStore.closeConversation(activeId);
 		}
+
+		draftMessagesStore.forgetConversations(convIds);
 	}
 
 	/**
