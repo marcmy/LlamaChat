@@ -36,23 +36,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install Clang (the one on the machine is too old for its Visual Studio)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          $f = "$env:RUNNER_TEMP\llvm.tar.zst"
+          curl.exe -sSfL -o $f https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.zst
+          if ((Get-FileHash $f -Algorithm SHA256).Hash -ne '525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322') { throw 'Wrong checksum' }
+          New-Item -ItemType Directory C:\llvm | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf $f -C C:\llvm --strip-components=1
+          C:\llvm\bin\clang.exe --version
+          Get-Item C:\llvm\lib\libomp.lib, C:\llvm\bin\libomp.dll
       - name: Build
         shell: cmd
         # LLVM's own OpenMP library: the one that comes with Visual Studio may not be passed on
         run: |
           call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+          set "PATH=C:\llvm\bin;%PATH%"
           cmake -S . -B build %COMMON% -DGGML_CPU_ALL_VARIANTS=ON -DLLAMA_BUILD_BORINGSSL=ON ^
             -DCMAKE_TOOLCHAIN_FILE=%CD:\=/%/cmake/x64-windows-llvm.cmake ^
-            "-DOpenMP_libomp_LIBRARY=C:/Program Files/LLVM/lib/libomp.lib" || exit /b 1
+            "-DOpenMP_libomp_LIBRARY=C:/llvm/lib/libomp.lib" || exit /b 1
           ninja -C build llama-server || exit /b 1
-          copy "C:\Program Files\LLVM\bin\libomp.dll" build\bin\ || exit /b 1
+          copy "C:\llvm\bin\libomp.dll" build\bin\ || exit /b 1
           copy build\_deps\boringssl-src\LICENSE build\bin\BoringSSL-LICENSE.txt || exit /b 1
       - name: Check that nothing outside the package is needed
         shell: pwsh
         run: |
           $bad = Get-ChildItem build/bin/*.dll, build/bin/*.exe | ForEach-Object {
-            & "C:\Program Files\LLVM\bin\llvm-objdump.exe" -p $_.FullName | Select-String 'DLL Name: (libomp140\S*)'
+            & "C:\llvm\bin\llvm-objdump.exe" -p $_.FullName | Select-String 'DLL Name: (libomp140\S*)'
           }
           if ($bad) { $bad; exit 1 }
           build/bin/llama-server.exe --version
@@ -70,11 +81,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # hours of work that only changes with ggml
+      - id: kit
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: kit
+          key: cuda-13.5-a-${{ hashFiles('ggml/**', 'CMakeLists.txt', '.github/actions/windows-setup-cuda/**') }}
       - uses: ./.github/actions/windows-setup-cuda
+        if: steps.kit.outputs.cache-hit != 'true'
         with:
           cuda_version: "13.5"
           cuda_arch: x64
       - name: Build
+        if: steps.kit.outputs.cache-hit != 'true'
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
@@ -83,6 +102,7 @@ jobs:
             "-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q8_0-q8_0;q8_0-q4_0;f16-f16" || exit /b 1
           ninja -C build ggml-cuda || exit /b 1
       - name: Collect
+        if: steps.kit.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
