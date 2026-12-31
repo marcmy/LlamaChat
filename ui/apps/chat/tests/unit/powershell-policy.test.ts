@@ -8,7 +8,10 @@ import { describe, expect, it } from 'vitest';
 const CWD = 'C:\\Users\\me\\src\\proj';
 const reads = createDefaultToolAutoApprovalPolicy();
 const writes = { ...reads, autoAllowWritesInCwd: true };
-const ps = (script: string) => `powershell -NoProfile -Command "${script.replace(/"/g, '\\"')}"`;
+// quoted the way Windows programs read it: backslashes count double before a quote
+const quoted = (script: string) =>
+	`"${script.replace(/(\\*)("|$)/g, (_, slashes: string, end: string) => slashes + slashes + (end && '\\"'))}"`;
+const ps = (script: string) => `powershell -NoProfile -Command ${quoted(script)}`;
 const check = (command: string, policy = writes, cwd: string | undefined = CWD) =>
 	evaluateShellCommand(command, policy, cwd, { chains: true });
 const READING = [
