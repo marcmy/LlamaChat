@@ -14,6 +14,7 @@
 		CheckCircle2,
 		ChevronDown,
 		ChevronRight,
+		Download,
 		HelpCircle,
 		Pause,
 		Pin,
@@ -28,6 +29,8 @@
 		Volume2,
 		X
 	} from '@lucide/svelte';
+	import { ChatAgentDiagnostics } from '#lib/components/app/chat/index.ts';
+	import { DialogAgentRunExport } from '#lib/components/app/dialogs/index.ts';
 	import type {
 		AgentArtifactQueryMode,
 		AgentClarificationAnswerEntry,
@@ -39,9 +42,12 @@
 		AgentSteeringItem
 	} from '#lib/services/agent-service.client.ts';
 	import { agentServiceStore } from '#lib/stores/agent-service.svelte.ts';
+	import { describeActivity, stageSeconds } from '#lib/utils/managed-reply.ts';
 	import { onDestroy, onMount } from 'svelte';
 
 	let goal = $state('');
+	let nowMs = $state(Date.now());
+	let exportOpen = $state(false);
 	let workspacePath = $state('');
 	let modelOverride = $state('');
 	let enableMcpTools = $state(false);
@@ -90,6 +96,24 @@
 					selected.run.status === 'cancelled'
 			: true
 	);
+
+	const live = $derived(isTerminal ? null : agentServiceStore.selectedActivity);
+	const activityText = $derived.by(() => {
+		if (!live) return '';
+
+		const seconds = stageSeconds(live.activity, live.at, nowMs);
+
+		return `${describeActivity(live.activity)}${seconds < 3 ? '' : ` · ${seconds} s`}`;
+	});
+
+	$effect(() => {
+		if (!live) return;
+
+		nowMs = Date.now();
+		const id = setInterval(() => (nowMs = Date.now()), 1000);
+
+		return () => clearInterval(id);
+	});
 
 	const snapshotsByTurn = $derived.by(() => {
 		const grouped = new Map<number, AgentFileSnapshot[]>();
@@ -684,12 +708,21 @@
 								<span class="text-caption text-muted-foreground">seq #{selected.run.lastSeq}</span>
 							</div>
 							<p class="mt-1 text-body-sm font-medium">{selected.run.goal}</p>
-							{#if selected.run.currentAction}
-								<p class="text-caption text-muted-foreground">{selected.run.currentAction}</p>
+							{#if activityText || selected.run.currentAction}
+								<p class="text-caption text-muted-foreground" data-testid="run-activity">
+									{activityText || selected.run.currentAction}
+								</p>
+							{/if}
+							{#if live?.activity.notice}
+								<p class="mt-1 text-caption" role="status">{live.activity.notice.message}</p>
 							{/if}
 						</div>
 
 						<div class="flex items-center gap-1.5">
+							<Button onclick={() => (exportOpen = true)} size="sm" variant="outline">
+								<Download class="size-3.5" />
+								Export
+							</Button>
 							{#if selected.run.mode === 'plan' && !isTerminal}
 								<Button
 									onclick={() =>
@@ -723,6 +756,10 @@
 					</div>
 
 					<div class="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+						<ChatAgentDiagnostics
+							performance={selected.run.timings?.performance}
+							totals={live?.activity.totals ?? selected.run.timings?.totals}
+						/>
 						{#if selected.run.instructionsInfo && (selected.run.instructionsInfo.files.length > 0 || selected.run.instructionsInfo.warnings.length > 0)}
 							<section class="rounded-lg border border-border bg-card p-3 text-caption">
 								<div class="font-semibold">
@@ -1335,3 +1372,12 @@
 		</div>
 	{/if}
 </div>
+
+{#if selected}
+	<DialogAgentRunExport
+		bind:open={exportOpen}
+		client={agentServiceStore.serviceClient}
+		conversationId={selected.run.conversationId}
+		runId={selected.run.id}
+	/>
+{/if}

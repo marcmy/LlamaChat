@@ -41,6 +41,8 @@ export class ConversationSearchService {
 
 		if (!needle || limit <= 0) return [];
 
+		if (DatabaseService.direct) return this.searchOnPc(conversations, needle, limit);
+
 		return DatabaseService.readOnly(async ({ messages }) => {
 			const found: ConversationContentMatch[] = [];
 
@@ -65,6 +67,32 @@ export class ConversationSearchService {
 			}
 
 			return found;
+		});
+	}
+
+	private static async searchOnPc(
+		conversations: DatabaseConversation[],
+		needle: string,
+		limit: number
+	): Promise<ConversationContentMatch[]> {
+		const byId = new Map(conversations.map((conversation) => [conversation.id, conversation]));
+		const rows = await DatabaseService.direct!.texts({
+			convs: [...byId.keys()],
+			find: needle,
+			limit
+		});
+
+		return rows.flatMap((message) => {
+			const conversation = byId.get(message.convId);
+			const match = conversation && findMessageMatch(message, needle);
+
+			if (!match) return [];
+
+			return {
+				conversation,
+				messageId: message.id,
+				snippet: matchSnippet(match.text, match.at, needle.length)
+			};
 		});
 	}
 }

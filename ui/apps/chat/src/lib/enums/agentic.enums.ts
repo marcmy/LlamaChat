@@ -10,6 +10,15 @@ export enum ToolCallType {
 /** Types of sections in agentic content display: the harness's trace step types. */
 export { TraceStepType as AgenticSectionType } from '@ggml-org/llama-harness';
 
+/** How the last thought of a reply by an Agent Service run ended, or that it has not. */
+export enum ReasoningOutcome {
+	ACTIVE = 'active',
+	CANCELLED = 'cancelled',
+	COMPLETED = 'completed',
+	FAILED = 'failed',
+	INTERRUPTED = 'interrupted'
+}
+
 /**
  * How a Continue click on an assistant message resumes generation.
  */

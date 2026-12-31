@@ -1,4 +1,5 @@
 import { HTTP_STATUS, PWA_FILE_PATHS, SW_CONFIG } from '#lib/constants/index.ts';
+import { isPageOnThisPc } from '#lib/utils/agent-service-url.ts';
 import { withBase } from '#lib/utils/base-path.ts';
 import { dev } from '$app/env';
 import { updated } from '$app/state';
@@ -31,6 +32,10 @@ export function usePwa() {
 	$effect(() => {
 		// SvelteKit only builds the service worker for production
 		if (dev || !('serviceWorker' in navigator)) return;
+
+		// browsers fetch the worker without cookies, so the phone gate does not know who asks; and a
+		// phone gets nothing from it, as the page is no use there without the PC
+		if (!isPageOnThisPc()) return;
 
 		const swUrl = withBase(PWA_FILE_PATHS.SERVICE_WORKER);
 

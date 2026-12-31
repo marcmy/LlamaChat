@@ -541,3 +541,10 @@ export { default as DialogDiscoverModels } from './DialogDiscoverModels.svelte';
  * in the chat form.
  */
 export { default as DialogSystemMessageEdit } from './DialogSystemMessageEdit.svelte';
+
+/**
+ * **DialogAgentRunExport** - Export an Agent run, or all runs of a chat
+ *
+ * Private parts (tool contents, reasoning, screenshots, stored files) are off each time it opens.
+ */
+export { default as DialogAgentRunExport } from './DialogAgentRunExport.svelte';

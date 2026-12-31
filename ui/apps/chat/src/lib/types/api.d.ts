@@ -110,6 +110,8 @@ export interface ApiModelDataEntry {
 	architecture?: ApiModelArchitecture;
 	/** Context a request can use, computed by the router from the configuration until the model is loaded */
 	context_length?: number;
+	/** Runs beside the router's `--models-max` models: loading it unloads none of them */
+	models_max_exempt?: boolean;
 	/** Sidecar kinds a cached model or an unfinished download has on disk, as -hf resolves them */
 	sidecars?: ModelSidecar[];
 	/** Legacy meta field (may be present in older responses) */

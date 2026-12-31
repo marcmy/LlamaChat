@@ -38,12 +38,12 @@ export const SETTINGS_KEYS = {
 	MENTION_SEARCH_MAX_DEPTH: 'mentionSearchMaxDepth',
 	MIN_P: 'min_p',
 	MODEL_NAME_STYLE: 'modelNameStyle',
+	// Performance
+	ON_DEMAND_TOOLS: 'onDemandTools',
 	// Display
 	PASTE_LONG_TEXT_TO_FILE_LEN: 'pasteLongTextToFileLen',
 	PDF_AS_IMAGE: 'pdfAsImage',
 	PDF_DPI: 'pdfDpi',
-	// Performance
-	ON_DEMAND_TOOLS: 'onDemandTools',
 	PRE_ENCODE_CONVERSATION: 'preEncodeConversation',
 	PRESENCE_PENALTY: 'presence_penalty',
 	// Penalties
@@ -53,6 +53,7 @@ export const SETTINGS_KEYS = {
 	SEARCH_HUGGING_FACE_MODELS: 'searchHuggingFaceModels',
 	SEND_ON_ENTER: 'sendOnEnter',
 	SHOW_ADVANCED_SETTINGS: 'showAdvancedSettings',
+	SHOW_AGENT_REASONING: 'showAgentReasoning',
 	SHOW_AGENTIC_TURN_STATS: 'showAgenticTurnStats',
 	SHOW_BUILD_VERSION: 'showBuildVersion',
 	// Display
@@ -80,6 +81,7 @@ export const SETTINGS_KEYS = {
 	// Voice
 	VOICE_AUTO_GAIN: 'voiceAutoGain',
 	VOICE_BOOST: 'voiceBoost',
+	VOICE_DICTATION_KEY: 'voiceDictationKey',
 	VOICE_ECHO_CANCELLATION: 'voiceEchoCancellation',
 	VOICE_INPUT_MODE: 'voiceInputMode',
 	VOICE_MICROPHONE: 'voiceMicrophone',

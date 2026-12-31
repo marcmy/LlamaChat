@@ -227,7 +227,10 @@ export interface AgenticSection {
 	 *  currently-executing tool, e.g. to drive live-streaming UI state
 	 *  by matching against agenticStore.getExecutingToolCallId. */
 	toolCallId?: string;
+	/** The reply ends in this thought: no answer or tool call follows it. Not in itself a cancellation. */
 	wasInterrupted?: boolean;
+	/** The user stopped the reply while this thought was being written. */
+	wasStopped?: boolean;
 }
 
 /**

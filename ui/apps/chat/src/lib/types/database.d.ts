@@ -38,6 +38,8 @@ export interface DatabaseConversation {
 	/** Sidebar group the conversation is sorted into. */
 	groupId?: string;
 	pinned?: boolean;
+	/** Kept out of the chats shared with the user's other devices. Never sent anywhere itself. */
+	deviceOnly?: boolean;
 }
 
 export interface DatabaseMessageExtraAudioFile {
@@ -128,6 +130,33 @@ export type DatabaseMessageExtra =
 	| DatabaseMessageExtraMcpResource
 	| DatabaseMessageExtraLegacyContext;
 
+/** One server-reported reading of how full the context is. */
+export interface ContextUsage {
+	/** Prompt tokens evaluated for the request. */
+	prompt_n: number;
+	/** Prompt tokens reused from the cache. */
+	cache_n: number;
+	/** Tokens generated since, reasoning and tool calls included. */
+	predicted_n: number;
+}
+
+/** A tool call of an Agent Service run as its reply shows it: shortened, without typed text or pictures. */
+export interface AgentReplyCall {
+	id: string;
+	name: string;
+	/** JSON, cut when it is long. */
+	args: string;
+	/** Missing while the call runs, and for one that was stopped. */
+	result?: string;
+}
+
+/** One step of an Agent Service run: what the model thought, said and called before it went on. */
+export interface AgentReplyStep {
+	calls?: AgentReplyCall[];
+	reasoning?: string;
+	text?: string;
+}
+
 export interface DatabaseMessage {
 	id: string;
 	convId: string;
@@ -158,8 +187,21 @@ export interface DatabaseMessage {
 	toolActivity?: ToolActivity;
 	/** Linked durable Agent Service run ID (optional, zero IndexedDB migration needed). */
 	agentRunId?: string;
+	/** What the linked run thought and said in its steps before the one in `content`, for reading only. */
+	agentSteps?: AgentReplyStep[];
+	/** What the step in `content` called, for reading only. */
+	agentCalls?: AgentReplyCall[];
+	/**
+	 * For a reply below a message sent to a run at work: the step of the run it goes on with, once the
+	 * model has read that message. The steps before belong to the replies above.
+	 */
+	agentStepsFrom?: number;
 	/** Deterministic event key inside a managed run to prevent duplicate message mirroring on SSE replay. */
 	agentStepKey?: string;
+	/** The user stopped this reply while it streamed. False once it was continued to its end. */
+	stopped?: boolean;
+	/** The context the linked Agent Service run last measured, so its size survives a reload and the next run. */
+	contextUsage?: ContextUsage;
 	children: string[];
 	extra?: DatabaseMessageExtra[];
 	timings?: ChatMessageTimings;

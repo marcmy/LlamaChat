@@ -6,6 +6,8 @@
 		Download,
 		FolderInput,
 		ListChecks,
+		MonitorCheck,
+		MonitorSmartphone,
 		PanelTopOpen,
 		Pencil,
 		Pin,
@@ -29,6 +31,7 @@
 		uiStore
 	} from '#lib/stores/index.ts';
 	import type { MenuAction } from '#lib/types/index.ts';
+	import { isPageOnThisPc } from '#lib/utils/agent-service-url.ts';
 	import type { Snippet } from 'svelte';
 
 	const MOVE_TO_GROUP_LABEL = 'Move to group';
@@ -122,6 +125,21 @@
 		},
 		...(groupId
 			? [{ icon: Unlink, label: 'Remove from group', onclick: run(() => setGroup(null)) }]
+			: []),
+		...(isPageOnThisPc()
+			? [
+					{
+						icon: conversation.deviceOnly ? MonitorSmartphone : MonitorCheck,
+						label: conversation.deviceOnly ? 'Allow on my phones' : 'Keep on this PC only',
+						onclick: run(
+							() =>
+								void conversationsStore.setConversationDeviceOnly(
+									conversation.id,
+									!conversation.deviceOnly
+								)
+						)
+					}
+				]
 			: []),
 		{
 			icon: Download,

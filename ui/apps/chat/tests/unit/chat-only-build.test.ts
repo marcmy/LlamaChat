@@ -141,6 +141,9 @@ describe('agent mode', { timeout: 30_000 }, () => {
 		expect(slugs(true)).toContain(AGENTIC);
 		// a plain chat has no agent to set up
 		expect(slugs(false)).not.toContain(AGENTIC);
+		// access from a phone comes from the Agent Service
+		expect(slugs(true)).toContain(c.SETTINGS_SECTION_SLUGS.PHONE);
+		expect(slugs(false)).not.toContain(c.SETTINGS_SECTION_SLUGS.PHONE);
 		expect(keys(false)).not.toContain(c.SETTINGS_KEYS.AGENTIC_MAX_TURNS);
 		expect(keys(false)).not.toContain(c.SETTINGS_KEYS.MENTION_SEARCH_MAX_DEPTH);
 

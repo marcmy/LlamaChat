@@ -29,6 +29,7 @@ import type { ParsedModelId } from '#lib/types/models.js';
 import { getConversationModel } from '#lib/utils/conversation-utils.ts';
 import { repoOf } from '#lib/utils/model-names.ts';
 import { presetReasoningEffort } from '#lib/utils/reasoning-effort.ts';
+import { isTranscriptionOnlyModel } from '#lib/utils/voice-mode.ts';
 import { browser } from '$app/env';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { toast } from 'svelte-sonner';
@@ -251,7 +252,7 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 			return;
 		}
 
-		const availableModels = this.getVisibleModels();
+		const availableModels = this.getAutoSelectModels();
 
 		if (availableModels.length === 0) return;
 
@@ -363,6 +364,17 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 	}
 
 	/**
+	 * The visible models a chat may start with by itself: a speech-to-text model kept loaded for
+	 * dictation is no model to chat with, so it is only picked when there is nothing else.
+	 */
+	getAutoSelectModels(): ModelOption[] {
+		const visible = this.getVisibleModels();
+		const chatModels = visible.filter((option) => !isTranscriptionOnlyModel(option.model));
+
+		return chatModels.length > 0 ? chatModels : visible;
+	}
+
+	/**
 	 * The loading model a chat without a model of its own should switch to: none
 	 * while the current selection is loaded or loading itself.
 	 */
@@ -373,7 +385,7 @@ class ModelsStore implements ModelPropsHost, ModelStatusHost {
 
 		if (selected && (this.isModelLoaded(selected) || this.isModelLoading(selected))) return null;
 
-		return this.getVisibleModels().find((m) => this.isModelLoading(m.model)) ?? null;
+		return this.getAutoSelectModels().find((m) => this.isModelLoading(m.model)) ?? null;
 	}
 
 	/**

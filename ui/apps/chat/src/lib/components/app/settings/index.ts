@@ -49,6 +49,9 @@ export { default as SettingsFooter } from './SettingsFooter.svelte';
  */
 export { default as SettingsResetButton } from './SettingsResetButton.svelte';
 
+/** Lets the user's phone in: the switch, the address, a code for a new phone and the list of phones. */
+export { default as SettingsChatPhoneTab } from './SettingsChat/SettingsChatPhoneTab.svelte';
+
 /**
  * Settings Data panel.
  * Provides UI for importing and exporting chat conversations.

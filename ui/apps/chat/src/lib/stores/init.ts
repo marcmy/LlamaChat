@@ -1,5 +1,7 @@
 // direct imports, not via the barrel, to avoid circular deps
+import { chatSyncStore } from './chat-sync.svelte';
 import { conversationsStore } from './conversations/index.svelte';
+import { directChatsStore } from './direct-chats.svelte';
 import { groupsStore } from './groups.svelte';
 import { permissionsStore } from './permissions.svelte';
 import { settingsStore } from './settings/index.svelte';
@@ -46,12 +48,16 @@ export function initStores(): Promise<void> {
 		void extensions.activateAll();
 
 		void versionStore.initialize();
+		// on a phone, whether the chats are on the PC has to be known before they are read
+		await directChatsStore.prepare();
 		void groupsStore.initialize();
 
 		// the full conversation list loads in the background; once it is back,
 		// prune persisted tabs against the conversations that still exist
 		void conversationsStore.initialize().then(() => {
 			tabsStore.init(conversationsStore.conversations.map((c) => c.id));
+			void chatSyncStore.initialize();
+			directChatsStore.start();
 		});
 	})();
 

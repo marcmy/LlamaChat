@@ -199,9 +199,10 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * Bundles the given conversations into a single zip archive and triggers a
 	 * browser download (one JSONL file per conversation).
 	 * @param convIds - Conversation IDs to export
+	 * @returns Whether the archive was handed to the browser
 	 */
-	async bulkExportConversations(convIds: string[]): Promise<void> {
-		if (convIds.length === 0) return;
+	async bulkExportConversations(convIds: string[]): Promise<boolean> {
+		if (convIds.length === 0) return false;
 
 		try {
 			const exported = await this.getConversationsForExport(convIds);
@@ -209,7 +210,7 @@ class ConversationsStore implements ConversationsPreferencesHost {
 			if (exported.length === 0) {
 				toast.error('No conversations to export');
 
-				return;
+				return false;
 			}
 
 			ConversationTransferService.downloadConversationsArchive(exported);
@@ -219,9 +220,13 @@ class ConversationsStore implements ConversationsPreferencesHost {
 					? 'Conversation exported'
 					: `${exported.length} conversations exported`
 			);
+
+			return true;
 		} catch (error) {
 			console.error('Failed to bulk export conversations:', error);
 			toast.error('Failed to export conversations');
+
+			return false;
 		}
 	}
 
@@ -455,6 +460,23 @@ class ConversationsStore implements ConversationsPreferencesHost {
 		if (!exportedConversation) return;
 
 		ConversationTransferService.downloadConversationFile(exportedConversation);
+	}
+
+	/**
+	 * Takes chats out of the lists that another device deleted, and closes the open one if it is among
+	 * them. Their rows are gone already, and what else belongs to them that device has cleaned up.
+	 */
+	async dropDeletedElsewhere(convIds: string[]): Promise<void> {
+		const activeId = this.activeConversation?.id;
+
+		this.conversations = this.conversations.filter(({ id }) => !convIds.includes(id));
+		tabsStore.removeTabs(convIds.filter((id) => id !== activeId));
+
+		if (activeId && convIds.includes(activeId)) {
+			toast.info('This chat was deleted on another device');
+			this.clearActiveConversation();
+			await tabsStore.closeConversation(activeId);
+		}
 	}
 
 	/**
@@ -720,6 +742,18 @@ class ConversationsStore implements ConversationsPreferencesHost {
 		this.activeMessages = currentPath;
 	}
 
+	/** Reads the open chat again after another device changed it. A picked folder stays. */
+	async reloadActiveConversation(): Promise<void> {
+		const convId = this.activeConversation?.id;
+
+		if (!convId) return;
+
+		const { pendingCwd } = this.preferences;
+
+		await this.loadConversation(convId);
+		this.preferences.pendingCwd = pendingCwd;
+	}
+
 	/**
 	 * Removes a message from active messages by index
 	 */
@@ -749,6 +783,20 @@ class ConversationsStore implements ConversationsPreferencesHost {
 			for (const id of ids) this.applyConversationUpdate(id, { archived });
 		} catch (error) {
 			console.error('Failed to archive conversation:', error);
+		}
+	}
+
+	/** Keeps a chat out of the ones shared with the user's phones, or shares it again. */
+	async setConversationDeviceOnly(convId: string, isDeviceOnly: boolean): Promise<void> {
+		const updates = { deviceOnly: isDeviceOnly || undefined };
+
+		try {
+			await DatabaseService.updateConversation(convId, updates);
+			this.applyConversationUpdate(convId, updates);
+			toast.success(isDeviceOnly ? 'Kept on this PC only' : 'Allowed on your phones');
+		} catch (error) {
+			console.error('Failed to change where a conversation is kept:', error);
+			toast.error('Failed to change the conversation');
 		}
 	}
 

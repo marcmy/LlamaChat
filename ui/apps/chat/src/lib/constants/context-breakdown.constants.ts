@@ -49,6 +49,12 @@ export const CONTEXT_CHARS_PER_TOKEN_ESTIMATE = 4;
 export const CONTEXT_CHARS_PER_TOKEN_ESTIMATE_TOOLS = 3.5;
 
 /** Why the panel lists no tools, or fewer than are switched on. */
+/** Said under the gauge's bar when its numbers are not the current turn's own. */
+export const CONTEXT_READING_NOTE = {
+	CARRIED_OVER: 'Last measured size. This turn has not reported its own yet.',
+	OTHER_MODEL: 'Measured with another model. The next reply updates it.'
+} as const;
+
 export const CONTEXT_TOOLS_NOTE = {
 	CHAT: 'Chat mode sends no tool definitions.',
 	MANAGED_NOT_SPLIT: 'The tools get their own rows again after the next run.',

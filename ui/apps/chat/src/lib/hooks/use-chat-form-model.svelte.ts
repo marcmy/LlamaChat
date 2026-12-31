@@ -44,7 +44,7 @@ export function useChatFormModel() {
 			lastSyncedConversationModel = null;
 			// a model that is loading wins over one that is already up; a model the
 			// selector doesn't list is never picked
-			const visible = modelsStore.getVisibleModels();
+			const visible = modelsStore.getAutoSelectModels();
 			const first =
 				visible.find((m) => modelsStore.isModelLoading(m.model)) ??
 				visible.find((m) => modelsStore.loadedModelIds.includes(m.model));

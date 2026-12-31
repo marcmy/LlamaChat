@@ -4,8 +4,10 @@
  * Thin Dexie layer over the conversations/messages/groups tables: CRUD, tree
  * navigation (descendants, reparenting) and cascading deletes. No reactive
  * state; consumed by conversationsStore, groupsStore and the chat flows.
+ * On a phone that uses the chats on the PC, `direct` does all of it instead.
  */
 
+import type { DirectChats } from './direct-chats.ts';
 import {
 	IDXDB_STORE_SCHEMAS,
 	IDXDB_STORES_V1,
@@ -14,10 +16,10 @@ import {
 	STORAGE_APP_NAME
 } from '#lib/constants/index.ts';
 import { MessageRole } from '#lib/enums/index.ts';
-import type { McpServerOverride } from '#lib/types/database.js';
 import type { ExportedConversation } from '#lib/types/database.js';
 import type { Group } from '#lib/types/groups.js';
-import { filterByLeafNodeId, findDescendantMessages, uuid } from '#lib/utils/index.ts';
+import { forkOf } from '#lib/utils/fork-conversation.ts';
+import { findDescendantMessages, uuid } from '#lib/utils/index.ts';
 import Dexie, { type EntityTable } from 'dexie';
 
 class LlamaUiDatabase extends Dexie {
@@ -38,6 +40,20 @@ class LlamaUiDatabase extends Dexie {
 const db = new LlamaUiDatabase();
 
 export class DatabaseService {
+	/** The chats on the PC, where this browser keeps none itself (see `directChatsStore`). */
+	static direct: DirectChats | null = null;
+
+	/**
+	 * Fetches the messages of chats this browser only has the names of (see `chatSyncStore`), and
+	 * throws when they cannot be had. Called before a chat's messages are read as a whole.
+	 */
+	static loadMessages: ((convIds: string[]) => Promise<void>) | null = null;
+
+	/** The tables themselves, for the shared chats to follow. */
+	static get tables(): LlamaUiDatabase {
+		return db;
+	}
+
 	/**
 	 * Deletes multiple conversations in a single transaction. Each deleted
 	 * conversation has its direct children reparented to the nearest surviving
@@ -47,6 +63,8 @@ export class DatabaseService {
 	 * @param ids - Conversation IDs to delete
 	 */
 	static async bulkDeleteConversations(ids: string[]): Promise<void> {
+		if (DatabaseService.direct) return DatabaseService.direct.bulkDeleteConversations(ids);
+
 		const cleanIds = ids.filter((id): id is string => typeof id === 'string' && id.length > 0);
 
 		if (cleanIds.length === 0) return;
@@ -103,6 +121,9 @@ export class DatabaseService {
 	 * @param archived - True to file them away, false to bring them back
 	 */
 	static async bulkSetConversationsArchived(ids: string[], archived: boolean): Promise<void> {
+		if (DatabaseService.direct)
+			return DatabaseService.direct.bulkSetConversationsArchived(ids, archived);
+
 		const cleanIds = ids.filter((id): id is string => typeof id === 'string' && id.length > 0);
 
 		if (cleanIds.length === 0) return;
@@ -130,6 +151,8 @@ export class DatabaseService {
 	 * @returns Map of id -> new pinned state
 	 */
 	static async bulkToggleConversationPins(ids: string[]): Promise<Map<string, boolean>> {
+		if (DatabaseService.direct) return DatabaseService.direct.bulkToggleConversationPins(ids);
+
 		const cleanIds = ids.filter((id): id is string => typeof id === 'string' && id.length > 0);
 		const result = new Map<string, boolean>();
 
@@ -173,6 +196,8 @@ export class DatabaseService {
 		name: string,
 		fields?: Partial<Omit<DatabaseConversation, 'id' | 'name' | 'lastModified'>>
 	): Promise<DatabaseConversation> {
+		if (DatabaseService.direct) return DatabaseService.direct.createConversation(name, fields);
+
 		const conversation: DatabaseConversation = {
 			currNode: '',
 			id: uuid(),
@@ -192,6 +217,8 @@ export class DatabaseService {
 	 * @returns The created group
 	 */
 	static async createGroup(group: Group): Promise<Group> {
+		if (DatabaseService.direct) return DatabaseService.direct.createGroup(group);
+
 		await db[IDXDB_TABLES.groups].add(group);
 
 		return group;
@@ -209,6 +236,9 @@ export class DatabaseService {
 		message: Omit<DatabaseMessage, 'id'>,
 		parentId: string | null
 	): Promise<DatabaseMessage> {
+		if (DatabaseService.direct)
+			return DatabaseService.direct.createMessageBranch(message, parentId);
+
 		return await db.transaction(
 			'rw',
 			[db[IDXDB_TABLES.conversations], db[IDXDB_TABLES.messages]],
@@ -254,6 +284,8 @@ export class DatabaseService {
 	 * @returns The created root message
 	 */
 	static async createRootMessage(convId: string): Promise<string> {
+		if (DatabaseService.direct) return DatabaseService.direct.createRootMessage(convId);
+
 		const rootMessage: DatabaseMessage = {
 			children: [],
 			content: '',
@@ -291,6 +323,10 @@ export class DatabaseService {
 			throw new Error('Cannot create system message with empty content');
 		}
 
+		if (DatabaseService.direct) {
+			return DatabaseService.direct.createSystemMessage(convId, trimmedPrompt, parentId);
+		}
+
 		return await db.transaction('rw', db[IDXDB_TABLES.messages], async () => {
 			const parentMessage = await db[IDXDB_TABLES.messages].get(parentId);
 
@@ -325,6 +361,8 @@ export class DatabaseService {
 		id: string,
 		options?: { deleteWithForks?: boolean }
 	): Promise<void> {
+		if (DatabaseService.direct) return DatabaseService.direct.deleteConversation(id, options);
+
 		await db.transaction(
 			'rw',
 			[db[IDXDB_TABLES.conversations], db[IDXDB_TABLES.messages]],
@@ -366,6 +404,8 @@ export class DatabaseService {
 	 * @param id - Group ID
 	 */
 	static async deleteGroup(id: string): Promise<void> {
+		if (DatabaseService.direct) return DatabaseService.direct.deleteGroup(id);
+
 		await db.transaction(
 			'rw',
 			[db[IDXDB_TABLES.groups], db[IDXDB_TABLES.conversations]],
@@ -386,6 +426,8 @@ export class DatabaseService {
 	 * @param messageId - ID of the message to delete
 	 */
 	static async deleteMessage(messageId: string): Promise<void> {
+		if (DatabaseService.direct) return DatabaseService.direct.deleteMessage(messageId);
+
 		await db.transaction('rw', db[IDXDB_TABLES.messages], async () => {
 			const message = await db[IDXDB_TABLES.messages].get(messageId);
 
@@ -409,6 +451,9 @@ export class DatabaseService {
 		conversationId: string,
 		messageId: string
 	): Promise<string[]> {
+		if (DatabaseService.direct)
+			return DatabaseService.direct.deleteMessageCascading(conversationId, messageId);
+
 		return await db.transaction('rw', db[IDXDB_TABLES.messages], async () => {
 			// Get all messages in the conversation to find descendants
 			const allMessages = await db[IDXDB_TABLES.messages]
@@ -441,6 +486,11 @@ export class DatabaseService {
 		atMessageId: string,
 		options: { name: string; includeAttachments: boolean }
 	): Promise<DatabaseConversation> {
+		if (DatabaseService.direct)
+			return DatabaseService.direct.forkConversation(sourceConvId, atMessageId, options);
+
+		await DatabaseService.loadMessages?.([sourceConvId]);
+
 		return await db.transaction(
 			'rw',
 			[db[IDXDB_TABLES.conversations], db[IDXDB_TABLES.messages]],
@@ -455,65 +505,12 @@ export class DatabaseService {
 					.where('convId')
 					.equals(sourceConvId)
 					.toArray();
-				const pathMessages = filterByLeafNodeId(
+				const { conv: newConv, messages: clonedMessages } = forkOf(
+					sourceConv,
 					allMessages,
 					atMessageId,
-					true
-				) as DatabaseMessage[];
-
-				if (pathMessages.length === 0) {
-					throw new Error(`Could not resolve message path to ${atMessageId}`);
-				}
-
-				const idMap = new Map<string, string>();
-
-				for (const msg of pathMessages) {
-					idMap.set(msg.id, uuid());
-				}
-
-				const newConvId = uuid();
-				const clonedMessages: DatabaseMessage[] = pathMessages.map((msg) => {
-					const newId = idMap.get(msg.id)!;
-					const newParent = msg.parent ? (idMap.get(msg.parent) ?? null) : null;
-					const newChildren = msg.children
-						.filter((childId: string) => idMap.has(childId))
-						.map((childId: string) => idMap.get(childId)!);
-
-					return {
-						...msg,
-						children: newChildren,
-						convId: newConvId,
-						extra: options.includeAttachments ? msg.extra : undefined,
-						id: newId,
-						parent: newParent
-					};
-				});
-				const lastClonedMessage = clonedMessages[clonedMessages.length - 1];
-				const newConv: DatabaseConversation = {
-					currNode: lastClonedMessage.id,
-					cwd: sourceConv.cwd,
-					disabledToolCategories: sourceConv.disabledToolCategories
-						? [...sourceConv.disabledToolCategories]
-						: undefined,
-					disabledTools: sourceConv.disabledTools ? [...sourceConv.disabledTools] : undefined,
-					forkedFromConversationId: sourceConvId,
-					groupId: sourceConv.groupId,
-					id: newConvId,
-					lastModified: Date.now(),
-					mcpServerOverrides: sourceConv.mcpServerOverrides
-						? sourceConv.mcpServerOverrides.map((o: McpServerOverride) => ({
-								enabled: o.enabled,
-								serverId: o.serverId
-							}))
-						: undefined,
-					name: options.name,
-					reasoningEffort: sourceConv.reasoningEffort,
-					reasoningEfforts: sourceConv.reasoningEfforts
-						? { ...sourceConv.reasoningEfforts }
-						: undefined,
-					reasoningEffortSnapshotted: sourceConv.reasoningEffortSnapshotted,
-					thinkingEnabled: sourceConv.thinkingEnabled
-				};
+					options
+				);
 
 				await db[IDXDB_TABLES.conversations].add(newConv);
 				await db[IDXDB_TABLES.messages].bulkAdd(clonedMessages);
@@ -529,6 +526,8 @@ export class DatabaseService {
 	 * @returns Array of conversations
 	 */
 	static async getAllConversations(): Promise<DatabaseConversation[]> {
+		if (DatabaseService.direct) return DatabaseService.direct.getAllConversations();
+
 		return await db[IDXDB_TABLES.conversations].orderBy('lastModified').reverse().toArray();
 	}
 
@@ -539,6 +538,8 @@ export class DatabaseService {
 	 * @returns Array of groups
 	 */
 	static async getAllGroups(): Promise<Group[]> {
+		if (DatabaseService.direct) return DatabaseService.direct.getAllGroups();
+
 		const groups = await db[IDXDB_TABLES.groups].toArray();
 
 		return groups.sort((a, b) => b.createdAt - a.createdAt);
@@ -551,6 +552,8 @@ export class DatabaseService {
 	 * @returns The conversation if found, otherwise undefined
 	 */
 	static async getConversation(id: string): Promise<DatabaseConversation | undefined> {
+		if (DatabaseService.direct) return DatabaseService.direct.getConversation(id);
+
 		return await db[IDXDB_TABLES.conversations].get(id);
 	}
 
@@ -561,6 +564,10 @@ export class DatabaseService {
 	 * @returns Array of messages in the conversation
 	 */
 	static async getConversationMessages(convId: string): Promise<DatabaseMessage[]> {
+		if (DatabaseService.direct) return DatabaseService.direct.getConversationMessages(convId);
+
+		await DatabaseService.loadMessages?.([convId]);
+
 		return await db[IDXDB_TABLES.messages].where('convId').equals(convId).sortBy('timestamp');
 	}
 
@@ -574,10 +581,14 @@ export class DatabaseService {
 	static async getConversationsWithMessages(
 		convIds: string[]
 	): Promise<Map<string, ExportedConversation>> {
+		if (DatabaseService.direct) return DatabaseService.direct.getConversationsWithMessages(convIds);
+
 		const result = new Map<string, ExportedConversation>();
 		const cleanIds = convIds.filter((id): id is string => typeof id === 'string' && id.length > 0);
 
 		if (cleanIds.length === 0) return result;
+
+		await DatabaseService.loadMessages?.(cleanIds);
 
 		const [convs, allMessages] = await Promise.all([
 			db[IDXDB_TABLES.conversations].bulkGet(cleanIds),
@@ -614,6 +625,8 @@ export class DatabaseService {
 	 * @returns Messages, oldest first
 	 */
 	static async getMessagesSince(timestamp: number): Promise<DatabaseMessage[]> {
+		if (DatabaseService.direct) return DatabaseService.direct.getMessagesSince(timestamp);
+
 		return await db[IDXDB_TABLES.messages].where('timestamp').aboveOrEqual(timestamp).toArray();
 	}
 
@@ -627,6 +640,8 @@ export class DatabaseService {
 	static async importConversations(
 		data: ExportedConversation[]
 	): Promise<{ imported: DatabaseConversation[]; skipped: DatabaseConversation[] }> {
+		if (DatabaseService.direct) return DatabaseService.direct.importConversations(data);
+
 		const imported: DatabaseConversation[] = [];
 		const skipped: DatabaseConversation[] = [];
 
@@ -681,6 +696,8 @@ export class DatabaseService {
 	 * @param groupId - Target group, null to take them out of their group
 	 */
 	static async setConversationsGroup(ids: string[], groupId: string | null): Promise<void> {
+		if (DatabaseService.direct) return DatabaseService.direct.setConversationsGroup(ids, groupId);
+
 		await db[IDXDB_TABLES.conversations]
 			.where('id')
 			.anyOf(ids)
@@ -704,6 +721,8 @@ export class DatabaseService {
 	 * @returns The new pinned status
 	 */
 	static async toggleConversationPin(id: string): Promise<boolean> {
+		if (DatabaseService.direct) return DatabaseService.direct.toggleConversationPin(id);
+
 		const conversation = await db[IDXDB_TABLES.conversations].get(id);
 
 		if (!conversation) {
@@ -729,6 +748,8 @@ export class DatabaseService {
 		id: string,
 		updates: Partial<Omit<DatabaseConversation, 'id'>>
 	): Promise<void> {
+		if (DatabaseService.direct) return DatabaseService.direct.updateConversation(id, updates);
+
 		await db[IDXDB_TABLES.conversations].update(id, updates);
 	}
 
@@ -753,6 +774,8 @@ export class DatabaseService {
 	 * @param updates - Partial group data to update
 	 */
 	static async updateGroup(id: string, updates: Partial<Omit<Group, 'id'>>): Promise<void> {
+		if (DatabaseService.direct) return DatabaseService.direct.updateGroup(id, updates);
+
 		await db[IDXDB_TABLES.groups].update(id, updates);
 	}
 
@@ -767,6 +790,8 @@ export class DatabaseService {
 		id: string,
 		updates: Partial<Omit<DatabaseMessage, 'id'>>
 	): Promise<void> {
+		if (DatabaseService.direct) return DatabaseService.direct.updateMessage(id, updates);
+
 		await db[IDXDB_TABLES.messages].update(id, updates);
 	}
 

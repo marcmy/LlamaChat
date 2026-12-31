@@ -12,6 +12,7 @@ export {
 	DiffLineKind,
 	HarnessEventType,
 	InferenceEventType,
+	ReasoningOutcome,
 	ToolResultKind,
 	ToolCallType
 } from './agentic.enums';

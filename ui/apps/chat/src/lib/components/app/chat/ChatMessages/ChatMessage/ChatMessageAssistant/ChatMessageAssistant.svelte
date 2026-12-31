@@ -13,6 +13,7 @@
 	import { getChatMessageEditContext } from '#lib/contexts/index.ts';
 	import { MessageRole } from '#lib/enums/index.ts';
 	import { useProcessingState } from '#lib/hooks/use-processing-state.svelte.ts';
+	import { managedAgentStore } from '#lib/stores/chat/managed-agent.svelte.ts';
 	import { chatStore, modelsStore, serverStore, settingsStore } from '#lib/stores/index.ts';
 	import { hasAgenticContent, modelLoadProgressText } from '#lib/utils/index.ts';
 
@@ -48,11 +49,17 @@
 
 	// A reply that ran the agentic loop ( it called tools ) is an Agent Trace;
 	// a basic chat reply is just its reasoning and its answer. A live reply
-	// becomes a trace the moment its first tool call streams in.
-	const isAgentTrace = $derived(hasAgenticContent(message, toolMessages));
+	// becomes a trace the moment its first tool call streams in. What an Agent
+	// Service run writes is one from the start: its steps come with the message.
+	const isAgentTrace = $derived(
+		Boolean(message.agentRunId) || hasAgenticContent(message, toolMessages)
+	);
 
 	let isCurrentlyLoading = $derived(chatStore.isLoading);
-	let isStreaming = $derived(chatStore.isStreaming());
+	// a reply an Agent Service run writes streams through the service, not through the chat's own
+	// pipe, so the run says whether it is live and how it ended
+	const managedReply = $derived(managedAgentStore.replyStateOf(message));
+	let isStreaming = $derived(managedReply ? managedReply.isStreaming : chatStore.isStreaming());
 	let isActivelyProcessing = $derived(isCurrentlyLoading || isStreaming);
 	// A compaction summary reports its own progress on the compaction row, so
 	// this turn stays quiet while it runs instead of duplicating the indicator.
@@ -76,7 +83,7 @@
 
 	// What the server is doing while nothing is generated yet; null when this
 	// message is not the live one. Empty while tokens are streaming.
-	let statusText = $derived(
+	let chatStatusText = $derived(
 		message?.role === MessageRole.ASSISTANT &&
 			isActivelyProcessing &&
 			!isCompacting &&
@@ -86,6 +93,7 @@
 					processingState.getProcessingMessage()
 			: null
 	);
+	let statusText = $derived(managedReply?.isLive ? managedReply.statusText : chatStatusText);
 
 	// the latest exchange keeps its stats and actions in view; earlier messages show them on hover
 	let hidesStatsUntilHover = $derived(!isLastAssistantMessage);
@@ -157,7 +165,7 @@
 	});
 
 	$effect(() => {
-		if (statusText !== null) {
+		if (chatStatusText !== null) {
 			processingState.startMonitoring();
 		}
 	});
@@ -191,16 +199,18 @@
 			{:else if isAgentTrace}
 				<ChatMessageAgentTrace
 					{isLastAssistantMessage}
-					isStreaming={chatStore.isStreaming()}
+					{isStreaming}
 					{message}
+					reasoningOutcome={managedReply?.reasoning}
 					{statusText}
 					{toolMessages}
 				/>
 			{:else}
 				<ChatMessageAssistantResponse
 					{isLastAssistantMessage}
-					isStreaming={chatStore.isStreaming()}
+					{isStreaming}
 					{message}
+					reasoningOutcome={managedReply?.reasoning}
 					{statusText}
 				/>
 			{/if}

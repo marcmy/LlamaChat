@@ -177,6 +177,9 @@ class VoiceStore {
 
 		return wouldEvictLoadedChatModel({
 			chatModel: modelsStore.activeModelId,
+			exemptModelIds: modelsStore.routerModels
+				.filter((model) => model.models_max_exempt)
+				.map((model) => model.id),
 			isRouter: serverStore.isRouterMode,
 			loadedModelIds,
 			maxInstances: serverStore.maxInstances,

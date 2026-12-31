@@ -16,6 +16,8 @@ import {
 import type { AgenticSection, ContinueIntent, ToolResultLine } from '#lib/types/agentic.js';
 import type { ApiChatCompletionToolCall } from '#lib/types/api.js';
 import type {
+	AgentReplyCall,
+	AgentReplyStep,
 	DatabaseMessage,
 	DatabaseMessageExtra,
 	DatabaseMessageExtraImageFile
@@ -47,7 +49,8 @@ function deriveSingleTurnSections(
 		sections.push({
 			content: message.reasoningContent,
 			type: isPending ? AgenticSectionType.REASONING_PENDING : AgenticSectionType.REASONING,
-			wasInterrupted: !isStreaming && !hasContentAfterReasoning
+			wasInterrupted: !isStreaming && !hasContentAfterReasoning,
+			...(message.stopped && !isStreaming && !hasContentAfterReasoning ? { wasStopped: true } : {})
 		});
 	}
 
@@ -114,6 +117,7 @@ interface TurnSectionsCacheEntry {
 	content: string | undefined;
 	extra: DatabaseMessageExtra[] | undefined;
 	reasoningContent: string | undefined;
+	stopped: boolean | undefined;
 	toolCalls: string | undefined;
 	toolMessageContents: (string | undefined)[];
 	toolMessageExtras: (DatabaseMessageExtra[] | undefined)[];
@@ -132,6 +136,7 @@ function isTurnCacheValid(
 		entry.content !== message.content ||
 		entry.reasoningContent !== message.reasoningContent ||
 		entry.toolCalls !== message.toolCalls ||
+		entry.stopped !== message.stopped ||
 		entry.extra !== message.extra
 	) {
 		return false;
@@ -184,6 +189,7 @@ function deriveTurnSections(
 		extra: message.extra,
 		reasoningContent: message.reasoningContent,
 		sections,
+		stopped: message.stopped,
 		toolCalls: message.toolCalls,
 		toolMessageContents: toolMessages.map((tm) => tm.content),
 		toolMessageExtras: toolMessages.map((tm) => tm.extra),
@@ -212,6 +218,62 @@ export function deriveAgenticSections(
 	toolMessages: DatabaseMessage[] = [],
 	streamingToolCalls: ApiChatCompletionToolCall[] = [],
 	isStreaming: boolean = false
+): AgenticSection[] {
+	if (message.agentSteps?.length || message.agentCalls?.length) {
+		return [
+			...deriveStepSections(message.agentSteps ?? []),
+			...deriveOwnSections(message, toolMessages, streamingToolCalls, isStreaming),
+			...(message.agentCalls ?? []).map(callSection)
+		];
+	}
+
+	return deriveOwnSections(message, toolMessages, streamingToolCalls, isStreaming);
+}
+
+const stepSectionsCache = new WeakMap<AgentReplyStep[], AgenticSection[]>();
+
+function callSection({ args, id, name, result }: AgentReplyCall): AgenticSection {
+	return {
+		content: result ?? '',
+		toolArgs: args,
+		toolCallId: id,
+		toolName: name,
+		toolResult: result,
+		type: AgenticSectionType.TOOL_CALL
+	};
+}
+
+/** The calls of a live run that have no result yet are still going on, not interrupted. */
+export function markRunningCalls(sections: AgenticSection[]): AgenticSection[] {
+	return sections.map((section) =>
+		section.type === AgenticSectionType.TOOL_CALL && section.toolResult === undefined
+			? { ...section, type: AgenticSectionType.TOOL_CALL_PENDING }
+			: section
+	);
+}
+
+/** The earlier steps of a reply an Agent Service run writes. The list is replaced, never changed. */
+function deriveStepSections(steps: AgentReplyStep[]): AgenticSection[] {
+	const cached = stepSectionsCache.get(steps);
+
+	if (cached) return cached;
+
+	const sections: AgenticSection[] = steps.flatMap(({ calls, reasoning, text }) => [
+		...(reasoning ? [{ content: reasoning, type: AgenticSectionType.REASONING }] : []),
+		...(text ? [{ content: text, type: AgenticSectionType.TEXT }] : []),
+		...(calls ?? []).map(callSection)
+	]);
+
+	stepSectionsCache.set(steps, sections);
+
+	return sections;
+}
+
+function deriveOwnSections(
+	message: DatabaseMessage,
+	toolMessages: DatabaseMessage[],
+	streamingToolCalls: ApiChatCompletionToolCall[],
+	isStreaming: boolean
 ): AgenticSection[] {
 	const hasAssistantContinuations = toolMessages.some((m) => m.role === MessageRole.ASSISTANT);
 

@@ -47,6 +47,12 @@ export function searchableTexts(message: DatabaseMessage): string[] {
 
 	if (message.isSynthetic) return texts;
 
+	for (const { reasoning, text } of message.agentSteps ?? []) {
+		if (reasoning) texts.push(reasoning);
+
+		if (text) texts.push(text);
+	}
+
 	if (message.reasoningContent) texts.push(message.reasoningContent);
 	else if (message.thinking) texts.push(message.thinking);
 

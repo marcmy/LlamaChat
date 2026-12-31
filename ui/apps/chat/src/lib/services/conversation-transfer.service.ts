@@ -301,7 +301,7 @@ export class ConversationTransferService {
 	/**
 	 * Triggers a browser download of a blob under the given filename.
 	 */
-	private static triggerDownload(blob: Blob, filename: string): void {
+	static triggerDownload(blob: Blob, filename: string): void {
 		const url = URL.createObjectURL(blob);
 		const a = document.createElement('a');
 
