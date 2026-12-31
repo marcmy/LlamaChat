@@ -420,6 +420,11 @@ test('over HTTP: set up on the PC only', async () => {
   assert.equal((await call('')).body.state, 'off');
   assert.equal((await call('', 'POST', {}, { enabled: 'yes' })).status, 400);
   assert.equal((await call('/pairing', 'POST')).status, 400);
+  assert.equal((await call('/pairing', 'POST')).body.error, 'Phone access is not on.');
+  // a reason that is not meant for the page stays in the log
+  const unreadable = await fetch(`http://127.0.0.1:${svc.port}/api/v1/phone`, { body: '{"enabled": C:\\private', headers: { Authorization: `Bearer ${apiToken}` }, method: 'POST' });
+  assert.equal(unreadable.status, 400);
+  assert.deepEqual(await unreadable.json(), { error: 'The phone settings could not be read or changed.' });
   assert.equal((await call('', 'POST', {}, { enabled: true })).status, 200);
   for (let i = 0; i < 200 && (await call('')).body.state !== 'on'; i++) await new Promise((r) => setTimeout(r, 25));
   assert.match(String((await call('/pairing', 'POST')).body.pairing?.code), /^\d{8}$/);

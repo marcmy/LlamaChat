@@ -53,6 +53,9 @@ export function homeNetworks(interfaces = os.networkInterfaces()): HomeNetwork[]
   );
 }
 
+/** A reason the settings page may show; any other error could name a file or a folder. */
+export class PhoneAccessError extends Error {}
+
 export class PhoneAccess {
   private child: ChildProcess | null = null;
   private error: string | null = null;
@@ -106,7 +109,7 @@ export class PhoneAccess {
 
   setEnabled(enabled: boolean, address?: string): PhoneStatus {
     if (address !== undefined && !this.networks().some((network) => network.address === address)) {
-      throw new Error('This PC does not have that network address.');
+      throw new PhoneAccessError('This PC does not have that network address.');
     }
     this.saved = { ...this.saved, address: address ?? this.saved.address, enabled };
     this.save();
@@ -117,8 +120,8 @@ export class PhoneAccess {
   }
 
   startPairing(): PhoneStatus {
-    if (!this.running) throw new Error('Phone access is not on.');
-    if (this.liveDevices().length >= MAX_DEVICES) throw new Error(`There are ${MAX_DEVICES} phones already. Remove one first.`);
+    if (!this.running) throw new PhoneAccessError('Phone access is not on.');
+    if (this.liveDevices().length >= MAX_DEVICES) throw new PhoneAccessError(`There are ${MAX_DEVICES} phones already. Remove one first.`);
     const code = String(crypto.randomInt(0, 100_000_000)).padStart(8, '0');
     this.pairing = { code, expiresAt: Date.now() + PAIRING_MS };
     this.pairingEnded = null;

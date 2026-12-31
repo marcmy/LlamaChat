@@ -10,7 +10,7 @@ import { AgentDatabase, StaleRevisionError, StorageQuotaExceededError } from './
 import { DICTATION_KEY_PATTERN, DictationKey } from './dictation-key.ts';
 import type { EmergencyKey } from './emergency-key.ts';
 import { PHONE_HEADER, phoneMayUse } from './phone/gate.ts';
-import type { PhoneAccess } from './phone/phone-access.ts';
+import { PhoneAccessError, type PhoneAccess } from './phone/phone-access.ts';
 import { buildRunExport } from './run-export.ts';
 import { discoverProjectInstructions } from './instructions.ts';
 import { HfBroker } from './hf-broker.ts';
@@ -365,7 +365,7 @@ export async function startHttpServer(params: {
             sendJson(res, 200, phoneAccess.status());
           } else if (pathname === '/api/v1/phone' && method === 'POST') {
             const body = await readJsonBody(req);
-            if (typeof body.enabled !== 'boolean') throw new Error('"enabled" must be true or false.');
+            if (typeof body.enabled !== 'boolean') throw new PhoneAccessError('"enabled" must be true or false.');
             sendJson(res, 200, phoneAccess.setEnabled(body.enabled, typeof body.address === 'string' ? body.address : undefined));
           } else if (pathname === '/api/v1/phone/pairing' && method === 'POST') {
             sendJson(res, 200, phoneAccess.startPairing());
@@ -377,7 +377,12 @@ export async function startHttpServer(params: {
             sendJson(res, 404, { error: 'Not found' });
           }
         } catch (err) {
-          sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+          if (err instanceof PhoneAccessError) {
+            sendJson(res, 400, { error: err.message });
+          } else {
+            logger.error('Phone access', { error: String(err) });
+            sendJson(res, 400, { error: 'The phone settings could not be read or changed.' });
+          }
         }
         return;
       }
