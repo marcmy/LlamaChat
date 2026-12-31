@@ -1,0 +1,155 @@
+name: Windows package
+
+# Builds the LlamaChat zip for Windows with an NVIDIA card. The result hangs on the run as "LlamaChat-windows-nvidia".
+on:
+  workflow_dispatch:
+  push:
+    branches: ["release/**"]
+    paths:
+      - ".github/workflows/windows-package.yml"
+      - "installation/**"
+      - "ui/**"
+      - "src/**"
+      - "ggml/**"
+      - "common/**"
+      - "tools/server/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  COMMON: >-
+    -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON
+    -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF
+    -DLLAMA_BUILD_TESTS=OFF
+
+jobs:
+  engine:
+    name: Engine
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        shell: cmd
+        # LLVM's own OpenMP library: the one that comes with Visual Studio may not be passed on
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+          cmake -S . -B build %COMMON% -DGGML_CPU_ALL_VARIANTS=ON -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DCMAKE_TOOLCHAIN_FILE=%CD:\=/%/cmake/x64-windows-llvm.cmake ^
+            "-DOpenMP_libomp_LIBRARY=C:/Program Files/LLVM/lib/libomp.lib" || exit /b 1
+          ninja -C build llama-server || exit /b 1
+          copy "C:\Program Files\LLVM\bin\libomp.dll" build\bin\ || exit /b 1
+          copy build\_deps\boringssl-src\LICENSE build\bin\BoringSSL-LICENSE.txt || exit /b 1
+      - name: Check that nothing outside the package is needed
+        shell: pwsh
+        run: |
+          $bad = Get-ChildItem build/bin/*.dll, build/bin/*.exe | ForEach-Object {
+            & "C:\Program Files\LLVM\bin\llvm-objdump.exe" -p $_.FullName | Select-String 'DLL Name: (libomp140\S*)'
+          }
+          if ($bad) { $bad; exit 1 }
+          build/bin/llama-server.exe --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine
+          path: build/bin
+          retention-days: 3
+
+  cuda:
+    name: NVIDIA part
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: "13.5"
+          cuda_arch: x64
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake -S . -B build %COMMON% -DGGML_CPU=OFF -DGGML_CUDA=ON ^
+            "-DCMAKE_CUDA_ARCHITECTURES=75;86-real;89-real;120-real" ^
+            "-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q8_0-q8_0;q8_0-q4_0;f16-f16" || exit /b 1
+          ninja -C build ggml-cuda || exit /b 1
+      - name: Collect
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory kit/bin/x64 | Out-Null
+          foreach ($n in 'cudart64_*.dll', 'cublas64_*.dll', 'cublasLt64_*.dll') {
+            $f = Get-ChildItem "$env:CUDA_PATH/bin" -Recurse -Filter $n | Select-Object -First 1
+            if (-not $f) { throw "$n not found" }
+            Copy-Item $f.FullName kit/bin/x64
+          }
+          Copy-Item "$env:CUDA_PATH/LICENSE" kit/EULA.txt
+          Copy-Item build/bin/ggml-cuda.dll kit
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cuda
+          path: kit
+          retention-days: 3
+
+  package:
+    name: Package
+    needs: [engine, cuda]
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: parts
+      - name: Build the page
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($d in 'ui/lib/harness', 'ui/lib/ui', 'ui/lib/demo', 'ui/apps/chat') { npm ci --no-audit --no-fund --prefix $d }
+          npm run build --prefix ui/lib/harness
+          npm run build --prefix ui/apps/chat
+      - name: Pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
+          $node = Split-Path (Get-Command node).Source
+          node installation/release/pack.mjs --engine parts/engine --cuda parts/cuda --cuda-kit parts/cuda --libomp parts/engine/libomp.dll --boringssl-license parts/engine/BoringSSL-LICENSE.txt --node-license "$node/LICENSE" --vc-redist "C:/Program Files/Microsoft Visual Studio/18/Enterprise/VC/Redist/MSVC" --version "test $env:GITHUB_RUN_NUMBER" --out out
+      - name: Start it once
+        shell: pwsh
+        run: |
+          $p = Start-Process cmd.exe -ArgumentList '/c', 'out\LlamaChat\LlamaChat.cmd -NoBrowser' -PassThru -NoNewWindow
+          $ok = $false
+          foreach ($i in 1..60) {
+            try {
+              $page = Invoke-WebRequest http://127.0.0.1:8080/ -TimeoutSec 2
+              $agent = Invoke-RestMethod http://127.0.0.1:8081/api/v1/health -TimeoutSec 2
+              if ($page.StatusCode -eq 200 -and $agent.ok) { $ok = $true; break }
+            } catch { }
+            Start-Sleep 1
+          }
+          taskkill /T /F /PID $p.Id | Out-Null
+          Start-Sleep 3
+          Remove-Item -Recurse -Force out/LlamaChat/data
+          if (-not $ok) { throw 'The package did not start.' }
+          exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: LlamaChat-windows-nvidia
+          path: out
+          if-no-files-found: error
+          retention-days: 30

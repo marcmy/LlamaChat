@@ -61,7 +61,7 @@ into(licenses, pick(path.join(REPO, 'licenses'), /^LICENSE/));
 copy(path.join(INSTALL, 'LICENSE-LLVM-OpenMP'), path.join(licenses, 'LLVM-OpenMP-LICENSE.txt'));
 copy(path.join(cudaKit, 'EULA.txt'), path.join(licenses, 'NVIDIA-CUDA-EULA.txt'));
 copy(arg('node-license'), path.join(licenses, 'Node.js-LICENSE.txt'));
-copy(path.join(engine, '../_deps/boringssl-src/LICENSE'), path.join(licenses, 'BoringSSL-LICENSE.txt'));
+copy(arg('boringssl-license', path.join(engine, '../_deps/boringssl-src/LICENSE')), path.join(licenses, 'BoringSSL-LICENSE.txt'));
 const texts = new Map();
 const collect = (dir) => {
   if (!existsSync(dir)) return;
