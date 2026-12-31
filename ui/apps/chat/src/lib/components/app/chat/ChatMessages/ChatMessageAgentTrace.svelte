@@ -1,5 +1,7 @@
 <script lang="ts">
+	import ChatQuestionCard from '../ChatQuestionCard.svelte';
 	import ChatMessageToolCallBlock from './ChatMessage/ChatMessageToolCall/ChatMessageToolCallBlock.svelte';
+	import ChatMessageToolCallBlockAskUser from './ChatMessage/ChatMessageToolCall/ChatMessageToolCallBlockAskUser.svelte';
 	import ChatMessageToolCallBlockDefault from './ChatMessage/ChatMessageToolCall/ChatMessageToolCallBlockDefault.svelte';
 	import ChatMessageToolCallGroup from './ChatMessage/ChatMessageToolCall/ChatMessageToolCallGroup.svelte';
 	import { parseExecShellCommandMeta } from './ChatMessage/ChatMessageToolCall/parsers/exec-shell-command';
@@ -20,17 +22,19 @@
 	} from '#lib/constants/index.ts';
 	import {
 		AgenticSectionType,
+		BuiltInTool,
 		ChatMessageStatsView,
 		type ReasoningOutcome,
 		ToolPermissionDecision
 	} from '#lib/enums/index.ts';
-	import { agenticStore, conversationsStore, settingsStore } from '#lib/stores/index.ts';
+	import { agenticStore, chatStore, conversationsStore, settingsStore } from '#lib/stores/index.ts';
 	import type {
 		AgenticSection,
 		ChatMessageAgenticTimings,
 		ChatMessageAgenticTurnStats,
 		DatabaseMessage
 	} from '#lib/types/index.ts';
+	import { openQuestionOf } from '#lib/utils/ask-user.ts';
 	import {
 		deriveAgenticSections,
 		isSectionExpandedByDefault,
@@ -139,18 +143,26 @@
 		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_AGENT_REASONING, !showAgentReasoning);
 	}
 
-	/** Runs of calls as one row. Thoughts that are to be seen stay out of it and part the runs. */
-	function groupRows(indices: number[]): TraceItem[] {
-		if (!showAgentReasoning) {
-			return groupToolCallRuns(sections, indices, TOOL_CALL_GROUP_MIN_CALLS);
-		}
+	const isQuestion = (section: AgenticSection) => section.toolName === BuiltInTool.BROWSER_ASK_USER;
 
+	// the question the reply ends with; an Agent Service run asks through the panel above the form
+	const openQuestion = $derived(
+		isLastAssistantMessage && !isChatStreaming ? openQuestionOf([message, ...toolMessages]) : null
+	);
+
+	/**
+	 * Runs of calls as one row. Thoughts that are to be seen, and what the user was asked, stay out
+	 * of it and part the runs.
+	 */
+	function groupRows(indices: number[]): TraceItem[] {
 		const rows: TraceItem[] = [];
 
 		let run: number[] = [];
 
 		for (const index of indices) {
-			if (!isReasoningStep(sections[index])) {
+			const section = sections[index];
+
+			if (!isQuestion(section) && !(showAgentReasoning && isReasoningStep(section))) {
 				run.push(index);
 
 				continue;
@@ -367,7 +379,12 @@
 			{section}
 		/>
 	{:else if section.type === AgenticSectionType.TOOL_CALL || section.type === AgenticSectionType.TOOL_CALL_PENDING || section.type === AgenticSectionType.TOOL_CALL_STREAMING}
-		{#if isManaged}
+		{#if isQuestion(section)}
+			<ChatMessageToolCallBlockAskUser
+				isOpen={section.toolCallId === openQuestion?.toolCallId}
+				{section}
+			/>
+		{:else if isManaged}
 			<!-- the service's own tools share names with the server's, not arguments or results -->
 			<ChatMessageToolCallBlockDefault
 				isStreaming={isRunLive}
@@ -469,6 +486,15 @@
 			serverLabel={visiblePermission.serverLabel}
 			toolName={visiblePermission.toolName}
 		/>
+	{/if}
+
+	{#if openQuestion}
+		{#key openQuestion.toolCallId}
+			<ChatQuestionCard
+				onAnswer={(answers) => chatStore.answerQuestion(openQuestion, answers)}
+				questions={openQuestion.questions}
+			/>
+		{/key}
 	{/if}
 
 	{#if showContinue}

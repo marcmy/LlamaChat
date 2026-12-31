@@ -12,6 +12,7 @@ import {
 	API_SLOTS,
 	API_STREAM,
 	CONTROL_ACTION,
+	FOLLOW_UPS,
 	HEADERS,
 	HTTP_STATUS,
 	IMAGE,
@@ -49,6 +50,7 @@ import type {
 import { isAbortError } from '#lib/utils/abort.ts';
 import { ApiError } from '#lib/utils/api-fetch.ts';
 import { getAuthHeaders, getJsonHeaders } from '#lib/utils/api-headers.ts';
+import { type FollowUp, parseFollowUps } from '#lib/utils/follow-ups.ts';
 import { formatAttachmentText } from '#lib/utils/formatters.ts';
 import {
 	audioContentPart,
@@ -943,41 +945,10 @@ export class ChatService {
 		tools?: OpenAIToolDefinition[],
 		options: SettingsChatServiceOptions = {}
 	): Promise<ChatMessageTimings | null> {
-		const normalizedMessages: ApiChatMessageData[] = await ChatService.normalizeMessagesForApi(
-			messages,
-			model
-		);
-		const requestBody: Record<string, unknown> = {
-			messages: normalizedMessages.map((msg: ApiChatMessageData) => {
-				const mapped: Record<string, unknown> = {
-					content: excludeReasoning ? ChatService.stripReasoningContent(msg.content) : msg.content,
-					role: msg.role,
-					tool_call_id: msg.tool_call_id,
-					tool_calls: msg.tool_calls
-				};
-
-				if (!excludeReasoning && msg.reasoning_content) {
-					mapped.reasoning_content = msg.reasoning_content;
-				}
-
-				return mapped;
-			}),
-			n_predict: 0,
-			stream: false,
-			tools: tools && tools.length > 0 ? tools : undefined
+		const requestBody = {
+			...(await ChatService.nextTurnBody(messages, model, excludeReasoning, tools, options)),
+			n_predict: 0
 		};
-
-		if (model) {
-			requestBody.model = model;
-		}
-
-		if (options.enableThinking !== undefined) {
-			requestBody.chat_template_kwargs = { enable_thinking: options.enableThinking };
-		}
-
-		if (options.reasoningEffort) {
-			requestBody.reasoning_effort = options.reasoningEffort;
-		}
 
 		try {
 			const response = await fetch(serverUrl(API_CHAT.COMPLETIONS), {
@@ -1503,6 +1474,56 @@ export class ChatService {
 		}
 	}
 
+	/**
+	 * Asks the model what the user might say next, without thinking about it first. Empty when it
+	 * has nothing to suggest.
+	 */
+	static async suggestFollowUps(
+		messages: ApiChatMessageData[],
+		model?: string | null,
+		excludeReasoning?: boolean,
+		signal?: AbortSignal,
+		tools?: OpenAIToolDefinition[],
+		options: SettingsChatServiceOptions = {}
+	): Promise<FollowUp[]> {
+		const ask = async (question: ApiChatMessageData) => {
+			const body = await ChatService.nextTurnBody(
+				[...messages, question],
+				model,
+				excludeReasoning,
+				tools,
+				options
+			);
+
+			return fetch(serverUrl(API_CHAT.COMPLETIONS), {
+				body: JSON.stringify({
+					...body,
+					max_tokens: FOLLOW_UPS.MAX_TOKENS,
+					// ends the thought at once; thinking switched off would change the start of the prompt,
+					// and the server would read all of it again, now and for the next message
+					thinking_budget_tokens: 0
+				}),
+				headers: getJsonHeaders(),
+				method: 'POST',
+				signal
+			});
+		};
+		const content = FOLLOW_UPS.PROMPT;
+
+		// a message of the user makes many templates leave out the thoughts before it, and the server
+		// reads the turn again; one that takes no tool result without a call gets it all the same
+		let response = await ask({ content, role: MessageRole.TOOL, tool_call_id: 'follow_ups' });
+
+		if (response.status >= 400) response = await ask({ content, role: MessageRole.USER });
+
+		if (!response.ok) return [];
+
+		const data = await response.json();
+		const answer: unknown = data?.choices?.[0]?.message?.content;
+
+		return typeof answer === 'string' ? parseFollowUps(answer) : [];
+	}
+
 	// build the replay route url for a stream identity, from is the resume byte offset, omitted
 	// for the cancel route
 	private static buildStreamUrl(streamId: string, from?: number): string {
@@ -1703,6 +1724,55 @@ export class ChatService {
 		}
 
 		return result;
+	}
+
+	/**
+	 * A request that reads the conversation as the next message of the chat will: the same messages,
+	 * tools and reasoning options, so the server can reuse what it has read for either.
+	 */
+	private static async nextTurnBody(
+		messages: ApiChatMessageData[] | (DatabaseMessage & { extra?: DatabaseMessageExtra[] })[],
+		model?: string | null,
+		excludeReasoning?: boolean,
+		tools?: OpenAIToolDefinition[],
+		options: SettingsChatServiceOptions = {}
+	): Promise<Record<string, unknown>> {
+		const normalizedMessages: ApiChatMessageData[] = await ChatService.normalizeMessagesForApi(
+			messages,
+			model
+		);
+		const requestBody: Record<string, unknown> = {
+			messages: normalizedMessages.map((msg: ApiChatMessageData) => {
+				const mapped: Record<string, unknown> = {
+					content: excludeReasoning ? ChatService.stripReasoningContent(msg.content) : msg.content,
+					role: msg.role,
+					tool_call_id: msg.tool_call_id,
+					tool_calls: msg.tool_calls
+				};
+
+				if (!excludeReasoning && msg.reasoning_content) {
+					mapped.reasoning_content = msg.reasoning_content;
+				}
+
+				return mapped;
+			}),
+			stream: false,
+			tools: tools && tools.length > 0 ? tools : undefined
+		};
+
+		if (model) {
+			requestBody.model = model;
+		}
+
+		if (options.enableThinking !== undefined) {
+			requestBody.chat_template_kwargs = { enable_thinking: options.enableThinking };
+		}
+
+		if (options.reasoningEffort) {
+			requestBody.reasoning_effort = options.reasoningEffort;
+		}
+
+		return requestBody;
 	}
 
 	/**

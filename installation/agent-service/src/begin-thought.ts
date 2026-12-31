@@ -6,7 +6,23 @@ import type { InferenceClient, InferenceEvent, Message } from '../../../ui/lib/h
  * thought and the model goes on with it, for as long as many of the steps in sight were silent.
  * Measured with a local model on synthetic long jobs.
  */
-export const THOUGHT_START = 'Let me think this through. ';
+export const THOUGHT_START = 'Let me think this through.';
+
+/**
+ * Up to agent9.8.12 the beginning ended in a space. The model writes a space as part of the word after it, so what
+ * fits after a loose one is a digit: such thoughts began with a number and went on about something made up, and the
+ * steps after them copied it. They stay in the run's record, but the model is not given them again.
+ */
+const MADE_UP = /^Let me think this through\. \d/;
+
+/** The message as the model may read it. It depends on this message alone, so what was read before stays the same. */
+export function withoutMadeUpThought<T extends object>(message: T): T {
+  const { reasoning_content: thought } = message as Stored;
+  if (typeof thought !== 'string' || !MADE_UP.test(thought)) return message;
+  const kept = { ...message };
+  delete (kept as Stored).reasoning_content;
+  return kept;
+}
 
 /** Steps looked back at. */
 const WINDOW = 40;

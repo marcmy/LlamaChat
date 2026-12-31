@@ -4,7 +4,12 @@ import type {
 	AgentRunDetail,
 	AgentRunStage
 } from '#lib/services/agent-service.client.ts';
-import type { AgentReplyCall, AgentReplyStep, ContextUsage } from '#lib/types/database.js';
+import type {
+	AgentReplyCall,
+	AgentReplyStep,
+	ContextUsage,
+	DatabaseMessage
+} from '#lib/types/database.js';
 
 /**
  * What a reply written by an Agent Service run is doing. Taken from the run and the service, never
@@ -381,6 +386,7 @@ export function mergeReplySteps(
 export const MANAGED_NOTES = {
 	carriedOn: 'The job carried on after this.',
 	ended: 'Not read: the job ended first.',
+	endedAtPause: 'The job was ended while it was paused.',
 	endedFirst: 'The job had ended, so there was nothing left to pause.',
 	paused: 'Paused. Type "resume" or press the resume button to carry on.',
 	pausing:
@@ -418,6 +424,42 @@ export function pauseNote({ pausing, run }: Pick<AgentRunDetail, 'pausing' | 'ru
 	if (pausing) return MANAGED_NOTES.pausing;
 
 	return ENDED.has(run.status) ? MANAGED_NOTES.endedFirst : MANAGED_NOTES.carriedOn;
+}
+
+/**
+ * What changes in the message below a typed "pause", null for nothing. Once the run is paused, its key keeps
+ * how many steps there were. When it goes on, the steps from there on take the place of the note; if something
+ * was sent after the pause, they stand below that instead.
+ */
+export function pauseUpdates(
+	detail: Pick<AgentRunDetail, 'pausing' | 'run'>,
+	{ agentStepKey = '', content }: Pick<DatabaseMessage, 'agentStepKey' | 'content'>,
+	total: number,
+	isLast: boolean
+): Partial<DatabaseMessage> | null {
+	const key = `${detail.run.id}:pause`;
+	const note = pauseNote(detail);
+
+	if (note === MANAGED_NOTES.paused) {
+		return agentStepKey === key || content !== note
+			? { agentStepKey: `${key}:${total}`, content: note }
+			: null;
+	}
+
+	const wasPaused = content === MANAGED_NOTES.paused;
+
+	if (!wasPaused && content !== MANAGED_NOTES.pausing) return null;
+
+	// it ended without ever having paused, or still works on the step
+	if (!wasPaused && note !== MANAGED_NOTES.carriedOn) return note === content ? null : { content: note };
+
+	if (!isLast) return { content: MANAGED_NOTES.carriedOn };
+
+	const from = Math.min(Number(agentStepKey.slice(key.length + 1) || total), total);
+
+	return ENDED.has(detail.run.status) && from === total
+		? { content: MANAGED_NOTES.endedAtPause }
+		: { agentStepsFrom: from, content: '' };
 }
 
 function firstText(content: unknown): string {

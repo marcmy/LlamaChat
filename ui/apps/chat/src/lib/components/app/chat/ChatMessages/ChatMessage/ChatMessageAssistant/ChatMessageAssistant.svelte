@@ -1,5 +1,6 @@
 <script lang="ts">
 	import {
+		ChatFollowUps,
 		ChatMessageActionIcons,
 		ChatMessageAgentTrace,
 		ChatMessageAssistantModel,
@@ -249,6 +250,10 @@
 				showRawOutputSwitch={currentConfig.showRawOutputSwitch}
 			/>
 		</div>
+	{/if}
+
+	{#if isLastAssistantMessage && !chatStore.isLoading && !chatStore.isStreaming() && !editCtx.isEditing}
+		<ChatFollowUps />
 	{/if}
 </div>
 

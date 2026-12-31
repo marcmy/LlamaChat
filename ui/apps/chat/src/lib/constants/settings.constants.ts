@@ -512,6 +512,20 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.INPUT
 			},
 			{
+				defaultValue: true,
+				help: 'In Chat mode, let the model ask you a question with choices to pick from when your request leaves something open. It adds about 300 tokens to each request. In Agent mode it can always ask.',
+				key: SETTINGS_KEYS.CHAT_QUESTIONS,
+				label: 'Questions with choices in Chat',
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: true,
+				help: 'After a finished reply, suggest what you might say next: usually one to three messages, at times none. A click puts one in the text box, where you can change it before you send it. They are written by the model and are not kept.',
+				key: SETTINGS_KEYS.FOLLOW_UPS,
+				label: 'Follow-up suggestions',
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
 				defaultValue: false,
 				help: 'When using Chat mode (instead of Agent or Plan mode), run the legacy browser-based tool loop if tools are enabled. Leave off so Chat mode stays pure standard inference.',
 				key: SETTINGS_KEYS.CHAT_LEGACY_BROWSER_AGENT,

@@ -11,6 +11,8 @@
 
 import { type ContextOverflowError, isContextOverflowError } from '@ggml-org/llama-harness';
 import {
+	ASK_USER_REPLIED_NOTE,
+	buildAskUserToolDefinition,
 	COMPACTION,
 	CWD_CLEARED_TEXT,
 	MS_PER_SECOND,
@@ -28,6 +30,7 @@ import {
 	StreamConnectionState
 } from '#lib/enums/index.ts';
 import { extensions } from '#lib/extensions/index.ts';
+import type { AgentClarificationAnswerEntry } from '#lib/services/agent-service.client.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
@@ -36,6 +39,7 @@ import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 import { chatActivityStore } from '#lib/stores/chat/activity.svelte.ts';
 import { draftMessagesStore } from '#lib/stores/chat/drafts.svelte.ts';
 import { type ChatFlowsHost, ChatMessageFlows } from '#lib/stores/chat/flows.svelte.ts';
+import { followUpsStore } from '#lib/stores/chat/follow-ups.svelte.ts';
 import { managedAgentStore } from '#lib/stores/chat/managed-agent.svelte.ts';
 import { chatProcessingStore } from '#lib/stores/chat/processing.svelte.ts';
 import { type ChatStreamHost, ChatStreamManager } from '#lib/stores/chat/streams.svelte.ts';
@@ -57,6 +61,7 @@ import type {
 	ErrorDialogState,
 	OpenAIToolDefinition
 } from '#lib/types/index.ts';
+import type { OpenQuestion } from '#lib/utils/ask-user.ts';
 import {
 	canCompactMessages,
 	compactionCut,
@@ -211,6 +216,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		return message;
 	}
+
 	async addSystemPrompt(draft?: {
 		message: string;
 		files: ChatUploadedFile[];
@@ -282,7 +288,18 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			console.error('Failed to add system prompt:', error);
 		}
 	}
+
+	/** Answers the question the active branch ends with; the reply then goes on. */
+	async answerQuestion(
+		question: OpenQuestion,
+		answers: AgentClarificationAnswerEntry[]
+	): Promise<void> {
+		return this.flows.answerQuestion(question, answers);
+	}
+	/** Ends what the model does in the background, before it is needed. */
 	cancelPreEncode(convId?: string): void {
+		followUpsStore.cancel();
+
 		if (convId) {
 			this.preEncodeControllers.get(convId)?.abort();
 			this.preEncodeControllers.delete(convId);
@@ -310,7 +327,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	canCompact(messages: DatabaseMessage[]): boolean {
 		return canCompactMessages(messages, this.stepsToKeep(sliceAtLastCompaction(messages)));
 	}
-
 	/**
 	 * Resets the loading, streaming and processing state for a conversation
 	 * after a generation ends or errors. Shared by the flows' exit paths.
@@ -332,6 +348,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		this.chatStreamingStates.delete(convId);
 	}
+
 	clearEditMode(): void {
 		this.isEditModeActive = false;
 		this.addFilesHandler = null;
@@ -339,7 +356,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	clearPendingEditMessageId(): void {
 		this.pendingEditMessageId = null;
 	}
-
 	clearPendingMessage(convId: string): void {
 		this.pendingMessages.delete(convId);
 	}
@@ -653,6 +669,21 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	/**
+	 * What a plain chat sends: the one tool that asks the user something, which runs nothing. A model
+	 * without tools of its own would be made to answer in JSON, so it gets none.
+	 */
+	plainTools(modelId?: string | null): OpenAIToolDefinition[] {
+		const asks =
+			agentMode.enabled &&
+			!this.offersTools &&
+			!managedAgentStore.shouldHandleMode() &&
+			settingsStore.config[SETTINGS_KEYS.CHAT_QUESTIONS] !== false &&
+			modelsStore.props.modelSupportsTools(modelId || modelsStore.requestModelId || '');
+
+		return asks ? [buildAskUserToolDefinition()] : [];
+	}
+
+	/**
 	 * Record a working-directory change into chat history as a synthetic
 	 * user message, so the model sees it on its next turn (the client
 	 * sends the cwd itself via the x-tool-cwd header on tool calls).
@@ -859,11 +890,14 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			return;
 		}
 
+		// the message is the answer to a question still open, in the user's own words
+		if (activeConv) await this.flows.closeQuestion(ASK_USER_REPLIED_NOTE);
+
 		// a conversation at its threshold is compacted first, and the message goes out after it
 		if (activeConv && (await this.compactBeforeSend(activeConv.id, content, extras))) return;
 
 		// Cancel only this conversation's pre-encode request.
-		if (activeConv) this.cancelPreEncode(activeConv.id);
+		this.cancelPreEncode(activeConv?.id);
 
 		// Attachments an extension holds outside the form go with this message, and are cleared at their source
 		const pendingExtras = extensions
@@ -1504,7 +1538,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 					finalContent?: string,
 					reasoningContent?: string,
 					timings?: ChatMessageTimings,
-					toolCalls?: string
+					toolCalls?: string,
+					finishReason?: string
 				) => {
 					const content = streamedContent || finalContent || '';
 					const reasoning = streamedReasoningContent || reasoningContent;
@@ -1541,11 +1576,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 					cleanupStreamingState();
 
-					// Pre-encode conversation in KV cache for faster next turn
-					if (settingsStore.config.preEncodeConversation) {
-						void this.triggerPreEncode(convId, currentMessageId, effectiveModel);
-					}
-
 					if (onComplete) await onComplete(content);
 
 					if (serverStore.isRouterMode) modelsStore.fetchRouterModels().catch(console.error);
@@ -1561,7 +1591,14 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 					if (pending) {
 						await this.sendQueuedMessage(convId, pending);
+
+						return;
 					}
+
+					// a reply cut short, or one that ends with a question, is not followed by suggestions
+					const isWhole = Boolean(content) && !toolCalls && finishReason !== COMPACTION.FINISH_CUT;
+
+					void this.prepareNextTurn(convId, currentMessageId, effectiveModel, isWhole);
 				},
 				onCompletionId: streamCallbacks.onCompletionId,
 				onConnectionState: (state: StreamConnectionState) => {
@@ -1573,7 +1610,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				onModel: streamCallbacks.onModel,
 				onReasoningChunk: streamCallbacks.onReasoningChunk,
 				onTimings: streamCallbacks.onTimings,
-				stream: true
+				stream: true,
+				tools: this.plainTools(effectiveModel)
 			},
 			convId,
 			abortController.signal
@@ -1871,6 +1909,55 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	/**
+	 * What is done with the model while the user reads the reply that ends at the leaf: suggesting
+	 * what to say next, then pre-encoding the conversation, each when its setting is on.
+	 */
+	private async prepareNextTurn(
+		convId: string,
+		leafId: string,
+		model: string | null | undefined,
+		canSuggest: boolean
+	): Promise<void> {
+		// a message sent by now needs the model for itself
+		const isFree = () => !this.isChatLoadingInternal(convId);
+
+		if (
+			canSuggest &&
+			isFree() &&
+			settingsStore.config[SETTINGS_KEYS.FOLLOW_UPS] !== false &&
+			conversationsStore.activeConversation?.id === convId
+		) {
+			await followUpsStore.suggest(convId, leafId, async (signal) => {
+				if (!(await ChatService.areAllSlotsIdle(model, signal))) return [];
+
+				const conv = this.conversationFor(convId);
+				const branch = filterByLeafNodeId(
+					await conversationsStore.getConversationMessages(convId),
+					leafId,
+					false
+				);
+				const request = await this.requestLikeTheNext(
+					await ChatService.normalizeMessagesForApi(sliceAtLastCompaction([...branch]), model),
+					conv
+				);
+
+				return ChatService.suggestFollowUps(
+					request.messages,
+					model,
+					Boolean(settingsStore.config.excludeReasoningFromContext),
+					signal,
+					request.tools,
+					await this.loadApiOptions(model, conv)
+				);
+			});
+		}
+
+		if (settingsStore.config.preEncodeConversation && isFree()) {
+			await this.triggerPreEncode(convId, leafId, model);
+		}
+	}
+
+	/**
 	 * A run whose request, or response, did not fit the context: the attempt that failed goes, the
 	 * branch is compacted, and the run goes on from the summary. With nothing to compact the error
 	 * shows as it would have.
@@ -1944,7 +2031,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		messages: ApiChatMessageData[],
 		conv: DatabaseConversation | null
 	): Promise<{ messages: ApiChatMessageData[]; tools: OpenAIToolDefinition[] }> {
-		if (!this.offersTools) return { messages, tools: [] };
+		if (!this.offersTools) return { messages, tools: this.plainTools() };
 
 		return agenticStore.requestFor(messages, this.toolPolicy(conv));
 	}

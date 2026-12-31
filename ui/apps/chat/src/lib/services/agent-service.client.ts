@@ -11,6 +11,7 @@ import {
 	isLoopbackHost,
 	isPageOnThisPc
 } from '#lib/utils/agent-service-url.ts';
+import { type FollowUp, parseFollowUps } from '#lib/utils/follow-ups.ts';
 
 export const AGENT_SERVICE_URL_STORAGE_KEY = 'llama_agent_service_url';
 export const DEFAULT_AGENT_SERVICE_URL = defaultAgentServiceUrl();
@@ -754,6 +755,8 @@ export class AgentServiceClient {
 		conversationId?: string;
 		branchMessageId?: string;
 		historyMessages?: unknown[];
+		/** The run before this one in the chat, and what was said since */
+		continueFrom?: { runId: string; messages: unknown[] };
 		mode?: AgentRunMode;
 		notifyOnWait?: boolean;
 		model?: string;
@@ -875,6 +878,19 @@ export class AgentServiceClient {
 	/** Messages as text, found on the PC. */
 	async getChatTexts(query: DirectTextQuery): ReturnType<DirectChatsApi['texts']> {
 		return this.request('POST', '/api/v1/chats/texts', query);
+	}
+
+	/** What the user might say next to a finished run. Empty while the model is needed for something else. */
+	async getFollowUps(runId: string, signal: AbortSignal): Promise<FollowUp[]> {
+		const { text } = await this.request<{ text: string }>(
+			'POST',
+			`/api/v1/runs/${encodeURIComponent(runId)}/follow-ups`,
+			{},
+			false,
+			{ signal }
+		);
+
+		return parseFollowUps(text);
 	}
 
 	async getHealth(): Promise<AgentServiceHealth> {

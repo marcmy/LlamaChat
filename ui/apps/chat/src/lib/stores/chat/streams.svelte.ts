@@ -416,7 +416,8 @@ export class ChatStreamManager {
 					writeActive({
 						content,
 						reasoningContent: reasoning || undefined,
-						timings
+						timings,
+						toolCalls: toolCalls || ''
 					});
 					cleanup();
 				},

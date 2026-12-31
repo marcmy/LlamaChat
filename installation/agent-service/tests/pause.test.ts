@@ -29,20 +29,31 @@ const n = process.argv[2]; fs.writeFileSync(n + '.on', '');
 for (let i = 0; i < 400 && !fs.existsSync(n + '.go'); i++) await new Promise((r) => setTimeout(r, 25));
 fs.appendFileSync(n + '.done', 'x'); console.log('result of ' + n);`;
 
-async function world(steps: Step[], opts: { hold?: 'reading' | 'thinking'; mode?: string } = {}) {
+async function world(steps: Step[], opts: { hold?: 'reading' | 'thinking'; mode?: string; context?: number } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'llama-pause-'));
   const ws = path.join(tmp, 'ws');
   const dataDir = path.join(tmp, 'data');
   const dir = (n: string) => path.join(dataDir, n);
   for (const d of [ws, dataDir, ...['artifacts', 'proxy-artifacts', 'attachments', 'logs'].map(dir)]) fs.mkdirSync(d, { recursive: true });
   fs.writeFileSync(path.join(ws, 'wait.mjs'), WAIT);
-  const model = { asked: [] as Msg[][], at: '', release: () => {} };
+  const model = { asked: [] as Msg[][], at: '', counted: 0, release: () => {} };
   let next = 0;
   let hold = opts.hold;
   const server = http.createServer(async (req, res) => {
     let raw = '';
     for await (const c of req) raw += c;
     const url = req.url!.split('?')[0];
+    // as the model's template does it: thoughts from before the last thing the user said are left out
+    if (opts.context && url === '/apply-template') {
+      const asked = JSON.parse(raw).messages as Msg[];
+      const last = asked.findLastIndex((m) => m.role === 'user');
+      const prompt = asked.map((m, i) => `${m.content ?? ''}${i > last ? (m.reasoning_content ?? '') : ''}`).join('');
+      return void res.end(JSON.stringify({ prompt }));
+    }
+    if (opts.context && url === '/tokenize') {
+      model.counted = Math.ceil(JSON.parse(raw).content.length / 4);
+      return void res.end(JSON.stringify({ tokens: Array(model.counted).fill(1) }));
+    }
     if (url !== '/v1/chat/completions') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return void res.end(JSON.stringify(url === '/tools' ? [] : url === '/tokenize' ? { tokens: [1] } : { status: 'ok', prompt: 'x' }));
@@ -89,14 +100,28 @@ async function world(steps: Step[], opts: { hold?: 'reading' | 'thinking'; mode?
     const r = await fetch(`http://127.0.0.1:${live.srv.port}/api/v1/runs${route}`, { method, headers: { Authorization: 'Bearer t', 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
     return { status: r.status, body: (await r.json()) as any };
   };
-  const { run } = (await call('POST', '', { goal: 'Do it.', workspacePath: ws, enableMcpTools: false, permissionMode: opts.mode ?? 'bypass' })).body;
+  const { run } = (await call('POST', '', { goal: 'Do it.', conversationId: 'c1', workspacePath: ws, enableMcpTools: false, permissionMode: opts.mode ?? 'bypass', ...(opts.context ? { contextBudget: { maxContextTokens: opts.context, autoCompactPercent: 80 } } : {}) })).body;
   const file = (n: string) => path.join(ws, n);
   const w = {
     model,
+    runId: run.id as string,
+    /** Another run of the same chat, the way the page asks for it. */
+    startNext: async (goal: string, more: object = {}) => {
+      const said = [{ role: 'user', content: goal }];
+      const body = {
+        goal, conversationId: 'c1', workspacePath: ws, enableMcpTools: false, permissionMode: 'bypass',
+        historyMessages: [{ role: 'user', content: 'Do it.' }, { role: 'assistant', content: 'Visible text.' }, ...said],
+        continueFrom: { runId: run.id, messages: said }, ...more,
+      };
+      const next = (await call('POST', '', body)).body.run;
+      await until('next run ended', () => live.db.getRun(next.id)!.status === 'completed');
+      return live.db.getRun(next.id)!;
+    },
     control: (action: string, more: object = {}) => call('POST', `/${run.id}/control`, { action, ...more }),
     detail: async () => (await call('GET', `/${run.id}`)).body,
     status: () => live.db.getRun(run.id)!.status as string,
     messages: () => live.db.getRun(run.id)!.messages as Msg[],
+    eventsOf: (id: string) => live.db.getEventsAfter(id).map((e: { type: string }) => e.type) as string[],
     events: () => live.db.getEventsAfter(run.id).map((e: { type: string }) => e.type) as string[],
     has: (n: string) => fs.existsSync(file(n)),
     read: (n: string) => fs.readFileSync(file(n), 'utf8'),
@@ -130,6 +155,7 @@ const check = (name: string, steps: Step[], opts: Parameters<typeof world>[1], b
     const w = await world(steps, opts);
     try { await body(w); } finally { await w.end(); }
   });
+const heard = (w: World) => JSON.stringify(w.model.asked.at(-1));
 const roles = (w: World) => w.messages().filter((m) => m.role !== 'system').map((m) => m.role);
 const toolTexts = (w: World) => w.messages().filter((m) => m.role === 'tool').map((m) => JSON.stringify(m.content));
 
@@ -314,4 +340,75 @@ check('closed during such a command, the next start asks about it', [{ run: [wai
   await settled;
   assert.equal(w.cards().length, 1);
   assert.equal(w.status(), 'waiting_approval');
+});
+
+check('the next run of a chat knows what the finished one read, thought and did', [{ think: 'My plan.', run: ['node wait.mjs a'] }, { say: 'Done a.' }, { say: 'Done b.' }], {}, async (w) => {
+  w.go('a');
+  await until('first run ended', () => w.status() === 'completed');
+  const next = await w.startNext('Now b.');
+  assert.match(heard(w), /My plan\./);
+  assert.match(heard(w), /result of a/);
+  assert.deepEqual((next.messages as Msg[]).map((m) => m.role), ['system', 'user', 'assistant', 'tool', 'assistant', 'user', 'assistant']);
+  assert.equal((next.messages as Msg[]).filter((m) => m.role === 'user').at(-1)!.content, 'Now b.');
+  assert.equal(next.parentRunId, w.runId);
+  assert.equal(w.read('a.done'), 'x');
+});
+
+check('after a stop in the middle of a command, the next run knows of it and of a message nobody read', [{ run: [waitFor('a')] }, { say: 'Done.' }], {}, async (w) => {
+  await until('command started', () => w.has('a.on'));
+  await w.control('steer', { message: 'Use green.' });
+  await w.control('cancel');
+  w.go('a');
+  await until('stopped', () => w.status() === 'cancelled');
+  await sleep(300);
+  const next = await w.startNext('Go on.');
+  const stored = next.messages as Msg[];
+  assert.equal(stored.filter((m) => m.role === 'tool').length, 1);
+  assert.deepEqual(stored.filter((m) => m.role === 'user').map((m) => m.content), ['Do it.', 'Use green.', 'Go on.']);
+});
+
+check('a run of another chat, one still at work or an unknown one is not carried over', [{ run: [waitFor('a')] }, { say: 'x' }, { say: 'x' }, { say: 'x' }], {}, async (w) => {
+  await until('command started', () => w.has('a.on'));
+  await w.startNext('While it works.');
+  assert.doesNotMatch(heard(w), /wait\.mjs a/);
+  assert.match(heard(w), /Visible text/);
+  w.go('a');
+  await until('first run ended', () => w.status() === 'completed');
+  await w.startNext('Elsewhere.', { conversationId: 'c2' });
+  assert.doesNotMatch(heard(w), /result of a/);
+  const next = await w.startNext('Unknown.', { continueFrom: { runId: 'nope', messages: [] } });
+  assert.doesNotMatch(heard(w), /result of a/);
+  assert.equal(next.parentRunId, null);
+});
+
+// With a limit of 8,000 tokens, five steps are 7,000 as the server counts them and 9,400 by the estimate.
+const BUDGET = { maxContextTokens: 10_000, autoCompactPercent: 80 };
+const thinking = (n: number): Step[] => Array.from({ length: n }, (_, i) => ({ think: `${i} ${'a thought '.repeat(560)}`, run: [`node -e "${i}"`] }));
+const compactions = (events: string[]) => events.filter((e) => e.startsWith('run.compact'));
+async function approveAll(w: World, n: number) {
+  for (let i = 1; i <= n; i++) {
+    await until(`card ${i}`, () => w.cards().length === 1);
+    await w.approve(w.cards()[0]);
+    await until(`card ${i} answered`, () => w.cards().length === 0);
+  }
+  await until('completed', () => w.status() === 'completed');
+}
+
+check('an approval does not make the context look fuller than the server counts it', thinking(5), { mode: 'default', context: BUDGET.maxContextTokens }, async (w) => {
+  await approveAll(w, 5);
+  assert.deepEqual(compactions(w.events()), []);
+  assert.ok(w.model.counted > 6_500 && w.model.counted < 8_000, `counted ${w.model.counted}`);
+});
+
+check('a new run is measured without the old thoughts, which are not sent', thinking(5), { context: 30_000 }, async (w) => {
+  await until('completed', () => w.status() === 'completed');
+  const next = await w.startNext('And now?', { contextBudget: BUDGET });
+  assert.deepEqual(compactions(w.eventsOf(next.id)), []);
+  assert.ok(w.model.counted > 0 && w.model.counted < 1_500, `counted ${w.model.counted}`);
+  assert.ok(heard(w).includes('4 a thought'), 'the history is whole');
+});
+
+check('a context that is full by the count is still compacted after an approval', thinking(7), { mode: 'default', context: BUDGET.maxContextTokens }, async (w) => {
+  await approveAll(w, 6);
+  assert.notDeepEqual(compactions(w.events()), []);
 });

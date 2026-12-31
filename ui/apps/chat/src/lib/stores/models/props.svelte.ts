@@ -237,14 +237,6 @@ export class ModelPropsManager {
 		return request;
 	}
 
-	/** Persist an authoritative context size observed outside /props (e.g. from a server overflow error). */
-	recordContextSize(modelId: string, nCtx: number): void {
-		if (!modelId || !Number.isFinite(nCtx) || nCtx <= 0) return;
-
-		this.knownContextSizes.set(modelId, nCtx);
-		this.cacheVersion++;
-	}
-
 	getModelContextSize(modelId: string): number | null {
 		const props = this.getModelProps(modelId);
 		const nCtx = props?.default_generation_settings?.n_ctx;
@@ -361,12 +353,31 @@ export class ModelPropsManager {
 		return this.getModelModalities(modelId)?.audio ?? false;
 	}
 
+	/**
+	 * Whether the model's chat template knows tools. Unknown counts as no: a template without them
+	 * makes the server put the model on a JSON-only answer.
+	 */
+	modelSupportsTools(modelId: string): boolean {
+		const props = serverStore.isRouterMode ? this.getModelProps(modelId) : serverStore.props;
+		const caps = props?.chat_template_caps;
+
+		return Boolean(caps?.supports_tools && caps.supports_tool_calls);
+	}
+
 	modelSupportsVideo(modelId: string): boolean {
 		return this.getModelModalities(modelId)?.video ?? false;
 	}
 
 	modelSupportsVision(modelId: string): boolean {
 		return this.getModelModalities(modelId)?.vision ?? false;
+	}
+
+	/** Persist an authoritative context size observed outside /props (e.g. from a server overflow error). */
+	recordContextSize(modelId: string, nCtx: number): void {
+		if (!modelId || !Number.isFinite(nCtx) || nCtx <= 0) return;
+
+		this.knownContextSizes.set(modelId, nCtx);
+		this.cacheVersion++;
 	}
 
 	/**

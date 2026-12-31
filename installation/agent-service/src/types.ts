@@ -1,5 +1,5 @@
 export const SCHEMA_VERSION = 7;
-export const SERVICE_VERSION = '0.9.0-agent9.8.10';
+export const SERVICE_VERSION = '0.9.0-agent9.8.19';
 
 export type PermissionMode = 'ask' | 'auto' | 'bypass';
 

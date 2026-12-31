@@ -208,6 +208,14 @@
 		onFileRemove?.(fileId);
 	}
 
+	/** Puts a suggestion in the text box to be changed or sent. What was typed already stays, above it. */
+	export function insertSuggestion(text: string) {
+		if (isSystemMode) exitSystemMode(true);
+
+		message = message.trim() ? `${message.trimEnd()}\n${text}` : text;
+		chatFormRef?.focus();
+	}
+
 	export function openWorkingDirectoryPicker() {
 		chatFormRef?.openWorkingDirectoryPicker();
 	}

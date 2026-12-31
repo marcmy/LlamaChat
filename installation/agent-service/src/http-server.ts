@@ -719,6 +719,10 @@ export async function startHttpServer(params: {
           conversationId: typeof body.conversationId === 'string' ? body.conversationId : null,
           branchMessageId: typeof body.branchMessageId === 'string' ? body.branchMessageId : null,
           historyMessages: Array.isArray(body.historyMessages) ? body.historyMessages : undefined,
+          continueFrom:
+            typeof body.continueFrom?.runId === 'string' && Array.isArray(body.continueFrom.messages)
+              ? { runId: body.continueFrom.runId, messages: body.continueFrom.messages }
+              : null,
           mode: body.mode === 'plan' ? 'plan' : 'execute',
           notifyOnWait: Boolean(body.notifyOnWait),
           model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : null,
@@ -809,6 +813,16 @@ export async function startHttpServer(params: {
             activity: runner.getActivity(runId),
             pausing: runner.isPausing(runId),
           });
+          return;
+        }
+
+        if (sub === 'follow-ups' && method === 'POST') {
+          const gone = new AbortController();
+          res.once('close', () => gone.abort());
+          const text = await runner.getFollowUps(runId, gone.signal);
+          if (gone.signal.aborted) return;
+          if (text === null) sendJson(res, 404, { error: 'Run not found' });
+          else sendJson(res, 200, { text });
           return;
         }
 

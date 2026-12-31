@@ -9,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { AgentDatabase } from '../src/db.ts';
 import { createLogger } from '../src/config.ts';
-import { beginThoughts, needsThoughtBegun, THOUGHT_START as START } from '../src/begin-thought.ts';
+import { beginThoughts, needsThoughtBegun, THOUGHT_START as START, withoutMadeUpThought } from '../src/begin-thought.ts';
 import type { InferenceClient, InferenceEvent } from '../../../ui/lib/harness/dist/index.js';
 import { RunManager } from '../src/runner.ts';
 
@@ -38,6 +38,16 @@ test('a model that never reasoned in the run is left alone, and an unfinished an
   assert.equal(needsThoughtBegun([...history('rss'), { role: 'assistant', content: 'half' }], false), false);
 });
 
+test('the beginning leaves no loose space, and thoughts that came of one are kept from the model', () => {
+  assert.equal(START, START.trimEnd(), 'the model writes a space as part of the next word');
+  const step = (reasoning_content: string) => ({ role: 'assistant', content: 'x', reasoning_content, tool_calls: [{ id: 'c1' }] });
+  assert.deepEqual(withoutMadeUpThought(step('Let me think this through. 2.0.130. Next')), { role: 'assistant', content: 'x', tool_calls: [{ id: 'c1' }] });
+  for (const good of [step(`${START} The file is next.`), step('2 files are left.'), { role: 'user', content: `${START} 2` }]) assert.equal(withoutMadeUpThought(good), good);
+  const run = [...history('rrrr'), step('Let me think this through. 2025-07-22'), step('Let me think this through. 2025-07-22'), { role: 'tool', content: 'out' }];
+  assert.equal(needsThoughtBegun(run, false), false);
+  assert.equal(needsThoughtBegun(run.map(withoutMadeUpThought), false), true, 'such a step counts as silent');
+});
+
 /** A client that answers with `events`, or throws, and what it was asked. */
 function fake(answer: (messages: Msg[]) => InferenceEvent[]) {
   const asked: Msg[][] = [];
@@ -56,9 +66,9 @@ const collect = async (client: InferenceClient, messages: Msg[]) => {
 };
 
 test('the beginning is part of the thought, once, and only if there is one', async () => {
-  const thinks = fake(() => [{ type: 'reasoning', delta: 'the ' }, { type: 'reasoning', delta: 'file' }, { type: 'text', delta: 'x' }]);
+  const thinks = fake(() => [{ type: 'reasoning', delta: ' the ' }, { type: 'reasoning', delta: 'file' }, { type: 'text', delta: 'x' }]);
   const text = (evs: InferenceEvent[]) => evs.map((e) => ('delta' in e ? e.delta : '')).join('');
-  assert.equal(text(await collect(beginThoughts(thinks.client, () => true), history('rss'))), `${START}the filex`);
+  assert.equal(text(await collect(beginThoughts(thinks.client, () => true), history('rss'))), `${START} the filex`);
   assert.deepEqual(thinks.asked[0].at(-1), { role: 'assistant', content: '', reasoning_content: START });
   const silent = fake(() => [{ type: 'text', delta: 'x' }]);
   assert.equal(text(await collect(beginThoughts(silent.client, () => true), history('rss'))), 'x');

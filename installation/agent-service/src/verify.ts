@@ -8,17 +8,27 @@ import type {
 
 export const DEFAULT_MAX_REPAIRS = 2;
 
+const hasFailed = (c: VerificationCheckRecord) => c.outcome === 'assertion_failed' || c.outcome === 'error';
+
+/** Whether the newest check with a clear result failed. An edit makes a check stale, it does not undo a repair. */
+function isFailing(checks: VerificationCheckRecord[]): boolean {
+  const newest = checks.findLast((c) => c.passed || hasFailed(c));
+  return newest !== undefined && hasFailed(newest);
+}
+
+/** Whether this very check failed before and has not passed since, whatever else passed in the meantime. */
+function isUnresolved(checks: VerificationCheckRecord[], inputHash: string): boolean {
+  return isFailing(checks.filter((c) => c.inputHash === inputHash));
+}
+
 /**
- * True when an initial failed check has occurred and all allowed post-failure repairs
- * (`maxRepairs`) have already been spent without a non-stale passing check.
- * Initial implementation edits made before any failed check (`repairsUsed = 0`) are allowed.
+ * True when a check failed, all repairs allowed after it (`maxRepairs`) are spent, and nothing has passed since.
+ * Edits before any failed check are allowed, and so are edits after the failure was repaired: a long job
+ * goes on from there, and a later failure is a new one with repairs of its own.
  */
 export function isRepairBudgetExhausted(state: VerificationState | null | undefined): boolean {
   if (!state || !state.enabled) return false;
-  const hasPriorFailure = state.checks.some(
-    (c) => c.outcome === 'assertion_failed' || c.outcome === 'error'
-  );
-  if (!hasPriorFailure) return false;
+  if (!isFailing(state.checks)) return false;
   if (state.repairsUsed < state.maxRepairs) return false;
   return !state.checks.some((c) => !c.stale && c.passed);
 }
@@ -241,6 +251,32 @@ export function isVerificationToolCall(toolName: string, rawArgs: string): boole
   }
 }
 
+const REPOSITORY_COMMAND_RX = new RegExp(
+  '^(?:' +
+    'git (?:add|commit|push|fetch|remote|tag|status|log|diff|show|branch|rev-parse|ls-files|ls-remote|describe)\\b' +
+    '|gh (?:pr (?!checkout\\b)|issue |release (?!download\\b)|run (?!download\\b)|workflow |label |api |repo view\\b|auth status\\b)' +
+    '|(?:echo|where|cd|dir|type|findstr)\\b' +
+    ')',
+  'i'
+);
+
+/**
+ * Whether a command only records, publishes or shows what is there. The repair limit is about editing files, so it
+ * lets these through; whether they may run is decided by the permissions, as ever. Anything unclear counts as an edit.
+ */
+export function isRepositoryCommand(rawArgs: string): boolean {
+  let command: unknown;
+  try {
+    command = (JSON.parse(rawArgs || '{}') as { command?: unknown }).command;
+  } catch {
+    return false;
+  }
+  if (typeof command !== 'string') return false;
+  const bare = command.replace(/"[^"\n]*"/g, '""').replace(/2>&1|2>\s*nul\b/gi, ' ').trim();
+  if (!bare || /[<>^`$%\n\r"]|--output\b/i.test(bare.replace(/""/g, ''))) return false;
+  return bare.split(/&&|\|\||[&|;]/).every((part) => REPOSITORY_COMMAND_RX.test(part.trim().replace(/\s+/g, ' ')));
+}
+
 export function deriveVerificationStatus(state: VerificationState): VerificationStatus {
   const nonStale = state.checks.filter((c) => !c.stale);
   const latest = state.checks.at(-1) ?? null;
@@ -355,13 +391,15 @@ export function recordVerificationCheck(
   // - Initial implementation edits made before any failed check leave repairsUsed = 0.
   // - The first failing check inside the managed run is the baseline failure (still 0 repairs used).
   // - Each distinct post-failure candidateRevision checked consumes 1 repair (1..maxRepairs).
-  const hasPriorFailure = state.checks.some(
-    (c) => c.outcome === 'assertion_failed' || c.outcome === 'error'
-  );
+  // - Once a check passed, the failure is repaired. The next one is a new baseline (0 repairs used), unless it
+  //   is the check that failed before and only another one passed: type check fine, tests still failing.
+  const hasPriorFailure = isFailing(state.checks) || isUnresolved(state.checks, inputHash);
   const editedSinceLastCheck = state.checks.some(
     (c) => c.candidateRevision < state.candidateRevision
   );
-  let repairsUsed = state.repairsUsed;
+  const isNewFailure =
+    !hasPriorFailure && (classified.outcome === 'assertion_failed' || classified.outcome === 'error');
+  let repairsUsed = isNewFailure ? 0 : state.repairsUsed;
   if (
     hasPriorFailure &&
     editedSinceLastCheck &&
@@ -456,7 +494,7 @@ export function recordVerificationCheck(
       state.candidateRevision +
       '). Make a targeted change or conclude instead of repeating it.]';
   } else if (repairExhausted) {
-    guidanceMessage = `[Verification repair limit reached (${repairsUsed}/${state.maxRepairs} repairs used). Stop making further edits and report the exact failure summary and evidence artifact.]`;
+    guidanceMessage = `[Verification repair limit reached (${repairsUsed}/${state.maxRepairs} repairs used). Stop making further edits and report the exact failure summary and evidence artifact. A passing check lifts the limit.]`;
   } else if (noProgress) {
     guidanceMessage = `[Verification no-progress warning: failure summary repeated after edit ("${classified.failureSummary}"). Re-examine root cause or stop and report remaining uncertainty (${remainingRepairs} repair(s) left).]`;
   } else if (classified.outcome === 'exit_zero_unverified') {

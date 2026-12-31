@@ -14,6 +14,7 @@ import {
 	MessageType,
 	StreamConnectionState
 } from '#lib/enums/index.ts';
+import type { AgentClarificationAnswerEntry } from '#lib/services/agent-service.client.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 import type { ChatProcessingStore } from '#lib/stores/chat/processing.svelte.ts';
@@ -27,8 +28,16 @@ import type {
 	DatabaseConversation,
 	DatabaseMessage,
 	DatabaseMessageExtra,
-	ErrorDialogState
+	ErrorDialogState,
+	OpenAIToolDefinition
 } from '#lib/types/index.ts';
+import {
+	answerResult,
+	callsWithoutResult,
+	type OpenQuestion,
+	openQuestionOf,
+	resultsForOpenCalls
+} from '#lib/utils/ask-user.ts';
 import {
 	classifyContinueIntent,
 	filterByLeafNodeId,
@@ -54,6 +63,7 @@ export interface ChatFlowsHost {
 	createAssistantMessage(parentId?: string): Promise<DatabaseMessage>;
 	getOrCreateAbortController(convId: string): AbortController;
 	isChatLoadingInternal(convId: string): boolean;
+	plainTools(modelId?: string | null): OpenAIToolDefinition[];
 	loadApiOptions(
 		modelId?: string | null,
 		conversation?: DatabaseConversation | null
@@ -79,6 +89,91 @@ export interface ChatFlowsHost {
 }
 
 export class ChatMessageFlows {
+	/**
+	 * Answers the question the active branch ends with, and lets the model go on from there. The
+	 * question is read again from the branch, which another device may have answered by now.
+	 */
+	async answerQuestion(
+		question: OpenQuestion,
+		answers: AgentClarificationAnswerEntry[]
+	): Promise<void> {
+		const convId = conversationsStore.activeConversation?.id;
+
+		if (!convId || this.host.isChatLoadingInternal(convId)) return;
+
+		// taken first, so a message sent meanwhile waits for this reply instead of racing it
+		this.host.setChatLoading(convId, true);
+
+		let isClosed = false;
+
+		try {
+			isClosed = await this.closeQuestion(
+				answerResult(question.questions, answers),
+				question.toolCallId
+			);
+		} catch (error) {
+			console.error('Failed to save the answer:', error);
+			this.host.showErrorDialog({
+				message: error instanceof Error ? error.message : String(error),
+				type: ErrorDialogType.SERVER
+			});
+		}
+
+		if (!isClosed || conversationsStore.activeConversation?.id !== convId) {
+			this.host.setChatLoading(convId, false);
+
+			return;
+		}
+
+		await this.continueAsNextAgenticTurn(conversationsStore.activeMessages.length - 1);
+	}
+
+	/**
+	 * Gives the question the active branch ends with its result, and every other call of that reply
+	 * one too, as a call without a result cannot be sent. False when no such question is open.
+	 */
+	async closeQuestion(result: string, onlyCallId?: string): Promise<boolean> {
+		const messages = conversationsStore.activeMessages;
+		const open = openQuestionOf(messages);
+
+		if (!open || (onlyCallId && open.toolCallId !== onlyCallId)) return false;
+
+		const at = conversationsStore.findMessageIndex(open.messageId);
+		const { convId } = messages[at];
+		const calls = callsWithoutResult(messages[at], messages.slice(at + 1));
+
+		let parentId = messages[messages.length - 1].id;
+
+		for (const { content, toolCallId } of resultsForOpenCalls(calls, open.toolCallId, result)) {
+			const message = await DatabaseService.createMessageBranch(
+				{
+					children: [],
+					content,
+					convId,
+					role: MessageRole.TOOL,
+					timestamp: Date.now(),
+					toolCallId,
+					toolCalls: '',
+					type: MessageType.TEXT
+				},
+				parentId
+			);
+
+			// the user may have opened another conversation while this one was being written
+			if (conversationsStore.activeConversation?.id === convId) {
+				conversationsStore.addMessageToActive(message);
+			}
+
+			parentId = message.id;
+		}
+
+		if (conversationsStore.activeConversation?.id === convId) {
+			await conversationsStore.updateCurrentNode(parentId);
+		}
+
+		return true;
+	}
+
 	constructor(private host: ChatFlowsHost) {}
 
 	async continueAssistantMessage(messageId: string): Promise<void> {
@@ -160,7 +255,8 @@ export class ChatMessageFlows {
 					onComplete: async (
 						finalContent?: string,
 						reasoningContent?: string,
-						timings?: ChatMessageTimings
+						timings?: ChatMessageTimings,
+						toolCalls?: string
 					) => {
 						const finalAppendedContent = hasReceivedContent ? appendedContent : finalContent || '';
 						const finalAppendedReasoning = hasReceivedContent
@@ -173,14 +269,16 @@ export class ChatMessageFlows {
 							content: fullContent,
 							reasoningContent: fullReasoning,
 							timestamp: Date.now(),
-							timings
+							timings,
+							toolCalls: toolCalls || ''
 						});
 
 						conversationsStore.updateMessageAtIndex(conversationsStore.findMessageIndex(msg.id), {
 							content: fullContent,
 							reasoningContent: fullReasoning,
 							timestamp: Date.now(),
-							timings
+							timings,
+							toolCalls: toolCalls || ''
 						});
 
 						conversationsStore.updateConversationTimestamp(msg.convId);
@@ -256,7 +354,8 @@ export class ChatMessageFlows {
 					},
 					onTimings: (timings?: ChatMessageTimings, promptProgress?: ChatMessagePromptProgress) => {
 						this.host.processing.applyStreamTimings(timings, promptProgress, msg.convId);
-					}
+					},
+					tools: this.host.plainTools(effectiveModel)
 				},
 
 				msg.convId,

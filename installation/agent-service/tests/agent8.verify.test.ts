@@ -13,6 +13,7 @@ import {
   classifyVerificationOutcome,
   createInitialVerificationState,
   isRepairBudgetExhausted,
+  isRepositoryCommand,
   recordFileMutation,
   recordVerificationCheck,
 } from '../src/verify.ts';
@@ -304,6 +305,54 @@ test('Verify unit: stale evidence invalidation, duplicate detection, and 2-repai
   assert.equal(replayPass.state.repairsUsed, 0);
   assert.equal(replayPass.state.status, 'passed');
   assert.equal(isRepairBudgetExhausted(replayPass.state), false);
+});
+
+test('Verify unit: a repaired failure does not count against the rest of a long job', () => {
+  let st = createInitialVerificationState(true, 2);
+  const check = (command: string, ok: boolean) => {
+    const { state } = recordVerificationCheck(st, {
+      toolName: 'exec_shell_command', commandOrInput: command, rawArgs: JSON.stringify({ command }),
+      content: ok ? 'Exit code: 0\n\nSTDOUT:\n8 passed' : 'Exit code: 1\n\nSTDERR:\nAssertionError: wrong value',
+      isError: !ok, cwd: 'C:\\ws', fileHashes: {}, evidenceArtifactId: null, summary: command,
+    });
+    st = state;
+  };
+  const edit = () => (st = recordFileMutation(st, 'a.py', 'x'));
+
+  check('cargo test', false);
+  edit(); check('cargo test', false);
+  edit(); check('cargo test', true);
+  assert.equal(st.repairsUsed, 2);
+  // the tests pass; now a text for the pull request is written, and then another file
+  edit();
+  assert.equal(isRepairBudgetExhausted(st), false);
+  edit();
+  assert.equal(isRepairBudgetExhausted(st), false);
+  // a new failure has repairs of its own
+  check('cargo test', false);
+  assert.equal(st.repairsUsed, 0);
+  assert.equal(isRepairBudgetExhausted(st), false);
+
+  // another check that passes in between does not start the count again
+  edit(); check('cargo check', true); check('cargo test', false);
+  assert.equal(st.repairsUsed, 1);
+  edit(); check('cargo check', true); check('cargo test', false);
+  assert.equal(st.repairsUsed, 2);
+  edit();
+  assert.equal(isRepairBudgetExhausted(st), true);
+});
+
+test('Verify unit: the repair limit is about edits, not about recording and publishing the work', () => {
+  const is = (command: string) => isRepositoryCommand(JSON.stringify({ command }));
+  for (const command of [
+    'gh pr create --repo a/b --base main --title "Add the fork\'s installer > now & here" --body-file pr-body.md 2>&1',
+    'gh api repos/a/b/pulls -X POST --input payload.json --jq ".html_url + \\" #\\""'.replaceAll('\\"', "'"),
+    'git remote -v', 'git status --short & echo done & where gh', 'git add -A && git commit -m "x" && git push -u origin b',
+  ]) assert.equal(is(command), true, command);
+  for (const command of [
+    'git checkout -- a.py', 'git restore a.py', 'git apply fix.patch', 'git reset --hard', 'git diff --output=a.py', 'git show HEAD:a.py > a.py',
+    'echo x > a.py', 'git status & del a.py', 'gh pr checkout 4', 'gh release download', 'sed -i s/a/b/ a.py', 'powershell -c "Set-Content a.py x"', 'git push "', '', 'git status\ndel a.py',
+  ]) assert.equal(is(command), false, command);
 });
 
 test('Verify integration: repair limit hard-blocks further file writes before disk edit, including after restart', async () => {

@@ -627,5 +627,9 @@ export { default as ChatFormSystemMessageChip } from './ChatForm/ChatFormSystemM
 /** Approvals for the rest of the run, next to Approve and Deny, when the service offers them. */
 export { default as ChatAgentDiagnostics } from './ChatAgentDiagnostics.svelte';
 export { default as ChatAgentGrantButtons } from './ChatAgentGrantButtons.svelte';
+/** Up to three things the user might say next, above the text box. */
+export { default as ChatQuestionCard } from './ChatQuestionCard.svelte';
+export { default as ChatFollowUps } from './ChatFollowUps.svelte';
+
 export { default as ChatAgentPanel } from './ChatAgentPanel.svelte';
 export { default as ChatWorkspacePanel } from './ChatWorkspacePanel.svelte';

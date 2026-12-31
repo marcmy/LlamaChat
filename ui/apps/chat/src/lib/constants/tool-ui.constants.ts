@@ -9,6 +9,7 @@
 
 import Braces from '@lucide/svelte/icons/braces';
 import CircleDashed from '@lucide/svelte/icons/circle-dashed';
+import CircleQuestionMark from '@lucide/svelte/icons/circle-question-mark';
 import Clock from '@lucide/svelte/icons/clock';
 import Eye from '@lucide/svelte/icons/eye';
 import FilePen from '@lucide/svelte/icons/file-pen';
@@ -23,6 +24,11 @@ import { BuiltInTool, ToolSource } from '#lib/enums/index.ts';
 import type { ToolUiEntry } from '#lib/types/index.ts';
 
 export const TOOL_UI: Readonly<Record<BuiltInTool, ToolUiEntry>> = {
+	[BuiltInTool.BROWSER_ASK_USER]: {
+		icon: CircleQuestionMark,
+		label: 'Ask you a question',
+		source: ToolSource.BROWSER
+	},
 	[BuiltInTool.BROWSER_GET_DATETIME]: {
 		icon: Clock,
 		label: 'Current time',

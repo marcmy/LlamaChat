@@ -9,6 +9,8 @@ import type { ContextBreakdown, ContextBreakdownItem, ContextControls, RunRecord
 
 const CHARS_PER_TOKEN = 3;
 const IMAGE_ESTIMATE_TOKENS = 1024;
+/** Loading a large model from a cold disk takes a minute or two. */
+const COUNT_WITH_LOAD_TIMEOUT_MS = 180_000;
 const MAX_OBJECTIVE_CHARS = 2000;
 const MAX_CORRECTIONS_CHARS = 6000;
 const MAX_SINGLE_CORRECTION_CHARS = 800;
@@ -223,6 +225,43 @@ export function estimateMessageTokens(messages: Message[]): number {
     }
   }
   return total;
+}
+
+/** The server's count of its last request. */
+export interface ReportedTokens {
+  prompt_n?: number;
+  cache_n?: number;
+  predicted_n?: number;
+}
+
+/**
+ * How full the context is: the server's own count, and an estimate only of what was added after the answer it
+ * counted. The estimate is cautious (code and English take about 4 characters a token, it reckons with 3), so
+ * for the whole history it reached a limit of 80% when the context was 60% full. `scale` turns further
+ * estimates for these messages, such as what an edit saves, into the server's tokens.
+ *
+ * `isCounted` is false when the number may be far too high: nothing was counted since the run was taken up, or
+ * the user said something since. The chat template then leaves out the thoughts before that, which can be most
+ * of the context, and neither the last count nor the estimate knows it.
+ */
+export function measureContext(
+  messages: Message[],
+  reported: ReportedTokens | null
+): { isCounted: boolean; scale: number; tokens: number } {
+  const counted = (reported?.prompt_n ?? 0) + (reported?.cache_n ?? 0) + (reported?.predicted_n ?? 0);
+  const estimated = estimateMessageTokens(messages);
+  const answer = messages.findLastIndex((msg) => msg.role === 'assistant');
+
+  if (counted <= 0 || answer < 0) return { isCounted: false, scale: 1, tokens: estimated };
+
+  const since = messages.slice(answer + 1);
+  const added = estimateMessageTokens(since);
+
+  return {
+    isCounted: !since.some((msg) => msg.role === 'user'),
+    scale: Math.min(1, counted / Math.max(1, estimated - added)),
+    tokens: counted + added,
+  };
 }
 
 export function stripObsoleteMedia(
@@ -502,6 +541,8 @@ export async function countPromptTokensWithFallback(params: {
   messages: Message[];
   /** Tool definitions sent along: the chat template writes them into the prompt. */
   tools?: ToolDefinition[];
+  /** Loads the model if need be and waits for it, as the request that follows would. */
+  load?: boolean;
   signal?: AbortSignal;
 }): Promise<{ tokens: number; source: 'tokenizer' | 'estimate'; imageTokens: number }> {
   let imageCount = 0;
@@ -521,13 +562,15 @@ export async function countPromptTokensWithFallback(params: {
   });
   const imageTokens = imageCount * IMAGE_ESTIMATE_TOKENS;
 
+  const query = params.load ? '' : '?autoload=false';
+
   try {
-    const signals: AbortSignal[] = [AbortSignal.timeout(2500)];
+    const signals: AbortSignal[] = [AbortSignal.timeout(params.load ? COUNT_WITH_LOAD_TIMEOUT_MS : 2500)];
     if (params.signal) signals.push(params.signal);
     const combinedSignal =
       typeof AbortSignal.any === 'function' ? AbortSignal.any(signals) : signals[0];
 
-    const tplResp = await fetch(`${params.llamaUrl}/apply-template?autoload=false`, {
+    const tplResp = await fetch(`${params.llamaUrl}/apply-template${query}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -542,7 +585,7 @@ export async function countPromptTokensWithFallback(params: {
     const prompt = typeof tplJson.prompt === 'string' ? tplJson.prompt : '';
     if (!prompt) throw new Error('empty rendered prompt');
 
-    const tokResp = await fetch(`${params.llamaUrl}/tokenize?autoload=false`, {
+    const tokResp = await fetch(`${params.llamaUrl}/tokenize${query}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

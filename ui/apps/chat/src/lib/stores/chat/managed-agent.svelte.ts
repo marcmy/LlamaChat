@@ -1,4 +1,11 @@
-import { MessageRole, MessageType, ReasoningOutcome, ServerToolType, ToolSource } from '#lib/enums/index.ts';
+import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+import {
+	MessageRole,
+	MessageType,
+	ReasoningOutcome,
+	ServerToolType,
+	ToolSource
+} from '#lib/enums/index.ts';
 import {
 	AGENT_SERVICE_URL_STORAGE_KEY,
 	type AgentArtifactQueryMode,
@@ -23,6 +30,7 @@ import {
 } from '#lib/services/agent-service.client.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
+import { followUpsStore } from '#lib/stores/chat/follow-ups.svelte.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
@@ -47,11 +55,13 @@ import {
 	managedReplyState,
 	mergeReplySteps,
 	pauseNote,
+	pauseUpdates,
 	replyStep,
 	replySteps,
 	runContextUsage,
 	stepsAfterReading
 } from '#lib/utils/managed-reply.ts';
+import { normalizeFsPath } from '#lib/utils/tool-permission-policy.ts';
 import { browser } from '$app/env';
 import { SvelteMap } from 'svelte/reactivity';
 
@@ -752,6 +762,7 @@ class ManagedAgentStore {
 					agentStepKey: `${existing.runId}:pause`,
 					content: detail ? pauseNote(detail) : MANAGED_NOTES.pausing
 				});
+				await this.reloadAndSync(convId, existing.runId);
 
 				return;
 			}
@@ -761,8 +772,9 @@ class ManagedAgentStore {
 				await this.patchMessage(convId, assistantMessage.id, {
 					agentRunId: existing.runId,
 					agentStepKey: `${existing.runId}:resume`,
-					content: MANAGED_NOTES.carriedOn
+					agentStepsFrom: this.stepsOf.get(existing.branchMessageId)?.length ?? 0
 				});
+				await this.reloadAndSync(convId, existing.runId);
 
 				return;
 			}
@@ -780,7 +792,18 @@ class ManagedAgentStore {
 			}
 		}
 
-		if (existing?.detail && sameBranch && isLiveStatus(existing.detail.run.status)) {
+		// a new run would know only the texts of this chat, not what the paused one has read and done
+		const chosenFolder =
+			conversationsStore.activeConversation?.id === convId
+				? conversationsStore.activeConversation.cwd?.trim()
+				: undefined;
+		const isHeld =
+			existing?.detail?.run.mode === desiredRunMode &&
+			(!chosenFolder ||
+				normalizeFsPath(chosenFolder) === normalizeFsPath(existing.detail.run.workspacePath)) &&
+			(existing.detail.run.status === 'paused' || existing.detail.run.status === 'interrupted');
+
+		if (existing?.detail && sameBranch && (isHeld || isLiveStatus(existing.detail.run.status))) {
 			if (existing.detail.run.mode !== desiredRunMode) {
 				const errMsg = `Cannot send ${desiredRunMode === 'plan' ? 'Plan' : 'Agent'} instructions into an active ${existing.detail.run.mode === 'plan' ? 'Plan' : 'Agent'} run on this branch. Pause or cancel the active run, or switch to another branch.`;
 
@@ -823,6 +846,9 @@ class ManagedAgentStore {
 				...(itemId ? { agentStepKey: `${existing.runId}:steer:${itemId}` } : {}),
 				content: MANAGED_NOTES.queued
 			});
+
+			if (isHeld) await this.resume(convId);
+
 			// it may have been read in the meantime
 			await this.reloadAndSync(convId, existing.runId);
 
@@ -861,6 +887,15 @@ class ManagedAgentStore {
 				effectiveModel,
 				resolvedWorkspace
 			);
+			const previous = await this.previousRun(convId, branchMessages, assistantMessage.id);
+			const continueFrom = previous && {
+				messages: await this.prepareHistoryForService(
+					previous.since,
+					effectiveModel,
+					resolvedWorkspace
+				),
+				runId: previous.runId
+			};
 			const inferenceParams = buildServiceInferenceParams(apiOptions);
 			const maxCtx = effectiveModel
 				? modelsStore.contextSizeOf(effectiveModel)
@@ -892,6 +927,7 @@ class ManagedAgentStore {
 				branchMessageId: assistantMessage.id,
 				clientRequestId: `conv_${convId}_${assistantMessage.id}`,
 				contextBudget: { ...contextBudget, desktopProfile: this.desktopProfile },
+				...(continueFrom ? { continueFrom } : {}),
 				conversationId: convId,
 				disabledToolCategories,
 				disabledTools,
@@ -1251,10 +1287,7 @@ class ManagedAgentStore {
 		const said = branchMessages.filter(
 			({ agentRunId, content }) => !agentRunId || (content.trim() && !isManagedNote(content))
 		);
-		const normalized = await ChatService.normalizeMessagesForApi(
-			said,
-			effectiveModel ?? undefined
-		);
+		const normalized = await ChatService.normalizeMessagesForApi(said, effectiveModel ?? undefined);
 		const prepared: unknown[] = [];
 
 		for (const msg of normalized) {
@@ -1291,6 +1324,27 @@ class ManagedAgentStore {
 		}
 
 		return prepared;
+	}
+	/** The last run of this branch, for the next one to go on from, and the messages since then. */
+	private async previousRun(
+		convId: string,
+		branchMessages: DatabaseMessage[],
+		newMessageId: string
+	): Promise<{ runId: string; since: DatabaseMessage[] } | null> {
+		const branch = branchMessages.filter(({ id }) => id !== newMessageId);
+		const at = branch.findLastIndex(({ agentRunId }) => agentRunId);
+		const runId = branch[at]?.agentRunId;
+
+		if (!runId) return null;
+
+		// after an edit in the middle of a run, it knows things that were never said on this branch
+		const ids = new Set(branch.map(({ id }) => id));
+		const all = await DatabaseService.getConversationMessages(convId);
+		const wentElsewhere = all.some(
+			({ agentRunId, id }) => agentRunId === runId && id !== newMessageId && !ids.has(id)
+		);
+
+		return wentElsewhere ? null : { runId, since: branch.slice(at + 1) };
 	}
 
 	private readPendingDeletes(): string[] {
@@ -1479,6 +1533,9 @@ class ManagedAgentStore {
 
 				this.patchConvState(convId, { lastSeq: event.seq });
 
+				// the end of a run seen as it happens, not one read again from the record
+				let finishedNow = false;
+
 				if (browser && Date.now() - Date.parse(event.createdAt) < NOTIFY_MAX_AGE_MS) {
 					const desktopEnabled = localStorage.getItem(DESKTOP_NOTIFY_KEY) === '1';
 					const chimeEnabled = localStorage.getItem(CHIME_NOTIFY_KEY) === '1';
@@ -1492,6 +1549,7 @@ class ManagedAgentStore {
 							opts
 						);
 					} else if (event.type === 'run.completed') {
+						finishedNow = true;
 						notifyAgentAttention('completed', opts);
 					} else if (event.type === 'run.failed') {
 						notifyAgentAttention('failed', opts);
@@ -1555,7 +1613,10 @@ class ManagedAgentStore {
 					event.type === 'steering.consumed' ||
 					event.type === 'tool_catalog.updated'
 				) {
-					void this.reloadAndSync(convId, runId);
+					const synced = this.reloadAndSync(convId, runId);
+
+					// the suggestions follow the reply's last message, which is known once it is stored
+					if (finishedNow) void synced.then(() => this.suggestFollowUps(convId, runId));
 				}
 
 				if (
@@ -1614,12 +1675,28 @@ class ManagedAgentStore {
 		});
 	}
 
+	/** Asks the service what the user might say next to the run that ended, if it is the one shown. */
+	private async suggestFollowUps(convId: string, runId: string): Promise<void> {
+		const isShown = () =>
+			conversationsStore.activeConversation?.id === convId &&
+			this.statesByConv.get(convId)?.runId === runId;
+
+		if (settingsStore.config[SETTINGS_KEYS.FOLLOW_UPS] === false || !isShown()) return;
+
+		const last = conversationsStore.activeMessages.at(-1);
+
+		if (last?.role !== MessageRole.ASSISTANT || last.agentRunId !== runId) return;
+
+		await followUpsStore.suggest(convId, last.id, (signal) =>
+			this.client.getFollowUps(runId, signal)
+		);
+	}
+
 	private async syncAssistantMessageFromDetail(
 		convId: string,
 		detail: AgentRunDetail
 	): Promise<void> {
-		const firstMsgId =
-			detail.run.branchMessageId || this.statesByConv.get(convId)?.branchMessageId;
+		const firstMsgId = detail.run.branchMessageId || this.statesByConv.get(convId)?.branchMessageId;
 
 		if (!firstMsgId) return;
 
@@ -1728,7 +1805,8 @@ class ManagedAgentStore {
 
 	/**
 	 * The replies a run's steps are shown in. A message sent to a run at work has a note below it; once the
-	 * model has read the message, the steps from there on take the place of the note.
+	 * model has read the message, the steps from there on take the place of the note. The same goes for the
+	 * note below a typed pause once the run goes on, whether by a button, an approval or a restart.
 	 */
 	private async updateParts(
 		convId: string,
@@ -1741,15 +1819,25 @@ class ManagedAgentStore {
 		const messages = await this.linkedMessages(convId, runId);
 		const free = [...(detail.steering ?? [])];
 		const read: { id: string; item: AgentSteeringItem }[] = [];
+		const patchLinked = async (id: string, updates: Partial<DatabaseMessage>) => {
+			const known = messages.find((m) => m.id === id);
+
+			await this.patchMessage(convId, id, updates);
+
+			// the list of a chat that is not open is a copy
+			if (known) Object.assign(known, updates);
+		};
 
 		for (const { agentStepKey, agentStepsFrom, content, id, parent } of messages) {
 			if (id === firstMsgId || !(agentStepsFrom !== undefined || isManagedNote(content))) continue;
 
-			if (agentStepKey === `${runId}:pause`) {
-				const note = pauseNote(detail);
+			if (agentStepKey?.startsWith(`${runId}:pause`)) {
+				if (agentStepsFrom === undefined) {
+					const isLast = messages.findLast((m) => m.agentRunId === runId)?.id === id;
+					const updates = pauseUpdates(detail, { agentStepKey, content }, total, isLast);
 
-				if (content === MANAGED_NOTES.pausing && note !== content)
-					await this.patchMessage(convId, id, { content: note });
+					if (updates) await patchLinked(id, updates);
+				}
 
 				continue;
 			}
@@ -1783,17 +1871,11 @@ class ManagedAgentStore {
 			);
 
 			for (const [i, { id, item }] of read.entries()) {
-				const updates = {
+				await patchLinked(id, {
 					agentStepKey: `${runId}:steer:${item.id}`,
 					agentStepsFrom: starts[i],
 					content: ''
-				};
-				const known = messages.find((m) => m.id === id);
-
-				await this.patchMessage(convId, id, updates);
-
-				// the list of a chat that is not open is a copy
-				if (known) Object.assign(known, updates);
+				});
 			}
 		}
 

@@ -96,6 +96,10 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 				title: 'Writing'
 			},
 			{
+				keys: [SETTINGS_KEYS.CHAT_QUESTIONS, SETTINGS_KEYS.FOLLOW_UPS],
+				title: 'Questions and suggestions'
+			},
+			{
 				keys: [SETTINGS_KEYS.PDF_AS_IMAGE, SETTINGS_KEYS.PDF_DPI],
 				title: 'Attachments'
 			},

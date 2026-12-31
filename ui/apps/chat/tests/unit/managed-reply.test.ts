@@ -11,6 +11,7 @@ import {
 	managedReplyState,
 	mergeReplySteps,
 	pauseNote,
+	pauseUpdates,
 	replyStep,
 	replySteps,
 	runContextUsage,
@@ -323,6 +324,33 @@ describe('a message sent to a run at work', () => {
 		expect(note('completed', false)).toBe(MANAGED_NOTES.endedFirst);
 		expect(note('running', false)).toBe(MANAGED_NOTES.carriedOn);
 		expect(isManagedNote(MANAGED_NOTES.pausing)).toBe(true);
+	});
+
+	it('makes way for the steps after a pause, however the run goes on', () => {
+		const at = (status: string, content: string, key: string, total: number, isLast = true) =>
+			pauseUpdates(
+				{ pausing: status === 'pausing', run: { id: RUN, status: status === 'pausing' ? 'running' : status } } as never,
+				{ agentStepKey: `${RUN}:${key}`, content },
+				total,
+				isLast
+			);
+		const { carriedOn, endedAtPause, endedFirst, paused, pausing } = MANAGED_NOTES;
+
+		expect(at('pausing', pausing, 'pause', 3)).toBeNull();
+		expect(at('paused', pausing, 'pause', 4)).toEqual({ agentStepKey: `${RUN}:pause:4`, content: paused });
+		expect(at('paused', paused, 'pause:4', 4)).toBeNull();
+		// a button, an approval or a restart: only the run itself tells
+		expect(at('running', paused, 'pause:4', 4)).toEqual({ agentStepsFrom: 4, content: '' });
+		expect(at('waiting_approval', paused, 'pause:4', 6)).toEqual({ agentStepsFrom: 4, content: '' });
+		expect(at('completed', paused, 'pause:4', 6)).toEqual({ agentStepsFrom: 4, content: '' });
+		// of an older version, which did not keep the number, or taken back before it paused
+		expect(at('running', paused, 'pause', 9)).toEqual({ agentStepsFrom: 9, content: '' });
+		expect(at('running', pausing, 'pause', 5)).toEqual({ agentStepsFrom: 5, content: '' });
+		// another message was sent since: the steps stand below that one
+		expect(at('running', paused, 'pause:4', 4, false)).toEqual({ content: carriedOn });
+		expect(at('cancelled', paused, 'pause:4', 4)).toEqual({ content: endedAtPause });
+		expect(at('completed', pausing, 'pause', 4)).toEqual({ content: endedFirst });
+		expect(at('running', carriedOn, 'pause', 4)).toBeNull();
 	});
 
 	it('has a note below it, the one of older versions included', () => {

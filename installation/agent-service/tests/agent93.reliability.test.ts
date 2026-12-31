@@ -11,7 +11,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { buildRunExport } from '../src/run-export.ts';
-import { isEarlyPruneWorthwhile, pruneStaleToolOutputs, stripObsoleteMedia } from '../src/compaction.ts';
+import { estimateMessageTokens, isEarlyPruneWorthwhile, measureContext, pruneStaleToolOutputs, stripObsoleteMedia } from '../src/compaction.ts';
 import { createLogger } from '../src/config.ts';
 import { AgentDatabase } from '../src/db.ts';
 import { PerformanceStats, RunActivity, type RunActivitySnapshot } from '../src/run-activity.ts';
@@ -230,6 +230,27 @@ test('a connection lost while summarising keeps the whole history', async () => 
   const updates = r.events.filter((e) => e.type === 'inference.retry').length;
   assert.ok(updates >= 1);
   assert.equal(r.final.status, 'completed');
+});
+
+test('the context is as full as the server counted, not as the cautious estimate says', async () => {
+  const compacted = async (maxContextTokens: number) => {
+    const r = await drive(Array.from({ length: 9 }, (_, i): Call => ({ name: TYPE.name, args: { text: `word${i} `.repeat(200), expected_hwnd: i + 1 } })), () => ({ plain_text_response: '{"ok":true}' }), undefined, undefined, LISTING, { maxContextTokens, autoCompactPercent: 80 });
+    assert.equal(r.final.status, 'completed');
+    return r.events.filter((e) => /^run\.(compact|context_pruned)/.test(e.type)).length;
+  };
+  // the server counts 1010 tokens each time, the estimate comes to more than 3200
+  assert.equal(await compacted(4000), 0);
+  assert.ok((await compacted(1200)) > 0);
+});
+
+test('only what came after the counted answer is estimated', () => {
+  const answer = { role: 'assistant', content: 'x'.repeat(4000) } as const;
+  const added = { role: 'tool', tool_call_id: 'c', content: 'y'.repeat(300) } as const;
+  const estimate = estimateMessageTokens([answer, added]);
+  assert.deepEqual(measureContext([answer, added], null), { isCounted: false, scale: 1, tokens: estimate });
+  const { scale, tokens } = measureContext([answer, added], { cache_n: 900, prompt_n: 90, predicted_n: 10 });
+  assert.equal(tokens, 1000 + estimateMessageTokens([added]));
+  assert.ok(scale > 0.7 && scale < 0.8);
 });
 
 test('a cut-off answer is dropped and its predecessor not counted again', async () => {

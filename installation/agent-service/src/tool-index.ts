@@ -46,7 +46,7 @@ const TOOL_METADATA_HINTS: Record<
   write_file: { category: 'files', permission: 'write', aliases: ['create', 'save', 'write'], example: '{"path":"a.ts","content":"..."}', groupRank: 11 },
   exec_shell_command: { category: 'shell', permission: 'shell', aliases: ['run', 'shell', 'command', 'test', 'python', 'node', 'script', 'build', 'compile', 'compute'], example: '{"command":"node --test"}', groupRank: 12 },
   update_plan: { category: 'meta', permission: 'read', aliases: ['plan', 'steps', 'checklist'], example: '{"steps":[{"title":"Step 1","status":"active"}]}', groupRank: 1 },
-  ask_user_question: { category: 'meta', permission: 'read', aliases: ['clarify', 'ask', 'question'], example: '{"questions":[{"question":"Which option?"}]}', groupRank: 1 },
+  ask_user_question: { category: 'meta', permission: 'read', aliases: ['clarify', 'ask', 'question'], example: '{"questions":[{"question":"Which database?","options":[{"label":"SQLite","description":"One file, no server","recommended":true},{"label":"Postgres","description":"For many users at once"}]}]}', groupRank: 1 },
   artifact_list: { category: 'artifacts', permission: 'read', aliases: ['artifact', 'outputs'], example: '{"scope":"run"}', groupRank: 13 },
   artifact_inspect: { category: 'artifacts', permission: 'read', aliases: ['artifact', 'inspect', 'search'], example: '{"artifact_id":"art_...","mode":"search","query":"foo"}', groupRank: 13 },
   tool_catalog: { category: 'meta', permission: 'read', aliases: ['discover', 'catalog', 'tools', 'enable'], example: '{"action":"search","query":"docs"}', groupRank: 2 },

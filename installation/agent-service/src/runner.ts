@@ -16,7 +16,9 @@ import { redactSensitiveText, redactUnknownPayload } from './artifacts.ts';
 import {
   applyContextControlsForInference,
   buildContextBreakdown,
+  countPromptTokensWithFallback,
   estimateMessageTokens,
+  measureContext,
   hardTrimForOverflow,
   imagePartCount,
   isEarlyPruneWorthwhile,
@@ -27,7 +29,9 @@ import {
 import { isOnDemandTool } from '../../../ui/apps/chat/src/lib/utils/on-demand-tools.ts';
 import type { RedactedLogger } from './config.ts';
 import { AgentDatabase, extractAttachmentIds, StaleRevisionError, StorageQuotaExceededError } from './db.ts';
-import { beginThoughts, needsThoughtBegun } from './begin-thought.ts';
+import { beginThoughts, needsThoughtBegun, withoutMadeUpThought } from './begin-thought.ts';
+import { FOLLOW_UPS_ASKED_BY, FOLLOW_UPS_PARAMS, FollowUps } from './follow-ups.ts';
+import { canCarryOver, carryOver } from './carry-over.ts';
 import { settleHistory } from './resume-history.ts';
 import { recoverIncompleteRevertJournals, revertTurnSnapshots } from './diff-snapshots.ts';
 import {
@@ -105,6 +109,7 @@ import {
   shellInputProblem,
   StaleFileError,
   TOOL_CATALOG_DEFINITION,
+  clarificationResult,
   validateClarificationAnswer,
   validateClarificationQuestions,
   validatePlanUpdate,
@@ -115,6 +120,7 @@ import {
   createInitialVerificationState,
   DEFAULT_MAX_REPAIRS,
   isRepairBudgetExhausted,
+  isRepositoryCommand,
   isVerificationToolCall,
   recordFileMutation,
   recordVerificationCheck,
@@ -267,6 +273,7 @@ export class RunManager {
   /** Beginnings of shell commands allowed until the run ends. In memory only, like the desktop approvals. */
   private readonly shellGrantsByRun = new Map<string, Set<string>>();
   /** What each recent run last sent the model, for the context breakdown. Kept after the run ends. */
+  private readonly followUps = new FollowUps();
   private readonly sentToolsByRun = new Map<string, Array<{ def: ToolDefinition; provider: string }>>();
   private mcpStatus: McpDiscoveryStatus = {
     status: 'uninitialized',
@@ -334,6 +341,87 @@ export class RunManager {
       });
     }
     return res;
+  }
+
+  /** Puts the stored pictures of a run's messages in place for a request, and keeps the last ones for the next. */
+  private imageLoader(workspaceId: string | null): (msgs: Message[]) => Message[] {
+    const imageUrls = new Map<string, string>();
+    let imageUrlBytes = 0;
+    const rememberImage = (id: string, url: string) => {
+      imageUrls.set(id, url);
+      imageUrlBytes += url.length;
+      for (const [oldId, oldUrl] of imageUrls) {
+        if (imageUrlBytes <= MAX_IMAGE_CACHE_BYTES) break;
+        imageUrls.delete(oldId);
+        imageUrlBytes -= oldUrl.length;
+      }
+    };
+    return (msgs) =>
+      msgs.map(withoutMadeUpThought).map((msg) => {
+        if (!Array.isArray(msg.content)) return msg;
+        const nextParts = msg.content.map((part) => {
+          const rec = part as unknown as { type?: string; attachmentId?: string };
+          if (rec.type !== 'agent_attachment' || !rec.attachmentId) return part;
+          // only what passed the workspace check below for this very run gets in here
+          const known = imageUrls.get(rec.attachmentId);
+          if (known) return { type: 'image_url' as const, image_url: { url: known } };
+          const loaded = this.db.readAttachmentBuffer(rec.attachmentId);
+          // SEC-030: enforce same-workspace attachment isolation
+          if (!loaded || (workspaceId && loaded.attachment.workspaceId !== workspaceId)) {
+            return { type: 'text' as const, text: `[Missing attachment ${rec.attachmentId}]` };
+          }
+          const url = `data:${loaded.attachment.mimeType};base64,${loaded.buffer.toString('base64')}`;
+          rememberImage(rec.attachmentId, url);
+          return { type: 'image_url' as const, image_url: { url } };
+        });
+        return { ...msg, content: nextParts } as Message;
+      });
+  }
+
+  /**
+   * What the model thinks the user might say next to a finished run, as it wrote it. Empty while the model is needed
+   * for a run, or when the tools the run was given are no longer known: the server would have to read it all again.
+   */
+  async getFollowUps(runId: string, signal: AbortSignal): Promise<string | null> {
+    const run = this.db.getRun(runId);
+    if (!run) return null;
+    const sent = this.sentToolsByRun.get(runId);
+    if (run.status !== RUN_STATUS.COMPLETED || !sent) return '';
+    const key = `${runId}:${run.messages.length}`;
+    const { activeCount, queuedCount } = this.queue.stats();
+    if (activeCount + queuedCount > 0 && !this.followUps.has(key)) return '';
+
+    return await this.followUps.get(key, signal, async (stop) => {
+      const release = await this.queue.acquire(runId, run.priority ?? 0, stop);
+      try {
+        const client = createOpenAIClient({
+          baseUrl: this.cfg.llamaUrl,
+          model: run.model ?? undefined,
+          params: { ...(run.inferenceParams ?? {}), ...FOLLOW_UPS_PARAMS },
+        });
+        const messages = this.imageLoader(run.workspaceId)(
+          applyContextControlsForInference(run.messages as unknown as Message[], run.contextControls)
+        );
+        const ask = async (question: Message) => {
+          let text = '';
+          for await (const ev of client.stream({
+            messages: [...messages, question],
+            signal: stop,
+            tools: sent.map((tool) => tool.def),
+          })) {
+            if (ev.type === 'text') text += ev.delta;
+          }
+          return text;
+        };
+        const [first, second] = FOLLOW_UPS_ASKED_BY;
+        return await ask(first).catch((error) => {
+          if (stop.aborted) throw error;
+          return ask(second);
+        });
+      } finally {
+        release();
+      }
+    });
   }
 
   async getRunContextBreakdown(runId: string): Promise<ContextBreakdown | null> {
@@ -786,6 +874,8 @@ export class RunManager {
     conversationId?: string | null;
     branchMessageId?: string | null;
     historyMessages?: unknown[];
+    /** The run before this one in the same chat, and what was said since: this run goes on from its history. */
+    continueFrom?: { runId: string; messages: unknown[] } | null;
     mode?: RunMode;
     notifyOnWait?: boolean;
     model?: string | null;
@@ -830,7 +920,7 @@ export class RunManager {
     const agentDirectives = [
       'You are a careful local coding and research agent running inside a durable background service.',
       `Workspace root: ${resolvedRoot}`,
-      'Stay strictly inside the workspace. Inspect files before editing. Use update_plan for multi-step tasks and ask_user_question when requirements are ambiguous. When editing code, verify fixes by running relevant tests.',
+      'Stay strictly inside the workspace. Inspect files before editing. Use update_plan for multi-step tasks and ask_user_question, with 2 to 4 options to pick from, when requirements are ambiguous. When editing code, verify fixes by running relevant tests.',
     ];
     if (mode === 'plan') {
       agentDirectives.push(
@@ -888,9 +978,26 @@ export class RunManager {
       agentDirectives.push('', earlyGuidance);
     }
 
+    const { continueFrom, ...runInput } = input;
+    const before = continueFrom ? this.db.getRun(continueFrom.runId) : null;
+    const previous =
+      continueFrom && canCarryOver(before, input.conversationId) && !this.activeRuns.has(before.id) && !this.finishing.has(before.id)
+        ? before
+        : null;
+    const history =
+      continueFrom && previous
+        ? carryOver({
+            previous,
+            attempts: this.db.getToolAttempts(previous.id),
+            steering: this.db.listSteering(previous.id),
+            history: input.historyMessages ?? [],
+            since: continueFrom.messages,
+          })
+        : input.historyMessages;
+
     let initialMessages: Message[];
-    if (Array.isArray(input.historyMessages) && input.historyMessages.length > 0) {
-      const cloned = input.historyMessages.map((m) => m as Message);
+    if (Array.isArray(history) && history.length > 0) {
+      const cloned = history.map((m) => m as Message);
       const firstSysIdx = cloned.findIndex((m) => m.role === 'system');
       if (firstSysIdx >= 0 && typeof cloned[firstSysIdx].content === 'string') {
         const existingSys = String(cloned[firstSysIdx].content);
@@ -923,7 +1030,10 @@ export class RunManager {
     }
 
     const res = this.db.createRun({
-      ...input,
+      ...runInput,
+      parentRunId: input.parentRunId ?? previous?.id ?? null,
+      // the tools it had looked up; which of them may be offered is decided for this run
+      activeTools: previous?.activeTools,
       workspacePath: resolvedRoot,
       mode,
       verifyEnabled,
@@ -1452,7 +1562,10 @@ export class RunManager {
     const messages = [...run.messages];
 
     if (decision.kind === DECISION_KIND.CLARIFICATION) {
-      const payloadText = JSON.stringify(resolution.answer ?? { skipped: true });
+      const payloadText = clarificationResult(
+        (decision.payload as { questions?: ClarificationQuestion[] }).questions ?? [],
+        resolution.answer
+      );
       this.db.updateToolAttempt(attempt.id, {
         status: TOOL_ATTEMPT_STATUS.COMPLETED,
         resultSummary: 'User answered clarification question',
@@ -2109,37 +2222,34 @@ export class RunManager {
     });
 
     const self = this;
-    const imageUrls = new Map<string, string>();
-    let imageUrlBytes = 0;
-    const rememberImage = (id: string, url: string) => {
-      imageUrls.set(id, url);
-      imageUrlBytes += url.length;
-      for (const [oldId, oldUrl] of imageUrls) {
-        if (imageUrlBytes <= MAX_IMAGE_CACHE_BYTES) break;
-        imageUrls.delete(oldId);
-        imageUrlBytes -= oldUrl.length;
+    const hydrateMessages = this.imageLoader(initialRun.workspaceId);
+
+    /** The server's count of the request that `messages` would make; null when it cannot be had. */
+    const countNext = async (messages: Message[]): Promise<number | null> => {
+      const latest = self.db.getRun(runId);
+      control.activity.enter('queued');
+      self.followUps.stopAll();
+      try {
+        // in its turn like a request: it may load the model, which must not push out one at work
+        const release = await self.queue.acquire(runId, latest?.priority ?? 0, control.controller.signal);
+        try {
+          control.activity.enter('processing_prompt');
+          const { source, tokens } = await countPromptTokensWithFallback({
+            llamaUrl: self.cfg.llamaUrl,
+            load: true,
+            messages: applyContextControlsForInference(messages, latest?.contextControls),
+            model: latest?.model ?? initialRun.model,
+            signal: control.controller.signal,
+            tools: self.sentToolsByRun.get(runId)?.map((tool) => tool.def),
+          });
+          return source === 'tokenizer' ? tokens : null;
+        } finally {
+          release();
+        }
+      } catch {
+        return null;
       }
     };
-    const hydrateMessages = (msgs: Message[]): Message[] =>
-      msgs.map((msg) => {
-        if (!Array.isArray(msg.content)) return msg;
-        const nextParts = msg.content.map((part) => {
-          const rec = part as unknown as { type?: string; attachmentId?: string };
-          if (rec.type !== 'agent_attachment' || !rec.attachmentId) return part;
-          // only what passed the workspace check below for this very run gets in here
-          const known = imageUrls.get(rec.attachmentId);
-          if (known) return { type: 'image_url' as const, image_url: { url: known } };
-          const loaded = self.db.readAttachmentBuffer(rec.attachmentId);
-          // SEC-030: enforce same-workspace attachment isolation
-          if (!loaded || (initialRun.workspaceId && loaded.attachment.workspaceId !== initialRun.workspaceId)) {
-            return { type: 'text' as const, text: `[Missing attachment ${rec.attachmentId}]` };
-          }
-          const url = `data:${loaded.attachment.mimeType};base64,${loaded.buffer.toString('base64')}`;
-          rememberImage(rec.attachmentId, url);
-          return { type: 'image_url' as const, image_url: { url } };
-        });
-        return { ...msg, content: nextParts } as Message;
-      });
 
     let currentTurnIndex = 0;
     // from the events, as compaction may have left no step with reasoning in the history
@@ -2152,6 +2262,7 @@ export class RunManager {
         const { activity } = control;
         const queuedAt = performance.now();
         activity.enter('queued');
+        self.followUps.stopAll();
         const release = await self.queue.acquire(runId, priority, req.signal);
         try {
           const startedAt = performance.now();
@@ -2204,6 +2315,7 @@ export class RunManager {
       stream: async function* (req): AsyncGenerator<InferenceEvent> {
         const latest = self.db.getRun(runId);
         const priority = latest?.priority ?? 0;
+        self.followUps.stopAll();
         const release = await self.queue.acquire(runId, priority, req.signal);
         try {
           for await (const ev of compactionBaseClient.stream({
@@ -2402,7 +2514,7 @@ export class RunManager {
 
             // Service-side auto-compaction honoring configured context budget (default enabled=true, 80% of 131072)
             const runNow = this.db.getRun(runId);
-            const autoCompactEnabled = runNow?.contextBudget?.enabled !== false;
+            let autoCompactEnabled = runNow?.contextBudget?.enabled !== false;
             const maxCtx = runNow?.contextBudget?.maxContextTokens ?? 131072;
             const pct = runNow?.contextBudget?.autoCompactPercent ?? 80;
             const preserveSteps = runNow?.contextBudget?.preserveSteps ?? 2;
@@ -2414,18 +2526,25 @@ export class RunManager {
               effectiveReserveOut > 0 && effectiveReserveOut < maxCtx
                 ? Math.max(120, Math.min(rawBudget, maxCtx - effectiveReserveOut))
                 : Math.max(120, rawBudget);
-            const reportedTokens = lastReportedTimings
-              ? (lastReportedTimings.prompt_n ?? 0) +
-                (lastReportedTimings.cache_n ?? 0) +
-                (lastReportedTimings.predicted_n ?? 0)
-              : 0;
-            let estTokens = Math.max(reportedTokens, estimateMessageTokens(next));
+            const pruneTrigger = Math.max(120, Math.floor(thresholdTokens * 0.75));
+            const measured = measureContext(next, lastReportedTimings);
+            // an estimate is good enough to say that there is room, not to throw history away
+            if (autoCompactEnabled && !measured.isCounted && measured.tokens >= pruneTrigger) {
+              const counted = await countNext(next);
+              // stopped meanwhile: what was said is still stored below
+              if (control.controller.signal.aborted) autoCompactEnabled = false;
+              if (counted !== null) {
+                measured.scale = Math.min(1, counted / Math.max(1, estimateMessageTokens(next)));
+                measured.tokens = counted;
+              }
+            }
+            let estTokens = measured.tokens;
+            const unreduced = next;
 
             // Selective pruning of stale large tool outputs BEFORE expensive full summarization.
             // Before the context is full it is done only where it costs less to read again than it saves.
             const isFull = estTokens >= thresholdTokens;
             const selectiveEnabled = runNow?.contextBudget?.selectivePruning !== false;
-            const pruneTrigger = Math.max(120, Math.floor(thresholdTokens * 0.75));
             if (autoCompactEnabled && selectiveEnabled && estTokens >= pruneTrigger && runNow) {
               const pinnedArtifactIds = new Set(
                 self.db
@@ -2464,8 +2583,7 @@ export class RunManager {
                 next = pruned.messages;
                 changed = true;
                 lastReportedTimings = null;
-                // the server's count includes the tools' definitions, which the estimate cannot see
-                estTokens = Math.max(estimateMessageTokens(next), estTokens - pruned.savedTokens);
+                estTokens -= Math.floor(pruned.savedTokens * measured.scale);
                 this.emitEvent(runId, 'run.context_pruned', {
                   prunedCount: pruned.prunedCount,
                   beforeTokens: pruned.beforeTokens,
@@ -2489,7 +2607,7 @@ export class RunManager {
                 next = lighter;
                 changed = true;
                 lastReportedTimings = null;
-                estTokens = Math.max(before - saved, estTokens - saved);
+                estTokens -= Math.floor(saved * measured.scale);
                 this.emitEvent(runId, 'run.context_pruned', {
                   prunedCount: 0,
                   removedImages,
@@ -2501,7 +2619,12 @@ export class RunManager {
               }
             }
 
+            const hasReduced = unreduced !== next;
             const compactAt = removedImages > 0 ? thresholdTokens * REDUCTION_TARGET : thresholdTokens;
+            if (autoCompactEnabled && hasReduced && estTokens >= compactAt) {
+              estTokens = (await countNext(next)) ?? estTokens;
+              if (control.controller.signal.aborted) autoCompactEnabled = false;
+            }
             if (autoCompactEnabled && estTokens >= compactAt) {
               control.activity.enter('compacting');
               const comp = await runServiceCompaction({
@@ -2519,6 +2642,7 @@ export class RunManager {
                 lastReportedTimings = null;
                 this.emitEvent(runId, 'run.compacted', {
                   reason: 'budget_threshold',
+                  contextTokens: estTokens,
                   beforeTokens: comp.beforeTokens,
                   afterTokens: comp.afterTokens,
                   thresholdTokens,
@@ -3096,11 +3220,12 @@ export class RunManager {
       BUILTIN_FILE_WRITE_TOOLS.has(toolName) ||
       (toolName === 'exec_shell_command' &&
         !isVerificationToolCall(toolName, rawArgs) &&
+        !isRepositoryCommand(rawArgs) &&
         !isToolAllowedInPlanMode(toolName, rawArgs, run.workspacePath, buildEffectivePolicy(run.policyOverride)).allowed);
     if (run.verifyEnabled && isWriteOrMutating) {
       const freshState = this.db.getRun(runId)?.verificationState ?? null;
       if (isRepairBudgetExhausted(freshState)) {
-        const msg = `Verification repair limit reached (${freshState!.repairsUsed}/${freshState!.maxRepairs} repairs used after initial failure). Further file edits are blocked; stop editing and report the failure summary and evidence artifact.`;
+        const msg = `Verification repair limit reached (${freshState!.repairsUsed}/${freshState!.maxRepairs} repairs used, and the last check failed). Further file edits are blocked, and so are commands that may change files. This is a fixed rule, not a passing fault: do not repeat the call or look for another way to the same result. It ends when a check passes. If none can, stop editing and report the failure summary and evidence artifact.`;
         const att = this.db.insertToolAttempt({
           runId,
           stepSeq: run.lastSeq + 1,
@@ -3476,7 +3601,7 @@ export class RunManager {
       );
 
       const resolution = await this.awaitDecision(runId, decision.id, signal);
-      const answerJson = JSON.stringify(resolution.answer ?? { skipped: true });
+      const answerJson = clarificationResult(questions, resolution.answer);
       this.db.updateToolAttempt(att.id, {
         status: TOOL_ATTEMPT_STATUS.COMPLETED,
         resultSummary: 'User answered clarification question',
@@ -4207,6 +4332,7 @@ export class RunManager {
   }
 
   async shutdown(): Promise<void> {
+    this.followUps.stopAll();
     const controls = [...this.activeRuns.values()];
     for (const control of controls) {
       control.pauseRequested = true;

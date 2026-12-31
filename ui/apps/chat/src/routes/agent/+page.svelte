@@ -29,11 +29,10 @@
 		Volume2,
 		X
 	} from '@lucide/svelte';
-	import { ChatAgentDiagnostics } from '#lib/components/app/chat/index.ts';
+	import { ChatAgentDiagnostics, ChatQuestionCard } from '#lib/components/app/chat/index.ts';
 	import { DialogAgentRunExport } from '#lib/components/app/dialogs/index.ts';
 	import type {
 		AgentArtifactQueryMode,
-		AgentClarificationAnswerEntry,
 		AgentClarificationQuestion,
 		AgentDecision,
 		AgentDiffHunk,
@@ -63,7 +62,6 @@
 	let artifactPreview = $state<{ id: string; name: string; content: string } | null>(null);
 	let artifactMode = $state<AgentArtifactQueryMode>('range');
 	let artifactQueryText = $state('');
-	let questionDrafts = $state<Record<string, { selected: string[]; freeText: string }>>({});
 	let selectedHunksByDecision = $state<Record<string, number[]>>({});
 	let memoryDraftByDecision = $state<Record<string, { content: string; scope: AgentMemoryScope }>>({});
 	let memoryFilterScope = $state<'all' | AgentMemoryScope>('all');
@@ -231,58 +229,6 @@
 		return Array.isArray(dec.payload.questions)
 			? (dec.payload.questions as AgentClarificationQuestion[])
 			: [];
-	}
-
-	function draftKey(decId: string, qId: string): string {
-		return `${decId}:${qId}`;
-	}
-
-	function getDraft(decId: string, qId: string) {
-		return questionDrafts[draftKey(decId, qId)] ?? { freeText: '', selected: [] };
-	}
-
-	function toggleOption(decId: string, q: AgentClarificationQuestion, label: string) {
-		const key = draftKey(decId, q.id);
-		const cur = getDraft(decId, q.id);
-		const nextSelected = q.multiSelect
-			? cur.selected.includes(label)
-				? cur.selected.filter((x) => x !== label)
-				: [...cur.selected, label]
-			: [label];
-
-		questionDrafts = {
-			...questionDrafts,
-			[key]: { ...cur, selected: nextSelected }
-		};
-	}
-
-	function setFreeText(decId: string, qId: string, text: string) {
-		const key = draftKey(decId, qId);
-		const cur = getDraft(decId, qId);
-
-		questionDrafts = {
-			...questionDrafts,
-			[key]: { ...cur, freeText: text }
-		};
-	}
-
-	async function submitClarification(dec: AgentDecision) {
-		const qs = questionsOf(dec);
-		const answers: AgentClarificationAnswerEntry[] = qs.map((q) => {
-			const d = getDraft(dec.id, q.id);
-
-			if (d.selected.length === 0 && !d.freeText.trim()) {
-				return { questionId: q.id, skipped: true };
-			}
-
-			return {
-				...(d.freeText.trim() ? { freeText: d.freeText.trim() } : {}),
-				questionId: q.id,
-				...(d.selected.length > 0 ? { selected: d.selected } : {})
-			};
-		});
-
-		await agentServiceStore.answerClarification(dec.id, dec.actionRevision, answers);
 	}
 
 	async function openArtifact(runId: string, artifactId: string, name: string) {
@@ -903,59 +849,16 @@
 									Questions ({pendingClarifications.length})
 								</h2>
 								{#each pendingClarifications as dec (dec.id)}
-									<div class="space-y-3 rounded-lg border border-primary/40 bg-primary/5 p-3">
-										{#if dec.flaggedReason}
-											<p class="text-caption font-medium text-amber-600 dark:text-amber-400">
-												{dec.flaggedReason}
-											</p>
-										{/if}
-										{#each questionsOf(dec) as q (q.id)}
-											{@const draft = getDraft(dec.id, q.id)}
-											<div class="space-y-1.5">
-												<div class="text-body-sm font-medium">{q.question}</div>
-												{#if q.dependsOnNote}
-													<p class="text-caption text-muted-foreground">{q.dependsOnNote}</p>
-												{/if}
-												{#if q.options.length > 0}
-													<div class="space-y-1">
-														{#each q.options as opt (opt.label)}
-															{@const checked = draft.selected.includes(opt.label)}
-															<label class="flex cursor-pointer items-start gap-2 rounded border border-border/60 bg-background px-2.5 py-1.5 text-caption hover:bg-muted/40">
-																<input
-																	checked={checked}
-																	name={`${dec.id}-${q.id}`}
-																	onchange={() => toggleOption(dec.id, q, opt.label)}
-																	type={q.multiSelect ? 'checkbox' : 'radio'}
-																/>
-																<div class="min-w-0">
-																	<span class="font-medium">{opt.label}</span>
-																	{#if opt.recommended}
-																		<Badge class="ml-1.5" variant="outline">Recommended</Badge>
-																	{/if}
-																	{#if opt.description}
-																		<p class="text-muted-foreground">{opt.description}</p>
-																	{/if}
-																</div>
-															</label>
-														{/each}
-													</div>
-												{/if}
-												{#if q.allowFreeText}
-													<Input
-														class="h-8 text-caption"
-														oninput={(e) => setFreeText(dec.id, q.id, (e.target as HTMLInputElement).value)}
-														placeholder="Custom answer..."
-														value={draft.freeText}
-													/>
-												{/if}
-											</div>
-										{/each}
-										<div class="flex gap-2">
-											<Button onclick={() => void submitClarification(dec)} size="sm">
-												Submit Answer
-											</Button>
-										</div>
-									</div>
+									{#if dec.flaggedReason}
+										<p class="text-caption font-medium text-amber-600 dark:text-amber-400">
+											{dec.flaggedReason}
+										</p>
+									{/if}
+									<ChatQuestionCard
+										onAnswer={(answers) =>
+											agentServiceStore.answerClarification(dec.id, dec.actionRevision, answers)}
+										questions={questionsOf(dec)}
+									/>
 								{/each}
 							</section>
 						{/if}

@@ -20,11 +20,10 @@
 		Wrench,
 		X
 	} from '@lucide/svelte';
-	import { ChatAgentGrantButtons } from '#lib/components/app/chat/index.ts';
+	import { ChatAgentGrantButtons, ChatQuestionCard } from '#lib/components/app/chat/index.ts';
 	import { DialogAgentRunExport } from '#lib/components/app/dialogs/index.ts';
 	import { ROUTES } from '#lib/constants/index.ts';
 	import type {
-		AgentClarificationAnswerEntry,
 		AgentClarificationQuestion,
 		AgentDecision,
 		AgentDiffHunk,
@@ -42,7 +41,6 @@
 	let { convId }: Props = $props();
 
 	let selectedHunksByDecision = $state<Record<string, number[]>>({});
-	let questionDrafts = $state<Record<string, { selected: string[]; freeText: string }>>({});
 	let memoryDraftByDecision = $state<Record<string, { content: string; scope: AgentMemoryScope }>>(
 		{}
 	);
@@ -278,47 +276,6 @@
 		return Array.isArray(dec.payload.questions)
 			? (dec.payload.questions as AgentClarificationQuestion[])
 			: [];
-	}
-
-	function draftOf(decId: string, qId: string) {
-		return questionDrafts[`${decId}:${qId}`] ?? { freeText: '', selected: [] };
-	}
-
-	function toggleOpt(decId: string, q: AgentClarificationQuestion, label: string) {
-		const key = `${decId}:${q.id}`;
-		const cur = draftOf(decId, q.id);
-		const selected = q.multiSelect
-			? cur.selected.includes(label)
-				? cur.selected.filter((x) => x !== label)
-				: [...cur.selected, label]
-			: [label];
-
-		questionDrafts = { ...questionDrafts, [key]: { ...cur, selected } };
-	}
-
-	function setFree(decId: string, qId: string, freeText: string) {
-		const key = `${decId}:${qId}`;
-		const cur = draftOf(decId, qId);
-
-		questionDrafts = { ...questionDrafts, [key]: { ...cur, freeText } };
-	}
-
-	async function submitClarification(dec: AgentDecision) {
-		const answers: AgentClarificationAnswerEntry[] = questionsOf(dec).map((q) => {
-			const d = draftOf(dec.id, q.id);
-
-			if (d.selected.length === 0 && !d.freeText.trim()) {
-				return { questionId: q.id, skipped: true };
-			}
-
-			return {
-				...(d.freeText.trim() ? { freeText: d.freeText.trim() } : {}),
-				questionId: q.id,
-				...(d.selected.length > 0 ? { selected: d.selected } : {})
-			};
-		});
-
-		await managedAgentStore.answerClarification(convId, dec.id, dec.actionRevision, answers);
 	}
 
 	function memDraft(dec: AgentDecision) {
@@ -637,43 +594,11 @@
 
 			<!-- Pending clarifications always render inline even when the right workspace panel is closed -->
 			{#each pendingClarifications as dec (dec.id)}
-				<div class="space-y-2 rounded-lg border border-primary/40 bg-primary/5 p-2.5">
-					<div class="flex items-center gap-1.5 font-semibold text-primary">
-						<HelpCircle class="size-3.5" />
-						<span>Question</span>
-					</div>
-					{#each questionsOf(dec) as q (q.id)}
-						{@const d = draftOf(dec.id, q.id)}
-						<div class="space-y-1">
-							<div class="font-medium">{q.question}</div>
-							{#each q.options as opt (opt.label)}
-								<label
-									class="flex cursor-pointer items-center gap-2 rounded border border-border/60 bg-background px-2 py-1"
-								>
-									<input
-										checked={d.selected.includes(opt.label)}
-										name={`inline-${dec.id}-${q.id}`}
-										onchange={() => toggleOpt(dec.id, q, opt.label)}
-										type={q.multiSelect ? 'checkbox' : 'radio'}
-									/>
-									<span>{opt.label}</span>
-									{#if opt.recommended}
-										<Badge variant="outline">Recommended</Badge>
-									{/if}
-								</label>
-							{/each}
-							{#if q.allowFreeText}
-								<Input
-									class="h-7 text-caption"
-									oninput={(e) => setFree(dec.id, q.id, (e.target as HTMLInputElement).value)}
-									placeholder="Custom answer..."
-									value={d.freeText}
-								/>
-							{/if}
-						</div>
-					{/each}
-					<Button onclick={() => void submitClarification(dec)} size="sm">Submit Answer</Button>
-				</div>
+				<ChatQuestionCard
+					onAnswer={(answers) =>
+						managedAgentStore.answerClarification(convId, dec.id, dec.actionRevision, answers)}
+					questions={questionsOf(dec)}
+				/>
 			{/each}
 
 			{#each pendingMemories as dec (dec.id)}

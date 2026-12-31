@@ -496,6 +496,8 @@ export function validateClarificationQuestions(rawArgs: string): ClarificationQu
     throw new Error('ask_user_question supports at most 6 questions at once.');
   }
 
+  const usedIds = new Set<string>();
+
   return rawQuestions.map((item, idx) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       throw new Error(`Invalid question at index ${idx}.`);
@@ -507,13 +509,15 @@ export function validateClarificationQuestions(rawArgs: string): ClarificationQu
     }
     const rawOpts = Array.isArray(rec.options) ? rec.options : [];
     const options: ClarificationOption[] = [];
+    // the label is the answer: two alike could not be told apart
+    const isNew = (label: string) => !options.some((o) => o.label === label.slice(0, 200));
     for (const opt of rawOpts) {
       if (typeof opt === 'string' && opt.trim()) {
-        options.push({ label: opt.trim().slice(0, 200) });
+        if (isNew(opt.trim())) options.push({ label: opt.trim().slice(0, 200) });
       } else if (opt && typeof opt === 'object' && !Array.isArray(opt)) {
         const oRec = opt as Record<string, unknown>;
         const label = typeof oRec.label === 'string' ? oRec.label.trim() : '';
-        if (!label) continue;
+        if (!label || !isNew(label)) continue;
         options.push({
           label: label.slice(0, 200),
           ...(typeof oRec.description === 'string' && oRec.description.trim()
@@ -523,8 +527,9 @@ export function validateClarificationQuestions(rawArgs: string): ClarificationQu
         });
       }
     }
-    const id =
-      typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `q_${idx + 1}`;
+    const givenId = typeof rec.id === 'string' ? rec.id.trim() : '';
+    const id = givenId && !usedIds.has(givenId) ? givenId : `q_${idx + 1}`;
+    usedIds.add(id);
     const dependsOnNote =
       typeof rec.depends_on_note === 'string' && rec.depends_on_note.trim()
         ? rec.depends_on_note.trim().slice(0, 300)
@@ -539,6 +544,18 @@ export function validateClarificationQuestions(rawArgs: string): ClarificationQu
       allowSkip: rec.allow_skip !== false,
       ...(dependsOnNote ? { dependsOnNote } : {}),
     };
+  });
+}
+
+/** The answer as the model reads it: each question's own text beside it, as the model need not have given ids. */
+export function clarificationResult(questions: ClarificationQuestion[], answer: unknown): string {
+  const given = (answer as { answers?: unknown } | null | undefined)?.answers;
+  if (!Array.isArray(given) || questions.length === 0) return JSON.stringify(answer ?? { skipped: true });
+  return JSON.stringify({
+    answers: questions.map((q) => {
+      const { questionId: _id, ...rest } = given.find((a) => a?.questionId === q.id) ?? { skipped: true };
+      return { question: q.question, ...rest };
+    }),
   });
 }
 
@@ -1917,7 +1934,7 @@ export const BUILTIN_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: 'ask_user_question',
       description:
-        'Pause for structured clarification from the user when requirements or preferences are ambiguous. Never use this for permission approvals.',
+        'Ask the user and wait for the answer, when the request is ambiguous or a choice that is theirs to make changes the result. Give 2 to 4 short options per question, the best one first with "recommended": true; the user can also type an answer. Ask what you need at once, in one call. Not for permission, for what you can find out yourself, or for whether to go on.',
       parameters: {
         type: 'object',
         properties: {
@@ -1933,8 +1950,8 @@ export const BUILTIN_TOOL_DEFINITIONS: ToolDefinition[] = [
                   items: {
                     type: 'object',
                     properties: {
-                      label: { type: 'string' },
-                      description: { type: 'string' },
+                      label: { type: 'string', description: '1 to 5 words' },
+                      description: { type: 'string', description: 'What picking it means, one short sentence' },
                       recommended: { type: 'boolean' },
                     },
                     required: ['label'],

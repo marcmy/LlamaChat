@@ -302,6 +302,8 @@ export interface ApiLlamaCppServerProps {
 	chat_template_caps?: {
 		/** reasoning_effort values the chat template renders distinctly, from lowest to highest */
 		reasoning_effort_levels?: string[];
+		supports_tool_calls?: boolean;
+		supports_tools?: boolean;
 	};
 	bos_token: string;
 	eos_token: string;
