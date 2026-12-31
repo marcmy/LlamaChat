@@ -44,7 +44,8 @@ jobs:
           curl.exe -sSfL -o $f https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang+llvm-23.1.7-x86_64-pc-windows-msvc.tar.zst
           if ((Get-FileHash $f -Algorithm SHA256).Hash -ne '525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322') { throw 'Wrong checksum' }
           New-Item -ItemType Directory C:\llvm | Out-Null
-          & "$env:SystemRoot\System32\tar.exe" -xf $f -C C:\llvm --strip-components=1
+          zstd -d --long=31 --rm $f -o "$env:RUNNER_TEMP\llvm.tar"
+          & "$env:SystemRoot\System32\tar.exe" -xf "$env:RUNNER_TEMP\llvm.tar" -C C:\llvm --strip-components=1
           C:\llvm\bin\clang.exe --version
           Get-Item C:\llvm\lib\libomp.lib, C:\llvm\bin\libomp.dll
       - name: Build
