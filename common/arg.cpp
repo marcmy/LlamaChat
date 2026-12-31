@@ -2690,6 +2690,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
     add_opt(common_arg(
+        {"--mmproj-stream"},
+        {"--no-mmproj-stream"},
+        string_format("with --mmproj-offload: keep the weights of the multimodal projector in host memory and copy them to the GPU while encoding (default: %s)", params.mmproj_stream ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_stream = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_STREAM"));
+    add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",
         "device to use for multimodal projector (none = don't offload, default: follows --device)\n"
@@ -2732,6 +2740,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.image_max_tokens = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_IMAGE_MAX_TOKENS"));
+    add_opt(common_arg(
+        {"--image-cache-ram"}, "N",
+        string_format("maximum memory in MiB for the output of encoded images, so that an image read again is not encoded again (default: %d, 0 - disable)", params.image_cache_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--image-cache-ram must be 0 or more");
+            }
+            params.image_cache_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_IMAGE_CACHE_RAM"));
     add_opt(common_arg(
         {"--mtmd-batch-max-tokens"}, "N",
         string_format("maximum number of image tokens per batch when encoding images (default: %d)", params.mtmd_batch_max_tokens),
@@ -5034,6 +5052,12 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         "in server router mode, hide a cached model from the model list when this preset resolves to the same model file",
         [](common_params &, const std::string &) { /* unused */ }
     ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
+
+    args.push_back(common_arg(
+        {"models-max-exempt"}, "0|1",
+        "in server router mode, do not count this model towards --models-max and never unload it to make room for another model",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_MODELS_MAX_EXEMPT).set_preset_only());
 
     // args.push_back(common_arg(
     //     {"pin"},

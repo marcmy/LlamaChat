@@ -80,7 +80,8 @@ struct server_models_sched {
     // request queue (--models-max)
     //
 
-    bool has_capacity(std::unique_lock<std::mutex> & lk);
+    // a free --models-max slot for this model; always true for a model with models-max-exempt
+    bool has_capacity(std::unique_lock<std::mutex> & lk, const std::string & name);
 
     // returns "" if no model can be given up
     std::string pick_victim(std::unique_lock<std::mutex> & lk);
@@ -166,7 +167,8 @@ struct server_models_sched {
 
     entry_t * find(const std::string & model_id);
     void check_lock(std::unique_lock<std::mutex> & lk);
-    size_t count_running();
+    size_t count_running(); // models that occupy a --models-max slot
+    bool is_exempt(const std::string & model_id) const;
 
     // all below need models.mutex
     void enqueue_measure(const std::string & name, bool front = false);

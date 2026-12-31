@@ -136,6 +136,14 @@ struct mtmd_context_params {
     void * progress_callback_user_data;
 
     bool use_mmap; // map the projector file read-only when supported (default: false)
+
+    // with use_gpu: keep the weights in host memory and copy them to the device while encoding (default: false)
+    // needs only the compute buffers in device memory
+    bool stream_weights;
+
+    // keep the output of encoded images up to this many MiB, so the same image is not encoded twice (default: 0, disabled)
+    // used by mtmd_batch_encode()
+    int32_t image_cache_mib;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
