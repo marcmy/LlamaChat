@@ -1,6 +1,5 @@
 // PowerShell that runs without a card: what the service adds to the rules of the page, and that such commands work.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +8,9 @@ import { authorizeToolCall, buildEffectivePolicy, executeServiceTool, isToolAllo
 
 const skip = process.platform !== 'win32';
 const writes = buildEffectivePolicy({ autoAllowWritesInCwd: true });
-const args = (script: string) => JSON.stringify({ command: `powershell -NoProfile -Command "${script.replace(/"/g, '\\"')}"` });
+// quoted the way Windows programs read it: backslashes count double before a quote
+const quoted = (script: string) => `"${script.replace(/(\\*)("|$)/g, (_, slashes: string, end: string) => slashes + slashes + (end && '\\"'))}"`;
+const args = (script: string) => JSON.stringify({ command: `powershell -NoProfile -Command ${quoted(script)}` });
 
 function setUp(t: { after: (fn: () => void) => void }) {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'powershell-')));
@@ -53,13 +54,13 @@ test('Always ask mode asks, and Plan mode reads but never writes', { skip }, (t)
 
 test('a link out of the folder is no way to write there', { skip }, (t) => {
   const { ask, root } = setUp(t);
-  execFileSync('cmd.exe', ['/d', '/c', 'mklink', '/J', path.join(root, 'link'), path.join(root, '..', 'outside')], { stdio: 'ignore' });
+  fs.symlinkSync(path.join(root, '..', 'outside'), path.join(root, 'link'), 'junction');
   assert.equal(ask("Set-Content src\\new\\a.ts 'x'"), 'allow');
   for (const script of ["Set-Content link\\a.ts 'x'", "Set-Location link; 'x' > a.ts", 'Copy-Item src\\a.ts link\\new\\a.ts', 'mkdir link\\b']) assert.equal(ask(script), 'ask', script);
   // into a folder with such a link in it
   assert.equal(ask('Copy-Item src\\a.ts .\\src\\new'), 'allow');
   fs.mkdirSync(path.join(root, 'full'));
   assert.equal(ask('Copy-Item src\\a.ts full'), 'allow');
-  execFileSync('cmd.exe', ['/d', '/c', 'mklink', '/J', path.join(root, 'full', 'a.ts'), path.join(root, '..', 'outside')], { stdio: 'ignore' });
+  fs.symlinkSync(path.join(root, '..', 'outside'), path.join(root, 'full', 'a.ts'), 'junction');
   assert.equal(ask('Copy-Item src\\a.ts full'), 'ask');
 });
