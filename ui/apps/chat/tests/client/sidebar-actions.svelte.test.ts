@@ -2,8 +2,9 @@
 // setting, and the settings - in that order, a chat first and the app around it last. MCP has no
 // key here: it is a section of the settings.
 import SidebarNavigationActions from '#lib/components/app/navigation/SidebarNavigation/SidebarNavigationActions.svelte';
-import { MODELS_MANAGER_ENABLED, SETTINGS_KEYS } from '#lib/constants/index.ts';
+import { MODELS_MANAGER_ENABLED, ROUTES, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { settingsStore } from '#lib/stores/index.ts';
+import { resolve } from '$app/paths';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
@@ -28,7 +29,13 @@ describe('sidebar actions', () => {
 		const screen = await render(SidebarNavigationActions, { class: '' });
 
 		await vi.waitFor(() =>
-			expect(labels(screen.container)).toEqual(['New', 'Search', ...MODELS, 'Agent Runs', 'Settings'])
+			expect(labels(screen.container)).toEqual([
+				'New',
+				'Search',
+				...MODELS,
+				'Agent Runs',
+				'Settings'
+			])
 		);
 	});
 
@@ -40,6 +47,28 @@ describe('sidebar actions', () => {
 		await vi.waitFor(() =>
 			expect(labels(screen.container)).toEqual(['New', 'Search', 'Agent Runs', 'Settings'])
 		);
+	});
+
+	it('link Agent Runs to the address the router serves, and open it with one navigation', async () => {
+		const onNavigate = vi.fn();
+		const screen = await render(SidebarNavigationActions, { class: '', onNavigate });
+		const link = await vi.waitFor(() => {
+			const found = [...screen.container.querySelectorAll('a')].find((a) =>
+				a.textContent?.includes('Agent Runs')
+			);
+
+			expect(found).toBeTruthy();
+
+			return found as HTMLAnchorElement;
+		});
+
+		expect(link.getAttribute('href')).toBe(resolve(ROUTES.AGENT));
+
+		const click = new MouseEvent('click', { bubbles: true, cancelable: true });
+
+		link.dispatchEvent(click);
+		expect(click.defaultPrevented).toBe(true);
+		expect(onNavigate).toHaveBeenCalledTimes(1);
 	});
 
 	it('show no MCP key, with MCP on or off', async () => {

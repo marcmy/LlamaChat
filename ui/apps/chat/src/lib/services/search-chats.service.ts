@@ -14,7 +14,13 @@ import {
 	type SearchChatsTimeRange
 } from '#lib/utils/search-chats.ts';
 
-function loadConversations(ids?: string[]): Promise<DatabaseConversation[]> {
+async function loadConversations(ids?: string[]): Promise<DatabaseConversation[]> {
+	if (DatabaseService.direct) {
+		const all = await DatabaseService.getAllConversations();
+
+		return ids ? all.filter(({ id }) => ids.includes(id)) : all;
+	}
+
 	return DatabaseService.readOnly(async ({ conversations }) => {
 		if (!ids) return conversations.toArray();
 
@@ -33,10 +39,16 @@ function withoutPayloads({ extra, ...message }: DatabaseMessage): DatabaseMessag
 }
 
 /** One transaction, so the range lookup and the read see the same data */
-function loadMessages(
+async function loadMessages(
 	convIds: string[] | null,
 	range?: SearchChatsTimeRange
 ): Promise<DatabaseMessage[]> {
+	if (DatabaseService.direct) {
+		const rows = await DatabaseService.direct.texts({ convs: convIds ?? undefined, ...range });
+
+		return rows.map(withoutPayloads);
+	}
+
 	return DatabaseService.readOnly(async ({ messages }) => {
 		let ids = convIds;
 

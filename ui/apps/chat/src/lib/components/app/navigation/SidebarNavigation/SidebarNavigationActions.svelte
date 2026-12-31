@@ -13,6 +13,7 @@
 	import type { DesktopIconStripItem } from '#lib/types/index.ts';
 	import { hapticTap } from '#lib/utils/index.ts';
 	import { goto } from '#lib/utils/navigation.ts';
+	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import type { Component } from 'svelte';
 
@@ -56,19 +57,37 @@
 					(item.action !== SidebarAction.MANAGE_MODELS && item.action !== SidebarAction.SEARCH))
 		)
 	);
-	/** Click handler of one icon strip item: a sidebar action or a route. */
-	function itemClickHandler(item: DesktopIconStripItem): (() => void) | undefined {
-		const { action, route } = item;
+	/** The address a route item links to: `#/agent` with the hash router, never the bare route id. */
+	function itemHref(item: DesktopIconStripItem): ReturnType<typeof resolve> | undefined {
+		return item.route ? resolve(item.route) : undefined;
+	}
 
-		if (action) {
-			return () => onAction?.(action);
+	/** Runs one icon strip item: a sidebar action or a route. */
+	function runItem(item: DesktopIconStripItem, event: MouseEvent): void {
+		if (item.action) {
+			onAction?.(item.action);
+
+			return;
 		}
 
-		if (route) {
-			return () => (onNavigate ? onNavigate(() => goto(route)) : void goto(route));
-		}
+		const href = itemHref(item);
 
-		return undefined;
+		// the browser opens a new tab or window itself
+		if (
+			!href ||
+			event.button !== 0 ||
+			event.ctrlKey ||
+			event.metaKey ||
+			event.shiftKey ||
+			event.altKey
+		)
+			return;
+
+		// the link would navigate too, before a phone has its page ready behind the sidebar
+		event.preventDefault();
+
+		if (onNavigate) onNavigate(() => goto(href));
+		else void goto(href);
 	}
 
 	function isItemActive(item: DesktopIconStripItem): boolean {
@@ -95,7 +114,6 @@
 <!-- one action: a row in the open sidebar, a round key on the rail, where it is the tooltip's trigger -->
 {#snippet actionButton(item: DesktopIconStripItem, triggerProps: TriggerProps = {})}
 	{@const isActive = isItemActive(item)}
-	{@const itemOnClick = itemClickHandler(item)}
 
 	<Button
 		{...triggerProps}
@@ -105,14 +123,14 @@
 			: `${ROW_CLASS} ${SIDEBAR_ROW_HOVER_CLASS} w-full min-w-9 justify-between px-2 md:px-(--sidebar-row-padding) hover:[&>kbd]:opacity-100 rounded-(--surface-row-radius) max-md:h-12 max-md:rounded-2xl max-md:px-3 max-md:text-body`} {isActive
 			? 'selected-row-surface text-accent-foreground'
 			: ''}"
-		href={item.route}
+		href={itemHref(item)}
 		onclick={(event: MouseEvent) => {
 			triggerProps.onclick?.(event);
 
 			// a phone confirms the tap by feel, as a native list does
 			if (deviceStore.isMobile) hapticTap();
 
-			itemOnClick?.();
+			runItem(item, event);
 		}}
 		size={rail ? 'icon' : 'default'}
 		variant="ghost"

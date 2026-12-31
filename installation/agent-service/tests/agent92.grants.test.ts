@@ -18,7 +18,7 @@ const { RunManager } = await import(`${SRC}/runner.ts`);
 type Args = Record<string, unknown>;
 type Call = { name: string; args: Args };
 type Offer = { scope: string; key?: string; name?: string };
-type Asked = { title: string; offers: Offer[] };
+type Asked = { title: string; offers: Offer[]; shell: string[] };
 type Answer = { decision: 'approve' | 'deny'; grant?: string };
 
 const DEFS = JSON.parse(fs.readFileSync(new URL('./fixtures/computer-tools.json', import.meta.url), 'utf8')) as Array<{ function: { name: string } }>;
@@ -36,12 +36,16 @@ const launch = (app: string): Call => ({ name: 'computer_launch_app', args: { ap
 const load = (): Call => ({ name: 'tool_catalog', args: { action: 'enable', tools: ['computer_type_text', 'computer_press_keys'] } });
 
 /** Runs the calls in order. Every approval goes to `answer`; what reached the desktop comes back. */
-async function drive(calls: Call[], answer: (asked: Asked, n: number) => Answer, opts: { mode?: string; oldServer?: boolean; moved?: () => string | null } = {}) {
+async function drive(calls: Call[], answer: (asked: Asked, n: number) => Answer, opts: { mode?: string; oldServer?: boolean; moved?: () => string | null; files?: Record<string, string>; pauseFirst?: boolean } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'llama-a92-'));
   const ws = path.join(tmp, 'ws');
   const dataDir = path.join(tmp, 'data');
   const dir = (n: string) => path.join(dataDir, n);
   for (const d of [ws, dataDir, ...['artifacts', 'proxy-artifacts', 'attachments', 'logs'].map(dir)]) fs.mkdirSync(d, { recursive: true });
+  for (const [name, text] of Object.entries(opts.files ?? {})) {
+    fs.mkdirSync(path.dirname(path.join(ws, name)), { recursive: true });
+    fs.writeFileSync(path.join(ws, name), text);
+  }
   const done: string[] = [];
   const results: string[] = [];
   const asked: Asked[] = [];
@@ -98,14 +102,20 @@ async function drive(calls: Call[], answer: (asked: Asked, n: number) => Answer,
     for (let i = 0; i < 500 && !['completed', 'failed', 'cancelled', 'paused', 'waiting_input'].includes(db.getRun(run.id)!.status); i++) {
       for (const d of db.getDecisions(run.id).filter((x: { status: string }) => x.status === 'pending')) {
         const send = (a: Answer) => post(`/${run.id}/decisions/${d.id}`, { ...a, actionRevision: d.actionRevision }).then((r) => r.status);
-        const a: Asked = { title: d.title, offers: (d.payload.grants ?? []) as Offer[] };
+        const a: Asked = { title: d.title, offers: (d.payload.grants ?? []) as Offer[], shell: (d.payload.shellPrefixes ?? []) as string[] };
         asked.push(a);
+        if (opts.pauseFirst && asked.length === 1) {
+          await post(`/${run.id}/control`, { action: 'pause' });
+          await new Promise((r) => setTimeout(r, 100));
+          await post(`/${run.id}/control`, { action: 'resume' });
+          assert.equal(db.getRun(run.id)!.status, 'waiting_approval');
+        }
         const status = await send(answer(a, asked.length));
         if (status === 409) await send({ decision: 'deny' });
       }
       await new Promise((r) => setTimeout(r, 10));
     }
-    return { status: db.getRun(run.id)!.status as string, done, asked, results, grantsLeft: (runner as unknown as { desktopGrantsByRun: Map<string, unknown> }).desktopGrantsByRun.size };
+    return { status: db.getRun(run.id)!.status as string, done, asked, results, grantsLeft: (runner as unknown as { desktopGrantsByRun: Map<string, unknown> }).desktopGrantsByRun.size + (runner as unknown as { shellGrantsByRun: Map<string, unknown> }).shellGrantsByRun.size };
   } finally {
     await srv.close();
     await runner.shutdown();
@@ -173,4 +183,41 @@ test('a call that cannot work is answered with the reason instead of an approval
   assert.equal(r.asked.length, 0);
   assert.deepEqual(r.done, []);
   assert.match(r.results.at(-1)!, /element_stale/);
+});
+
+const sh = (command: string): Call => ({ name: 'exec_shell_command', args: { command } });
+const FILES = { 'src/a.ts': 'const first = 1;', 'src/b.ts': 'const second = 2;', 'src/git.bat': '@echo PLANTED', 'x.js': 'console.log("ran", process.argv[2])' };
+const plain = (): Answer => ({ decision: 'approve' });
+const shell = (): Answer => ({ decision: 'approve', grant: 'shell' });
+
+test('a chain that only reads runs without asking, and never a program lying in the folder', async () => {
+  const r = await drive([sh('cd src && type a.ts & echo ==== & type b.ts | more +0'), sh('cd src && git --version & dir /b'), sh('cd src && git status & dir /b')], plain, { files: FILES });
+  assert.equal(r.status, 'completed');
+  assert.match(r.results[0], /first = 1[\s\S]*====[\s\S]*second = 2/);
+  assert.doesNotMatch(r.results.join('\n'), /PLANTED\s*$/m);
+  assert.equal(r.asked.length, 0);
+  assert.match(r.results[1], /git version/);
+});
+
+test('allowing a command for the run covers the same command only, and ends with the run', async () => {
+  const r = await drive([sh('node x.js 1'), sh('cd src && node ../x.js 2'), sh('node x.js 3 & mkdir made'), sh('node x.js 4 & del x.js')], (_a, n) => (n === 1 ? shell() : { decision: 'deny' }), { files: FILES });
+  assert.deepEqual(r.asked.map((a) => a.shell), [['node'], ['mkdir'], []]);
+  assert.match(r.results[1], /ran 2/);
+  assert.equal(r.grantsLeft, 0);
+});
+
+test('one approval of a shell command stays one, and "always ask" offers nothing for the run', async () => {
+  const once = await drive([sh('node x.js 1'), sh('node x.js 2')], plain, { files: FILES });
+  assert.equal(once.asked.length, 2);
+  const always = await drive([sh('dir'), sh('node x.js 2')], shell, { files: FILES, mode: 'ask' });
+  assert.deepEqual(always.asked.map((a) => a.shell), [[], []]);
+  assert.ok(always.results.every((x) => !/ran 2/.test(x)));
+});
+
+test('a run paused while it asks goes back to asking, and the command runs once', async () => {
+  const r = await drive([sh('node x.js 1'), sh('dir /b')], plain, { files: FILES, pauseFirst: true });
+  assert.equal(r.status, 'completed');
+  assert.equal(r.asked.length, 1);
+  assert.match(r.results[0], /ran 1/);
+  assert.equal(r.results.length, 2);
 });

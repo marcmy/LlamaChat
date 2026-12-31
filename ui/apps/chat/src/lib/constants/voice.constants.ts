@@ -199,3 +199,24 @@ export const VOICE_RECORDING_BAR_STATUS: Record<ChatFormVoiceState, VoiceRecordi
 	[ChatFormVoiceState.STARTING]: VoiceRecordingBarStatus.STARTING,
 	[ChatFormVoiceState.TRANSCRIBING]: VoiceRecordingBarStatus.WAITING
 };
+
+/** The setting that leaves every key to the other programs. */
+export const VOICE_DICTATION_KEY_OFF = 'off';
+export const VOICE_DICTATION_KEY_DEFAULT = 'f8';
+
+/**
+ * Keys that write nothing and need no Ctrl, Alt or Shift: a modifier held while the model types
+ * would change what it types. F12 is missing because Windows keeps it for debuggers.
+ */
+export const VOICE_DICTATION_KEY_OPTIONS = [
+	{ label: 'Off', value: VOICE_DICTATION_KEY_OFF },
+	...Array.from({ length: 24 }, (_, i) => i + 1)
+		.filter((n) => n !== 12)
+		.map((n) => ({ label: `F${n}`, value: `f${n}` })),
+	{ label: 'Insert', value: 'insert' },
+	{ label: 'Pause', value: 'pause' },
+	{ label: 'Scroll Lock', value: 'scrolllock' }
+];
+
+/** How long to wait before asking the Agent Service for the dictation key again. */
+export const VOICE_DICTATION_KEY_RETRY_MS = 5000;

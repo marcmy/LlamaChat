@@ -5,6 +5,7 @@
 	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { ChevronDown, ChevronRight, RefreshCw, Server, ShieldCheck } from '@lucide/svelte';
 	import { Button } from '@ggml-org/llama-ui/ui/button';
+	import type { DesktopProfile } from '#lib/services/agent-service.client.ts';
 	import { managedAgentStore } from '#lib/stores/chat/managed-agent.svelte.ts';
 	import { onMount } from 'svelte';
 	import { TruncatedText } from '#lib/components/app/index.ts';
@@ -35,6 +36,13 @@
 		'documents_knowledge',
 		'optional_integrations'
 	] as const;
+
+	const DESKTOP_PROFILE_HINTS: Record<DesktopProfile, string> = {
+		adaptive: 'looks once after each action that needs it, with smaller pictures.',
+		precision: 'looks after every action, with large, sharp pictures. Slowest.',
+		standard: 'looks only when the model asks, with full-size pictures. As before.',
+		turbo: 'looks after every action in the same step, with smaller pictures.'
+	};
 
 	let expandedGroups = new SvelteSet<string>();
 	let mcpDiagOpen = $state(false);
@@ -193,6 +201,27 @@
 											<option value="research">Research</option>
 										</select>
 									</label>
+									<label
+										class="flex items-center gap-1.5"
+										title={DESKTOP_PROFILE_HINTS[managedAgentStore.desktopProfile]}
+									>
+										<span class="text-muted-foreground">Computer Use</span>
+										<select
+											aria-label="Computer Use performance profile"
+											class="h-8 rounded border border-input bg-background px-2 py-0.5 text-caption leading-normal"
+											data-testid="desktop-profile"
+											onchange={(e) =>
+												managedAgentStore.setDesktopProfile(
+													(e.target as HTMLSelectElement).value as typeof managedAgentStore.desktopProfile
+												)}
+											value={managedAgentStore.desktopProfile}
+										>
+											<option value="standard">Standard</option>
+											<option value="adaptive">Adaptive</option>
+											<option value="turbo">Turbo</option>
+											<option value="precision">Precision</option>
+										</select>
+									</label>
 									<label class="flex items-center gap-1.5">
 										<Switch
 											aria-label="Default Verify workflow for new Agent runs"
@@ -202,6 +231,11 @@
 										<span class="text-muted-foreground">Verify (opt-in)</span>
 									</label>
 								</div>
+								<p class="w-full text-caption-sm text-muted-foreground">
+									Computer Use, {managedAgentStore.desktopProfile}: {DESKTOP_PROFILE_HINTS[
+										managedAgentStore.desktopProfile
+									]}
+								</p>
 							</div>
 
 							{#if managedAgentStore.providersError}

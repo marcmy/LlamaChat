@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <type_traits>
@@ -584,6 +585,95 @@ struct mtmd_batch {
     }
 };
 
+// outputs of the images encoded last, the least recently used are dropped first
+// it belongs to one context, so the model, the projector and the preprocessing are the same for all entries
+// the key is made of the preprocessed pixels and all that the graph reads next to them, never of the user-defined ID
+struct mtmd_image_cache {
+    struct key {
+        uint64_t h1 = 0xcbf29ce484222325ull;
+        uint64_t h2 = 0x9e3779b97f4a7c15ull;
+        uint64_t n  = 0;
+
+        bool operator==(const key & o) const {
+            return h1 == o.h1 && h2 == o.h2 && n == o.n;
+        }
+
+        void add(uint64_t v) {
+            h1 = (h1 ^ v) * 0x100000001b3ull;
+            h1 ^= h1 >> 32;
+            h2 = (h2 + v) * 0xff51afd7ed558ccdull;
+            h2 ^= h2 >> 29;
+            n++;
+        }
+    };
+
+    struct entry {
+        key k;
+        std::vector<float> embd;
+    };
+
+    size_t max_bytes = 0;
+    size_t n_bytes   = 0;
+    size_t n_hits    = 0;
+    std::list<entry> entries; // most recent first
+
+    // false if the chunk is not one to be cached
+    static bool make_key(const mtmd_input_chunk * chunk, key & k) {
+        if (chunk->type != MTMD_INPUT_CHUNK_TYPE_IMAGE || !chunk->tokens_image || chunk->tokens_image->is_placeholder()) {
+            return false;
+        }
+        const auto & image = *chunk->tokens_image;
+        for (const uint64_t v : { (uint64_t) image.nx, (uint64_t) image.ny, (uint64_t) image.pos,
+                                  (uint64_t) image.n_temporal_merge, (uint64_t) image.n_tokens(), (uint64_t) image.batch_f32.entries.size(),
+                                  (uint64_t) image.batch_f32.is_video }) {
+            k.add(v);
+        }
+        for (const auto & e : image.batch_f32.entries) {
+            for (const int64_t v : { (int64_t) e.nx(), (int64_t) e.ny(), (int64_t) e.add_viewsep, (int64_t) e.add_newline, (int64_t) e.lead_pad,
+                                     (int64_t) e.suffix_type, (int64_t) e.anyres.grid_x, (int64_t) e.anyres.grid_y,
+                                     (int64_t) e.anyres.orig_nx, (int64_t) e.anyres.orig_ny }) {
+                k.add((uint64_t) v);
+            }
+            const auto & buf = e.get_ro_buf();
+            const size_t n_pairs = buf.size() / 2;
+            for (size_t i = 0; i < n_pairs; i++) {
+                uint64_t v;
+                memcpy(&v, buf.data() + 2*i, sizeof(v));
+                k.add(v);
+            }
+            if (buf.size() % 2) {
+                uint32_t v;
+                memcpy(&v, &buf.back(), sizeof(v));
+                k.add(v);
+            }
+        }
+        return true;
+    }
+
+    const std::vector<float> * find(const key & k) {
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->k == k) {
+                entries.splice(entries.begin(), entries, it);
+                return &entries.front().embd;
+            }
+        }
+        return nullptr;
+    }
+
+    void put(const key & k, const float * data, size_t n) {
+        const size_t size = n*sizeof(float);
+        if (size > max_bytes || find(k)) {
+            return;
+        }
+        while (n_bytes + size > max_bytes) {
+            n_bytes -= entries.back().embd.size()*sizeof(float);
+            entries.pop_back();
+        }
+        entries.push_front({ k, std::vector<float>(data, data + n) });
+        n_bytes += size;
+    }
+};
+
 // slice template, used by some llava-uhd models to correctly place the special tokens around image embeddings
 // models not having it (llava-1.6) will process embeddings without any special tokens in-between
 enum mtmd_slice_tmpl {
@@ -627,6 +717,8 @@ mtmd_context_params mtmd_context_params_default() {
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
         /* use_mmap          */ false,
+        /* stream_weights    */ false,
+        /* image_cache_mib   */ 0,
     };
     return params;
 }
@@ -848,6 +940,7 @@ struct mtmd_context {
     std::unique_ptr<mtmd_subcontext> ctx_v; // vision
     std::unique_ptr<mtmd_subcontext> ctx_a; // audio
     mtmd_output output;
+    mtmd_image_cache image_cache; // guarded by compute_mutex
 
     // generation context
     std::unique_ptr<mtmd_subcontext> ctx_gen_a; // audio
@@ -935,6 +1028,8 @@ struct mtmd_context {
             throw std::runtime_error("media_marker must not be empty");
         }
 
+        image_cache.max_bytes = (size_t) std::max(0, ctx_params.image_cache_mib)*1024*1024;
+
         if (text_model) {
             auto decoder_rope_type = llama_model_rope_type(text_model);
             switch (decoder_rope_type) {
@@ -967,6 +1062,14 @@ struct mtmd_context {
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        // the weights stay in pinned host memory and the scheduler copies them to the device for each use
+        if (device && ctx_params.stream_weights) {
+            if (auto * host = ggml_backend_dev_host_buffer_type(device)) {
+                buft = host;
+            } else {
+                LOG_WRN("%s: the device has no host buffer, the weights are kept on the device\n", __func__);
+            }
+        }
         models = mtmd_model_load(mmproj_fname, model_params, buft);
 
         // soprano and pocket-tts without voice cloning have no encoder
@@ -5038,12 +5141,60 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
     return res;
 }
 
+// fill the output from the cache, only if all chunks of the batch are in there
+static bool mtmd_batch_from_cache(mtmd_batch * batch, const std::vector<mtmd_image_cache::key> & keys) {
+    auto & cache = batch->ctx->image_cache;
+    std::vector<const std::vector<float> *> found;
+    for (const auto & key : keys) {
+        found.push_back(cache.find(key));
+        if (!found.back()) {
+            return false;
+        }
+    }
+    batch->ctx->gen_ref = {}; // see mtmd_gen_state_set_ref()
+    batch->output.release_buffer();
+    batch->output.host.clear();
+    for (const auto * embd : found) {
+        batch->output.host.insert(batch->output.host.end(), embd->begin(), embd->end());
+    }
+    cache.n_hits += found.size();
+    LOG_INF("%s: reused %zu encoded image(s), %.1f of %.1f MiB in use\n", __func__, found.size(),
+            cache.n_bytes / 1048576.0, cache.max_bytes / 1048576.0);
+    return true;
+}
+
 int32_t mtmd_batch_encode(mtmd_batch * batch) {
     std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
     batch->encoded = false;
     try {
+        auto & cache = batch->ctx->image_cache;
+        std::vector<mtmd_image_cache::key> keys;
+        if (cache.max_bytes > 0) {
+            for (const auto * chunk : batch->entries) {
+                keys.emplace_back();
+                if (!mtmd_image_cache::make_key(chunk, keys.back())) {
+                    keys.clear();
+                    break;
+                }
+            }
+        }
+        if (!keys.empty() && mtmd_batch_from_cache(batch, keys)) {
+            batch->encoded = true;
+            return 0;
+        }
         const int32_t ret = mtmd_batch_encode_impl(batch);
         batch->encoded = ret == 0;
+        if (batch->encoded && !keys.empty()) {
+            const float * data = batch->output.data();
+            const size_t width = batch->ctx->n_embd_out();
+            if (batch->output.host.size() == width*batch->n_tokens()) {
+                for (size_t i = 0; i < keys.size(); i++) {
+                    const size_t n = width*mtmd_input_chunk_get_n_tokens(batch->entries[i]);
+                    cache.put(keys[i], data, n);
+                    data += n;
+                }
+            }
+        }
         return ret;
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());

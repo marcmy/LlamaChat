@@ -20,6 +20,7 @@ import Database from '@lucide/svelte/icons/database';
 import Funnel from '@lucide/svelte/icons/funnel';
 import MessageSquare from '@lucide/svelte/icons/message-square';
 import Mic from '@lucide/svelte/icons/mic';
+import Smartphone from '@lucide/svelte/icons/smartphone';
 import McpLogo from '#lib/components/app/misc/McpLogo.svelte';
 import { SettingsFieldType } from '#lib/enums/settings.enums.ts';
 import type {
@@ -27,6 +28,7 @@ import type {
 	SettingsSection,
 	SettingsSectionTitle
 } from '#lib/types/index.ts';
+import { isPageOnThisPc } from '#lib/utils/agent-service-url.ts';
 import type { Component } from 'svelte';
 
 interface SettingsLayoutGroup {
@@ -48,6 +50,8 @@ interface SettingsLayoutSection {
 	requiresAgent?: boolean;
 	/** Only in a build with the agent's features, MCP among them; any server. */
 	requiresAgentBuild?: boolean;
+	/** Only in a page open on the PC itself, not on a phone. */
+	requiresThisPc?: boolean;
 	/** Every setting of this registry section, drawn by that section's own tab. */
 	registrySlug?: string;
 	/** Drawn by its own tab, with no groups of fields. */
@@ -96,7 +100,11 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 				title: 'Attachments'
 			},
 			{
-				keys: [SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS, SETTINGS_KEYS.DISABLE_AUTO_SCROLL],
+				keys: [
+					SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS,
+					SETTINGS_KEYS.SHOW_AGENT_REASONING,
+					SETTINGS_KEYS.DISABLE_AUTO_SCROLL
+				],
 				title: 'While generating'
 			},
 			{
@@ -222,6 +230,16 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 		slug: SETTINGS_SECTION_SLUGS.VOICE,
 		title: SETTINGS_SECTION_TITLES.VOICE
 	},
+	// access from the user's phone, which the Agent Service gives
+	{
+		groups: [],
+		hasOwnPage: true,
+		icon: Smartphone,
+		requiresAgent: true,
+		requiresThisPc: true,
+		slug: SETTINGS_SECTION_SLUGS.PHONE,
+		title: SETTINGS_SECTION_TITLES.PHONE
+	},
 	{
 		groups: [],
 		hasOwnPage: true,
@@ -305,7 +323,9 @@ export function settingsAdvancedSections(serverOffersTools: boolean): SettingsAd
 	const hasFields = (group: SettingsFieldGroup) => group.fields.length > 0;
 	const sections = SETTINGS_ADVANCED_LAYOUT.filter(
 		(section) =>
-			(!section.requiresAgent || offersAgent) && (!section.requiresAgentBuild || AGENT_ENABLED)
+			(!section.requiresAgent || offersAgent) &&
+			(!section.requiresAgentBuild || AGENT_ENABLED) &&
+			(!section.requiresThisPc || isPageOnThisPc())
 	).map((section): SettingsAdvancedSection => {
 		const own = section.registrySlug
 			? (SETTINGS_CHAT_SECTIONS.find((entry) => entry.slug === section.registrySlug)?.fields ?? [])

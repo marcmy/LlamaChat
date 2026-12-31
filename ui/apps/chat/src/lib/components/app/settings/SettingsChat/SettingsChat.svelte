@@ -11,6 +11,7 @@
 		SettingsChatImportExportTab,
 		SettingsChatMcpServersTab,
 		SettingsChatMobileHeader,
+		SettingsChatPhoneTab,
 		SettingsChatVoiceTab
 	} from '#lib/components/app/settings/index.ts';
 	import SettingsGroup from '#lib/components/app/settings/SettingsGroup.svelte';
@@ -315,7 +316,7 @@
 			     closed it takes no space -->
 			<div
 				class="h-full w-56 border-r {DIVIDER_CLASS} pr-4 transition-[opacity,visibility] duration-150 ease-out {showMenu
-					? 'delay-150 opacity-100 duration-200'
+					? 'opacity-100 delay-150 duration-200'
 					: 'invisible opacity-0'}"
 			>
 				<SettingsChatDesktopSidebar
@@ -348,7 +349,7 @@
 		<!-- the column keeps the header's left edge and one measure in both modes, so its width
 		     and height hold still while the dialog travels between them: the dialog is as wide as
 		     the measure when the menu is off, and as the menu and the measure when it is on -->
-		<div bind:this={contentEl} class="mx-auto w-full min-w-0 max-w-2xl flex-1 px-4 md:px-0">
+		<div bind:this={contentEl} class="mx-auto w-full max-w-2xl min-w-0 flex-1 px-4 md:px-0">
 			<div class="py-4">
 				{#if form.isSearching}
 					{@render searchResultsContent()}
@@ -465,6 +466,8 @@
 				</div>
 			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT}
 				<SettingsChatImportExportTab />
+			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.PHONE}
+				<SettingsChatPhoneTab />
 			{:else if activeSection.slug === SETTINGS_SECTION_SLUGS.EXTENSIONS}
 				{@const section = activeSection}
 

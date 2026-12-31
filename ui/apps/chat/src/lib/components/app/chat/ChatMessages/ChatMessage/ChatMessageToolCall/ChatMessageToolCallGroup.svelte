@@ -10,7 +10,7 @@
 		CollapsibleContentBlock,
 		ScrollCarousel
 	} from '#lib/components/app/index.ts';
-	import { ScrollCarouselVariant } from '#lib/enums/index.ts';
+	import { AgenticSectionType, ScrollCarouselVariant } from '#lib/enums/index.ts';
 	import { settingsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection } from '#lib/types/index.ts';
 	import { imageExtras, toolCallShownArg } from '#lib/utils/index.ts';
@@ -32,6 +32,11 @@
 		 * "Loading weights" ), shown as the live title when this is the last row.
 		 */
 		status?: string | null;
+		/**
+		 * Keep the count of finished calls in front of a live title. For replies whose steps can go on
+		 * for long without a word between them: a title that only says "Reading the context" looks stuck.
+		 */
+		keepCount?: boolean;
 		onToggle?: () => void;
 		children: Snippet;
 	}
@@ -42,6 +47,7 @@
 		elapsedStartedAt = null,
 		executingToolCallId,
 		isStreaming,
+		keepCount = false,
 		onToggle,
 		open,
 		sections,
@@ -54,7 +60,14 @@
 				toolCallShownArg(settingsStore.config, toolName)
 			)
 	);
-	const summary = $derived(activity ?? summarizeToolCalls(sections));
+	const finished = $derived(
+		keepCount ? sections.filter(({ type }) => type === AgenticSectionType.TOOL_CALL) : []
+	);
+	const summary = $derived(
+		activity && finished.length > 0
+			? `${summarizeToolCalls(finished)} · ${activity}`
+			: (activity ?? summarizeToolCalls(sections))
+	);
 
 	const images = $derived(sections.flatMap((section) => imageExtras(section.toolResultExtras)));
 </script>

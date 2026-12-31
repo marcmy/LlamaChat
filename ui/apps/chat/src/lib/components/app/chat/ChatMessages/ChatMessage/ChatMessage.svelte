@@ -64,7 +64,11 @@
 	let rawEditContent = $derived.by(() => {
 		if (message.role !== MessageRole.ASSISTANT) return undefined;
 
-		const sections = deriveAgenticSections(message, toolMessages, [], false);
+		// the earlier steps of an agent's run are a record of it, only its answer can be changed
+		const own = message.agentRunId
+			? { ...message, agentCalls: undefined, agentSteps: undefined }
+			: message;
+		const sections = deriveAgenticSections(own, toolMessages, [], false);
 		const parts: string[] = [];
 
 		for (const section of sections) {

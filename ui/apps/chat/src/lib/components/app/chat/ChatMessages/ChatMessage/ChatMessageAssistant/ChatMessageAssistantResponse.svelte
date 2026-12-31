@@ -7,7 +7,7 @@
 	import ChatMessageAssistantProcessingInfo from './ChatMessageAssistantProcessingInfo.svelte';
 	import { MarkdownContent } from '#lib/components/app/index.ts';
 	import { REPLY_STATUS_FALLBACK } from '#lib/constants/index.ts';
-	import { AgenticSectionType } from '#lib/enums/index.ts';
+	import { AgenticSectionType, type ReasoningOutcome } from '#lib/enums/index.ts';
 	import { agenticStore, settingsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection, DatabaseMessage } from '#lib/types/index.ts';
 	import {
@@ -25,12 +25,15 @@
 		 * 40%" ), empty while tokens stream, null when the reply is not live.
 		 */
 		statusText?: string | null;
+		/** How the thought ended, for a reply an Agent Service run writes. */
+		reasoningOutcome?: ReasoningOutcome;
 	}
 
 	let {
 		isLastAssistantMessage = false,
 		isStreaming: isChatStreaming = false,
 		message,
+		reasoningOutcome,
 		statusText = null
 	}: Props = $props();
 
@@ -74,6 +77,7 @@
 				{isStreaming}
 				onToggle={() => toggleExpanded(index, section)}
 				open={isExpanded(index, section)}
+				outcome={reasoningOutcome}
 				{section}
 			/>
 		{/if}

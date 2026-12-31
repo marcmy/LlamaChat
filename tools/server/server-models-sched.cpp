@@ -82,9 +82,10 @@ json server_model_memory_info::to_json() const {
 // request queue
 //
 
-bool server_models_sched::has_capacity(std::unique_lock<std::mutex> & lk) {
+bool server_models_sched::has_capacity(std::unique_lock<std::mutex> & lk, const std::string & name) {
     check_lock(lk);
     return models.base_params.models_max <= 0
+        || is_exempt(name)
         || count_running() < (size_t) models.base_params.models_max;
 }
 
@@ -146,17 +147,28 @@ bool server_models_sched::queue_empty(std::unique_lock<std::mutex> & lk) {
 
 bool server_models_sched::try_claim(std::unique_lock<std::mutex> & lk, const std::string & model_id) {
     check_lock(lk);
-    if (queue.empty() || queue.front().model_id != model_id || queue.front().loading) {
+    // an exempt model waits for no slot, so it neither waits in line nor holds the line up
+    entry_t * entry = nullptr;
+    for (auto & e : queue) {
+        if (e.model_id == model_id) {
+            entry = &e;
+            break;
+        }
+        if (!is_exempt(model_id) && !is_exempt(e.model_id)) {
+            return false; // not at the head
+        }
+    }
+    if (!entry || entry->loading) {
         return false;
     }
-    if (!has_capacity(lk)) {
+    if (!has_capacity(lk, model_id)) {
         return false;
     }
     // over the memory margin with every running model busy: wait for one to go idle
     if (memory_enabled() && limits_exceeded(lk, model_id, /* verbose */ false) && pick_victim(lk).empty()) {
         return false;
     }
-    queue.front().loading = true;
+    entry->loading = true;
     return true;
 }
 
@@ -181,7 +193,7 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
     int n_running  = 0;
     int n_stopping = 0;
     for (const auto & m : models.mapping) {
-        if (m.second.occupies_slot()) {
+        if (m.second.counts_to_max()) {
             n_running++;
             if (models.stopping_models.count(m.first)) {
                 n_stopping++;
@@ -191,6 +203,9 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
     int n_needed  = 0;
     int n_claimed = 0; // claimed the slot, but load() has not spawned yet
     for (const auto & e : queue) {
+        if (is_exempt(e.model_id)) {
+            continue;
+        }
         if (!e.loading) {
             n_needed++;
             continue;
@@ -226,10 +241,15 @@ void server_models_sched::check_lock(std::unique_lock<std::mutex> & lk) {
     GGML_ASSERT(lk.owns_lock() && lk.mutex() == &models.mutex);
 }
 
+bool server_models_sched::is_exempt(const std::string & model_id) const {
+    auto it = models.mapping.find(model_id);
+    return it != models.mapping.end() && it->second.meta.max_exempt;
+}
+
 size_t server_models_sched::count_running() {
     size_t count = 0;
     for (const auto & m : models.mapping) {
-        if (m.second.occupies_slot()) {
+        if (m.second.counts_to_max()) {
             count++;
         }
     }
@@ -241,7 +261,7 @@ size_t server_models_sched::count_running() {
 //
 
 bool server_models_sched::limits_exceeded(std::unique_lock<std::mutex> & lk, const std::string & name, bool verbose) {
-    if (!has_capacity(lk)) {
+    if (!has_capacity(lk, name)) {
         return true;
     }
     if (!memory_enabled()) {

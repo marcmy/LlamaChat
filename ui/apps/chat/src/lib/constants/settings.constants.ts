@@ -5,7 +5,11 @@ import { DEFAULT_MCP_CONFIG } from './mcp.constants';
 import { SETTINGS_KEYS } from './settings-keys.constants';
 import { PDF_RENDERING } from './supported-file-types.constants';
 import { TITLE_GENERATION } from './title-generation.constants';
-import { VOICE_TRANSCRIPTION_MODEL_AUTO } from './voice.constants';
+import {
+	VOICE_DICTATION_KEY_DEFAULT,
+	VOICE_DICTATION_KEY_OPTIONS,
+	VOICE_TRANSCRIPTION_MODEL_AUTO
+} from './voice.constants';
 import { FILE_GLOB_SEARCH_PICKERS } from './working-directory.constants';
 import { TOOL_CALL_SHOWN_ARG_DEFAULT } from '@ggml-org/llama-harness';
 import { VOICE_MICROPHONE_AUTO } from '@ggml-org/llama-voice';
@@ -53,6 +57,7 @@ export const SETTINGS_SECTIONS = {
 	IMPORT_EXPORT: { slug: 'import-export', title: 'Data' },
 	MESSAGES: { slug: 'messages', title: 'Messages' },
 	MODELS: { slug: 'models', title: 'Models' },
+	PHONE: { slug: 'phone', title: 'Phone' },
 	SAMPLING_PENALTIES: { slug: 'sampling-penalties', title: 'Sampling & Penalties' },
 	TOOLS: { slug: 'tools', title: 'Tools' },
 	VOICE: { slug: 'voice', title: 'Voice' }
@@ -69,6 +74,7 @@ export const SETTINGS_SECTION_SLUGS = {
 	IMPORT_EXPORT: SETTINGS_SECTIONS.IMPORT_EXPORT.slug,
 	MESSAGES: SETTINGS_SECTIONS.MESSAGES.slug,
 	MODELS: SETTINGS_SECTIONS.MODELS.slug,
+	PHONE: SETTINGS_SECTIONS.PHONE.slug,
 	SAMPLING_PENALTIES: SETTINGS_SECTIONS.SAMPLING_PENALTIES.slug,
 	TOOLS: SETTINGS_SECTIONS.TOOLS.slug,
 	VOICE: SETTINGS_SECTIONS.VOICE.slug
@@ -85,6 +91,7 @@ export const SETTINGS_SECTION_TITLES = {
 	IMPORT_EXPORT: SETTINGS_SECTIONS.IMPORT_EXPORT.title,
 	MESSAGES: SETTINGS_SECTIONS.MESSAGES.title,
 	MODELS: SETTINGS_SECTIONS.MODELS.title,
+	PHONE: SETTINGS_SECTIONS.PHONE.title,
 	SAMPLING_PENALTIES: SETTINGS_SECTIONS.SAMPLING_PENALTIES.title,
 	TOOLS: SETTINGS_SECTIONS.TOOLS.title,
 	VOICE: SETTINGS_SECTIONS.VOICE.title
@@ -290,6 +297,13 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.CHECKBOX
 			},
 			{
+				defaultValue: true,
+				help: 'Keep every thought of an Agent or Plan reply open, new ones too. Off, thoughts and tool calls fold into one line. The link above such a reply changes this as well.',
+				key: SETTINGS_KEYS.SHOW_AGENT_REASONING,
+				label: 'Show reasoning in Agent mode',
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
 				defaultValue: TOOL_CALL_SHOWN_ARG_DEFAULT,
 				help: 'A tool call\'s line shows this argument when the call has it, for any tool, built-in or MCP. Calls without it read as a plain sentence, e.g. "Read package.json". The tools panel beside the chat form can pick another argument for each tool. Leave it empty to always use the sentence.',
 				key: SETTINGS_KEYS.TOOL_CALL_SHOWN_ARG,
@@ -372,6 +386,16 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 					{ icon: AudioLines, label: 'Automatic', value: VoiceInputMode.AUTO },
 					{ icon: TextCursorInput, label: 'Always dictate', value: VoiceInputMode.DICTATION }
 				],
+				type: SettingsFieldType.SELECT
+			},
+			{
+				defaultValue: VOICE_DICTATION_KEY_DEFAULT,
+				details:
+					'Works in every program while this page is open and the local Agent Service runs, so you can speak to the model while it uses the mouse. Other programs do not get the key meanwhile. Function keys above F12 exist on some keyboards and as extra mouse or macro keys.',
+				help: 'Press it in any program to start speaking and again to send. Hold it for a second while recording to discard.',
+				key: SETTINGS_KEYS.VOICE_DICTATION_KEY,
+				label: 'Dictation key',
+				options: VOICE_DICTATION_KEY_OPTIONS,
 				type: SettingsFieldType.SELECT
 			},
 			{

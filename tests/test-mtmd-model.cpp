@@ -5175,6 +5175,77 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     return rc.ok;
 }
 
+static int g_n_reused = 0; // batches that were filled from the image cache
+
+// an image encoded before must give the same rows without being encoded, and any other image must be encoded
+static bool check_image_cache(const std::string & fname, llama_model * text_model, const test_model & tm, const backend_config & bc) {
+    mtmd_context_params params = mtmd_context_params_default();
+    params.use_gpu         = bc.dev != nullptr;
+    params.device          = bc.dev;
+    params.print_timings   = false;
+    params.warmup          = false;
+    params.image_cache_mib = 1;
+    mtmd::context_ptr ctx(mtmd_init_from_file(fname.c_str(), text_model, params));
+    if (!ctx) {
+        return false;
+    }
+
+    // the number of images in the prompt before this one must not matter, so the marker is repeated
+    auto encode = [&](int seed, int n_before, std::vector<float> & out) {
+        std::vector<uint8_t> rgb(128*96*3);
+        for (size_t i = 0; i < rgb.size(); i++) {
+            rgb[i] = (uint8_t) (i*7 + (i/384)*13);
+        }
+        rgb[5000] = (uint8_t) seed; // images differ by one value
+        mtmd::bitmap img(128, 96, rgb.data());
+        std::string text;
+        std::vector<const mtmd_bitmap *> bmps;
+        for (int i = 0; i <= n_before; i++) {
+            text += mtmd_default_marker();
+            bmps.push_back(img.ptr.get());
+        }
+        mtmd::input_chunks chunks(mtmd_input_chunks_init());
+        mtmd_input_text txt = { text.c_str(), text.size(), false, true };
+        if (mtmd_tokenize(ctx.get(), chunks.ptr.get(), &txt, bmps.data(), bmps.size()) != 0) {
+            return false;
+        }
+        const mtmd_input_chunk * last = nullptr;
+        for (size_t i = 0; i < chunks.size(); i++) {
+            if (mtmd_input_chunk_get_type(chunks[i]) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                last = chunks[i];
+            }
+        }
+        mtmd::batch_ptr batch(mtmd_batch_init(ctx.get()));
+        if (!last || mtmd_batch_add_chunk(batch.get(), last) != 0 || mtmd_batch_encode(batch.get()) != 0) {
+            return false;
+        }
+        const float * rows = mtmd_batch_get_output_embd(batch.get(), last);
+        if (!rows) {
+            return false;
+        }
+        out.assign(rows, rows + mtmd_input_chunk_get_n_tokens(last)*tm.n_embd_out);
+        return true;
+    };
+
+    std::vector<float> a, b, c, d;
+    g_n_reused = 0;
+    if (!encode(10, 0, a) || !encode(200, 0, b) || g_n_reused != 0 || !encode(10, 2, c) || g_n_reused != 1 || !encode(200, 0, d) || g_n_reused != 2) {
+        return false;
+    }
+    if (a != c || b != d || a == b) {
+        return false;
+    }
+    // fill it well past its limit: the oldest are dropped, the results stay right
+    const int n_fill = (int) (2*1024*1024/(a.size()*sizeof(float))) + 1;
+    for (int i = 0; i < n_fill && i < 180; i++) {
+        if (!encode(11 + i, 0, c)) {
+            return false;
+        }
+    }
+    const int before = g_n_reused;
+    return encode(10, 0, c) && (n_fill > 180 || g_n_reused == before) && nmse(a, c) < 1e-6;
+}
+
 static void usage(char ** argv) {
     printf("usage: %s [-p <projector regex>] [-v] [-s <seed>] [-m] [-t] [-d <dir>] [-c <dir>]\n", argv[0]);
     printf("  -m      also compare memory-mapped CPU weights with the regular CPU run\n");
@@ -5211,6 +5282,7 @@ int main(int argc, char ** argv) {
     }
 
     auto quiet_log = [](ggml_log_level level, const char * text, void *) {
+        g_n_reused += strstr(text, "reused") && strstr(text, "encoded image");
         if (level == GGML_LOG_LEVEL_ERROR || (level == GGML_LOG_LEVEL_WARN && g_verbosity > 0) || g_verbosity > 1) {
             fputs(text, stderr);
         }
@@ -5280,6 +5352,10 @@ int main(int argc, char ** argv) {
                 res = run_model(fname, text_model.get(), tm, backends[ib], out);
             } catch (const std::exception & e) {
                 printf("    %s: exception: %s\n", backends[ib].name.c_str(), e.what());
+            }
+            if (res && tm.vision && tm.test_decode && !backends[ib].use_mmap && !check_image_cache(fname, text_model.get(), tm, backends[ib])) {
+                printf("    %s: image cache mismatch\n", backends[ib].name.c_str());
+                res = false;
             }
             ok = ok && res;
             for (size_t i = 0; i < out.size(); i++) {

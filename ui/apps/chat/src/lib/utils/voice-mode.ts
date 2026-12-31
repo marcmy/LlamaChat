@@ -124,6 +124,8 @@ export interface EvictionCheckInput {
 	chatModel: string | null;
 	transcriptionModel: string | null;
 	loadedModelIds: readonly string[];
+	/** Models the router keeps outside `--models-max` (`models-max-exempt` in their preset). */
+	exemptModelIds?: readonly string[];
 }
 
 /**
@@ -132,9 +134,20 @@ export interface EvictionCheckInput {
  * Same-model audio input and already-loaded transcription models never trigger eviction.
  */
 export function wouldEvictLoadedChatModel(input: EvictionCheckInput): boolean {
-	const { chatModel, isRouter, loadedModelIds, maxInstances, transcriptionModel } = input;
+	const {
+		chatModel,
+		exemptModelIds = [],
+		isRouter,
+		loadedModelIds,
+		maxInstances,
+		transcriptionModel
+	} = input;
 
 	if (!isRouter || !transcriptionModel || !chatModel) return false;
+
+	if (exemptModelIds.includes(transcriptionModel) || exemptModelIds.includes(chatModel)) {
+		return false;
+	}
 
 	if (transcriptionModel === chatModel) return false;
 
@@ -143,7 +156,7 @@ export function wouldEvictLoadedChatModel(input: EvictionCheckInput): boolean {
 	if (!loadedModelIds.includes(chatModel)) return false;
 
 	if (typeof maxInstances === 'number' && maxInstances > 1) {
-		return loadedModelIds.length >= maxInstances;
+		return loadedModelIds.filter((id) => !exemptModelIds.includes(id)).length >= maxInstances;
 	}
 
 	return true;

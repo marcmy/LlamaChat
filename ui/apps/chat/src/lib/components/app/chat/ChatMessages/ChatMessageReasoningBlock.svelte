@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { CollapsibleContentBlock, MarkdownContent } from '#lib/components/app/index.ts';
 	import { REASONING_SCROLL_AT_BOTTOM_THRESHOLD_PX } from '#lib/constants/index.ts';
-	import { AgenticSectionType } from '#lib/enums/index.ts';
+	import { AgenticSectionType, ReasoningOutcome } from '#lib/enums/index.ts';
 	import type { AgenticSection, DatabaseMessageExtra } from '#lib/types/index.ts';
 
 	interface Props {
@@ -9,6 +9,8 @@
 		open: boolean;
 		isStreaming: boolean;
 		hasReasoningError?: boolean;
+		/** How the thought ended as the run that wrote it reports it; left out for a reply the browser wrote. */
+		outcome?: ReasoningOutcome;
 		attachments?: DatabaseMessageExtra[];
 		onToggle?: () => void;
 	}
@@ -19,6 +21,7 @@
 		isStreaming,
 		onToggle,
 		open,
+		outcome,
 		section
 	}: Props = $props();
 
@@ -26,16 +29,24 @@
 	const REASONING_HEADER_PENDING = 'Reasoning...';
 	const REASONING_SUBTITLE_ERROR = 'Error';
 	const REASONING_SUBTITLE_CANCELLED = 'Cancelled';
+	const REASONING_SUBTITLE_BY_OUTCOME: Partial<Record<ReasoningOutcome, string>> = {
+		[ReasoningOutcome.CANCELLED]: REASONING_SUBTITLE_CANCELLED,
+		[ReasoningOutcome.FAILED]: 'Failed',
+		[ReasoningOutcome.INTERRUPTED]: 'Interrupted'
+	};
 
 	const isPending = $derived(section.type === AgenticSectionType.REASONING_PENDING);
 	const title = $derived(isPending && isStreaming ? REASONING_HEADER_PENDING : REASONING_HEADER);
 	const subtitle = $derived.by(() => {
-		if (isPending && !isStreaming) {
-			return hasReasoningError ? REASONING_SUBTITLE_ERROR : REASONING_SUBTITLE_CANCELLED;
+		if (outcome !== undefined) {
+			return REASONING_SUBTITLE_BY_OUTCOME[outcome] ?? (isStreaming ? '' : undefined);
 		}
 
 		if (section.wasInterrupted) {
-			return hasReasoningError ? REASONING_SUBTITLE_ERROR : REASONING_SUBTITLE_CANCELLED;
+			if (hasReasoningError) return REASONING_SUBTITLE_ERROR;
+
+			// a reply may end in a thought and be finished: only a stop makes it cancelled
+			if (section.wasStopped) return REASONING_SUBTITLE_CANCELLED;
 		}
 
 		return isStreaming ? '' : undefined;

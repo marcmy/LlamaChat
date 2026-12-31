@@ -20,7 +20,7 @@
 		ShieldAlert,
 		X
 	} from '@lucide/svelte';
-	import { ChatAgentGrantButtons } from '#lib/components/app/chat/index.ts';
+	import { ChatAgentDiagnostics, ChatAgentGrantButtons } from '#lib/components/app/chat/index.ts';
 	import { ROUTES } from '#lib/constants/index.ts';
 	import type {
 		AgentArtifactQueryMode,
@@ -655,6 +655,11 @@
 							{/each}
 						</ul>
 					{/if}
+
+					<ChatAgentDiagnostics
+						performance={detail.run.timings?.performance}
+						totals={managedAgentStore.stateFor(convId)?.activity?.totals ?? detail.run.timings?.totals}
+					/>
 
 					<!-- Context Breakdown disclosure -->
 					<div class="rounded-lg border border-border bg-muted/15 px-2.5 py-2">

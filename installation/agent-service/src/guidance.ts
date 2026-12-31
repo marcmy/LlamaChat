@@ -72,7 +72,7 @@ export function buildEarlyTaskGuidance(params: {
   if (desktop) {
     hints.push(
       toolSet.has('computer_element_action') && params.mode !== 'plan'
-        ? 'Windows app task: computer_find_apps or computer_launch_app, then computer_find_elements, then computer_element_action (needs no focus). Screenshot only for visual content. Verify the result. The user sees neither screenshots nor steps: answer with the result in a sentence or two, without listing actions.'
+        ? 'Windows app task: computer_find_apps or computer_launch_app, then computer_find_elements, then computer_element_action (needs no focus). Screenshot only for visual content. Read "after" in an action\'s result before looking again. Verify the result. The user sees neither screenshots nor steps: answer with the result in a sentence or two, without listing actions.'
         : 'Windows app task: find the window with computer_find_apps, read it with computer_find_elements or computer_screenshot (hwnd). Read-only unless asked to change something.' +
           (params.mode === 'plan' ? ' Launch, control and input tools join once the plan is approved.' : '')
     );

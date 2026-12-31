@@ -1,5 +1,5 @@
 export const SCHEMA_VERSION = 7;
-export const SERVICE_VERSION = '0.8.2-agent9.2';
+export const SERVICE_VERSION = '0.9.0-agent9.8.10';
 
 export type PermissionMode = 'ask' | 'auto' | 'bypass';
 
@@ -290,6 +290,8 @@ export interface ContextBudgetConfig {
   preserveSteps?: number;
   reserveOutputTokens?: number;
   selectivePruning?: boolean;
+  /** One of DESKTOP_PROFILES. Kept here so a run needs no new column. */
+  desktopProfile?: string;
 }
 
 export type ToolProfileName =

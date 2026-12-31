@@ -38,12 +38,12 @@
 		{
 			key: 'autoAllowWritesInCwd',
 			label: 'Allow file writes inside working directory',
-			description: 'Auto-allow write_file and edit_file only when the target stays inside cwd (blocks .. escapes and sensitive paths).'
+			description: 'Auto-allow write_file and edit_file only when the target stays inside cwd (blocks .. escapes and sensitive paths). In Agent mode also simple PowerShell writes there, which have no undo; deleting, moving and renaming still prompt.'
 		},
 		{
 			key: 'autoAllowReadOnlyShell',
 			label: 'Read-only shell commands',
-			description: 'Allow non-destructive inspection commands & pipelines (no chaining, redirection, or substitution).'
+			description: 'Allow non-destructive inspection commands & pipelines (no chaining, redirection, or substitution). In Agent mode also chains of them, and PowerShell that only reads inside the working directory.'
 		},
 		{
 			key: 'autoAllowStaticRea',

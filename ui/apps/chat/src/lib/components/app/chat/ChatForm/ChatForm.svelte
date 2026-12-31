@@ -64,6 +64,7 @@
 		useChatFormVoice,
 		type VoiceRecorderLike
 	} from '#lib/hooks/use-chat-form-voice.svelte.ts';
+	import { useDictationKey } from '#lib/hooks/use-dictation-key.svelte.ts';
 	import { useSmoothHeight } from '#lib/hooks/use-smooth-height.svelte.ts';
 	import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 	import { managedAgentStore } from '#lib/stores/chat/managed-agent.svelte.ts';
@@ -113,6 +114,8 @@
 		showModelSelector?: boolean;
 		/** Writing the system message: the form takes the system message's dashed, muted look. */
 		systemMode?: boolean;
+		/** The dictation key pressed in any program records and sends here; one form on the page takes it. */
+		takesDictationKey?: boolean;
 
 		// Event Handlers
 		onAttachmentRemove?: (index: number) => void;
@@ -153,6 +156,7 @@
 		showBackgroundTasks = false,
 		showModelSelector = true,
 		systemMode = false,
+		takesDictationKey = false,
 		uploadedFiles = $bindable([]),
 		value = $bindable(''),
 		voiceRecorder
@@ -778,6 +782,13 @@
 
 	// A flow outside the chat, e.g. the models page returning to it, asks for the
 	// composer back. Focus on a frame of its own, once the route has settled.
+	// the row under the card shows whether the Agent Service runs
+	$effect(() => {
+		if (systemMode || managedAgentStore.composerMode === 'chat') return;
+
+		return untrack(() => managedAgentStore.watchHealth());
+	});
+
 	$effect(() => {
 		if (!uiStore.composerFocusRequested) return;
 
@@ -836,14 +847,14 @@
 	let isSendWaiting = $state(false);
 
 	/** Sends the message; dictated text that is still being refined is sent refined. */
-	async function submit() {
-		if (!canSubmit || disabled || hasLoadingAttachments || isSendWaiting) return;
+	async function submit(): Promise<boolean> {
+		if (!canSubmit || disabled || hasLoadingAttachments || isSendWaiting) return false;
 
 		// sending closes the directory picker first, so its `/cwd` command is not sent as text
 		if (pickers.isWorkingDirectoryPickerOpen) {
 			pickers.handleWorkingDirectoryClose();
 
-			if (!canSubmit) return;
+			if (!canSubmit) return false;
 		}
 
 		if (voice.isRefining) {
@@ -856,18 +867,35 @@
 				isSendWaiting = false;
 			}
 
-			if (!canSubmit || disabled || hasLoadingAttachments) return;
+			if (!canSubmit || disabled || hasLoadingAttachments) return false;
 		}
 
 		onSubmit?.();
+
+		return true;
 	}
 
 	/** Stops the recording and sends the message once its text or clip is in the form. */
-	async function handleStopAndSend() {
+	async function handleStopAndSend(): Promise<boolean> {
 		await voice.stop();
 		await tick();
-		await submit();
+
+		return submit();
 	}
+
+	useDictationKey({
+		discard: () => voice.cancel(),
+		isEnabled: () => takesDictationKey && voice.showButton,
+		isRecording: () => voice.isActive,
+		send: handleStopAndSend,
+		start: async () => {
+			if (micUnavailableReason) return false;
+
+			await voice.start();
+
+			return voice.isActive;
+		}
+	});
 
 	/** Enter and the send button: a running recording stops and goes with the message. */
 	function send() {
@@ -1342,7 +1370,11 @@
 								'mx-1 size-1.5 rounded-full',
 								managedAgentStore.serviceOnline ? 'bg-emerald-500' : 'bg-amber-500'
 							]}
-							title={managedAgentStore.serviceOnline ? 'Agent Service online' : 'Agent Service offline'}
+							title={managedAgentStore.serviceOnline === null
+								? 'Checking the Agent Service'
+								: managedAgentStore.serviceOnline
+									? 'Agent Service online'
+									: 'Agent Service offline'}
 						></span>
 					{/if}
 				</div>

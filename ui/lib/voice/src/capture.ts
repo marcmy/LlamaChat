@@ -70,6 +70,7 @@ export class VoiceCapture {
 	private handlePageHide = () => this.cancel();
 	private readonly history: LevelHistory;
 	private levelListeners = new Set<VoiceLevelsListener>();
+	private measureLevel: (() => void) | null = null;
 	private readonly options: VoiceCaptureOptions;
 	private partial: number[] = [];
 	private pcmListeners = new Set<VoicePcmListener>();
@@ -331,6 +332,7 @@ export class VoiceCapture {
 		if (!this.resampler || this.currentState !== VoiceCaptureState.RECORDING) return;
 
 		this.firstAudio?.();
+		this.measureLevel?.();
 
 		const resampled = this.resampler.process(block);
 
@@ -394,6 +396,8 @@ export class VoiceCapture {
 			cancelAnimationFrame(this.frame);
 			this.frame = null;
 		}
+
+		this.measureLevel = null;
 
 		const graph = this.graph;
 
@@ -465,32 +469,42 @@ export class VoiceCapture {
 		});
 	}
 
+	/**
+	 * Follows the input level. Asked on every frame, for a lively display, and with every block of
+	 * audio: browsers give a page behind other windows no frames, and pauses are found by level.
+	 */
 	private watchLevels(analyser: AnalyserNode): void {
 		const buffer = new Float32Array(analyser.fftSize);
 
 		let loudest = 0;
 		let last = performance.now();
 
-		const tick = (now: number) => {
-			if (!this.graph) return;
+		this.measureLevel = () => {
+			const now = performance.now();
 
 			analyser.getFloatTimeDomainData(buffer);
 			loudest = Math.max(loudest, rmsToLevel(rms(buffer)));
 
-			if (now - last >= this.levelsIntervalMs) {
-				const levels = this.history.push(loudest);
+			if (now - last < this.levelsIntervalMs) return;
 
-				loudest = 0;
-				last = now;
+			const levels = this.history.push(loudest);
 
-				for (const listener of this.levelListeners) listener(levels);
-			}
+			loudest = 0;
+			last = now;
 
+			for (const listener of this.levelListeners) listener(levels);
+		};
+
+		const tick = () => {
+			if (!this.graph) return;
+
+			this.measureLevel?.();
 			this.frame = requestAnimationFrame(tick);
 		};
 
 		this.frame = requestAnimationFrame(tick);
 	}
+
 }
 
 function graphSnapshot(graph: CaptureGraph): CaptureGraph {

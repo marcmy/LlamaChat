@@ -225,11 +225,17 @@ export function estimateMessageTokens(messages: Message[]): number {
   return total;
 }
 
-export function stripObsoleteMedia(messages: Message[], keepLatestImages = 2): Message[] {
+export function stripObsoleteMedia(
+  messages: Message[],
+  keepLatestImages = 2,
+  /** Pictures the user attached stay unless the context has overflowed: nothing can take them again. */
+  opts: { includeUserImages?: boolean } = {}
+): Message[] {
   const imageMsgIndices: number[] = [];
   for (let i = 0; i < messages.length; i++) {
     const content = messages[i].content;
     if (!Array.isArray(content)) continue;
+    if (messages[i].role === 'user' && !opts.includeUserImages) continue;
     const hasImg = content.some((p) => {
       const t = (p as unknown as { type?: string }).type;
       return t === 'image_url' || t === 'agent_attachment';
@@ -240,6 +246,7 @@ export function stripObsoleteMedia(messages: Message[], keepLatestImages = 2): M
 
   return messages.map((msg, idx) => {
     if (!Array.isArray(msg.content) || keepSet.has(idx)) return msg;
+    if (msg.role === 'user' && !opts.includeUserImages) return msg;
     const replaced: ContentPart[] = msg.content.map((part) => {
       const t = (part as unknown as { type?: string }).type;
       if (t === 'image_url' || t === 'agent_attachment') {
@@ -451,7 +458,7 @@ export function hardTrimForOverflow(
   targetTokens: number,
   originalGoal?: string
 ): Message[] {
-  const cleaned = stripObsoleteMedia(messages, 1);
+  const cleaned = stripObsoleteMedia(messages, 1, { includeUserImages: true });
   if (estimateMessageTokens(cleaned) <= targetTokens) return cleaned;
 
   let firstNonSystem = 0;
@@ -676,6 +683,8 @@ export function pruneStaleToolOutputs(params: {
   afterTokens: number;
   savedTokens: number;
   artifactIds: string[];
+  /** Where the history first differs: the model reads everything from here on again. -1 when nothing changed. */
+  firstPrunedIndex: number;
 } {
   const beforeTokens = estimateMessageTokens(params.messages);
   const preserveRecent = Math.max(0, params.preserveRecentToolCount ?? 2);
@@ -696,6 +705,7 @@ export function pruneStaleToolOutputs(params: {
   const nextMessages = [...params.messages];
   const artifactIds: string[] = [];
   let prunedCount = 0;
+  let firstPrunedIndex = -1;
 
   for (let i = 0; i < nextMessages.length; i++) {
     const msg = nextMessages[i];
@@ -744,6 +754,7 @@ export function pruneStaleToolOutputs(params: {
       tool_call_id: msg.tool_call_id,
       content: stub,
     };
+    if (firstPrunedIndex < 0) firstPrunedIndex = i;
     prunedCount++;
   }
 
@@ -755,7 +766,40 @@ export function pruneStaleToolOutputs(params: {
     afterTokens,
     savedTokens: Math.max(0, beforeTokens - afterTokens),
     artifactIds,
+    firstPrunedIndex,
   };
+}
+
+/** A token of a picture takes about this many times as long to read again as one of text: it is encoded on the CPU. */
+const IMAGE_REREAD_WEIGHT = 12;
+/** An early edit has to free at least this share of what the model must then read again. */
+const MIN_SAVING_SHARE = 0.25;
+
+/**
+ * Whether shortening old messages before the context is full pays off. The model keeps what it has
+ * read only up to the first changed message. Once, 5,000 tokens saved near the start of a run cost
+ * eleven silent minutes, because 36 screenshots behind them had to be read again.
+ */
+export function isEarlyPruneWorthwhile(
+  messages: Message[],
+  pruned: { firstPrunedIndex: number; savedTokens: number }
+): boolean {
+  if (pruned.firstPrunedIndex < 0) return false;
+  let cost = 0;
+  for (const msg of messages.slice(pruned.firstPrunedIndex)) {
+    const images = imagePartCount(msg);
+    const imageTokens = images * IMAGE_ESTIMATE_TOKENS;
+    cost += Math.max(0, estimateMessageTokens([msg]) - imageTokens) + imageTokens * IMAGE_REREAD_WEIGHT;
+  }
+  return pruned.savedTokens >= (cost - pruned.savedTokens) * MIN_SAVING_SHARE;
+}
+
+export function imagePartCount(msg: Message): number {
+  if (!Array.isArray(msg.content)) return 0;
+  return msg.content.filter((part) => {
+    const { type } = part as unknown as { type?: string };
+    return type === 'image_url' || type === 'agent_attachment';
+  }).length;
 }
 
 export function applyContextControlsForInference(

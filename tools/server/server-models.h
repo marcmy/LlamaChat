@@ -90,6 +90,7 @@ struct server_model_meta {
     int exit_code = 0; // exit code of the model instance process (only valid if status == FAILED)
     int stop_timeout = 0; // seconds to wait before force-killing the model instance during shutdown
     bool hidden = false; // hidden from GET /models, but still accept if requested
+    bool max_exempt = false; // models-max-exempt: outside --models-max, never unloaded to make room
     json architecture = server_model_architecture_json(false, false, false, {"text"});
     uint32_t n_ctx_train = 0; // trained context, read from the GGUF metadata; 0 when unknown
 
@@ -257,12 +258,17 @@ private:
             return meta.is_running();
         }
 
+        // occupies one of the --models-max slots; an exempt model runs beside them
+        bool counts_to_max() const {
+            return occupies_slot() && !meta.max_exempt;
+        }
+
         bool can_proxy() const {
             return subproc && meta.is_running();
         }
 
         bool can_evict() const {
-            return req_count == 0 && meta.is_ready_or_sleep();
+            return req_count == 0 && meta.is_ready_or_sleep() && !meta.max_exempt;
         }
 
         // ask the child to exit (it handles the command on its stdin, see server_role::setup)

@@ -625,6 +625,7 @@ export { default as ChatFormSystemMessageAttachment } from './ChatForm/ChatFormS
  */
 export { default as ChatFormSystemMessageChip } from './ChatForm/ChatFormSystemMessageChip.svelte';
 /** Approvals for the rest of the run, next to Approve and Deny, when the service offers them. */
+export { default as ChatAgentDiagnostics } from './ChatAgentDiagnostics.svelte';
 export { default as ChatAgentGrantButtons } from './ChatAgentGrantButtons.svelte';
 export { default as ChatAgentPanel } from './ChatAgentPanel.svelte';
 export { default as ChatWorkspacePanel } from './ChatWorkspacePanel.svelte';

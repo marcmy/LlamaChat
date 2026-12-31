@@ -29,7 +29,7 @@ static bool check_inputs(bool coupled) {
     GGML_ASSERT(backend);
     ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
     GGML_ASSERT(buf);
-    constexpr float sentinel = 12345.0f;
+    static constexpr float sentinel = 12345.0f;
     for (auto * t : {q, k, d}) {
         std::vector<float> fill(ggml_nelements(t), sentinel);
         ggml_backend_tensor_set(t, fill.data(), 0, ggml_nbytes(t));

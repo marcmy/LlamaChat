@@ -412,6 +412,11 @@ static void check_router_options(const common_preset & preset, const common_para
     }
 }
 
+static bool is_max_exempt(const common_preset & preset) {
+    std::string val;
+    return preset.get_option(COMMON_ARG_PRESET_MODELS_MAX_EXEMPT, val) && common_arg_utils::is_truthy(val);
+}
+
 static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
     for (const char * key : ROUTER_RESERVED_ARGS) {
         preset.unset_option(key);
@@ -907,8 +912,12 @@ void server_models::load_models() {
 
     // overlay router's own CLI args on top of every model preset so that
     // e.g. `llama-server --temp 0` is honoured by all child processes
+    // a model outside --models-max is a helper of another kind than the models those args are meant for
+    // (e.g. speech-to-text on the CPU beside a chat model), so its own section is all it gets
     for (auto & [name, preset] : final_presets) {
-        preset.merge(base_preset);
+        if (!is_max_exempt(preset)) {
+            preset.merge(base_preset);
+        }
     }
 
     auto get_source = [&](const std::string & name) {
@@ -992,6 +1001,11 @@ void server_models::load_models() {
             }
         }
     };
+    auto apply_max_exempt = [&]() {
+        for (auto & [name, inst] : mapping) {
+            inst.meta.max_exempt = is_max_exempt(inst.meta.preset);
+        }
+    };
     auto apply_hidden = [&]() {
         for (auto & [name, inst] : mapping) {
             inst.meta.hidden = hidden_models.count(name) > 0;
@@ -1035,6 +1049,7 @@ void server_models::load_models() {
             add_model(std::move(meta));
         }
         apply_stop_timeout();
+        apply_max_exempt();
         apply_hidden();
         log_available_models();
         sched->measure_unmeasured(lk);
@@ -1042,16 +1057,18 @@ void server_models::load_models() {
         // skipped on reload, see startup_models
         if (startup_models.has_value()) {
             std::vector<std::string> models_to_load;
+            size_t n_counted = 0;
             for (const auto & [name, inst] : mapping) {
                 std::string val;
                 if (inst.meta.preset.get_option(COMMON_ARG_PRESET_LOAD_ON_STARTUP, val) && common_arg_utils::is_truthy(val)) {
                     models_to_load.push_back(name);
+                    n_counted += inst.meta.max_exempt ? 0 : 1;
                 }
             }
-            if ((int)models_to_load.size() > base_params.models_max) {
+            if ((int) n_counted > base_params.models_max) {
                 throw std::runtime_error(string_format(
                     "number of models to load on startup (%zu) exceeds models_max (%d)",
-                    models_to_load.size(), base_params.models_max));
+                    n_counted, base_params.models_max));
             }
 
             // to be lazy-loaded after main() setup phase is completed
@@ -1192,6 +1209,7 @@ void server_models::load_models() {
         }
 
         apply_stop_timeout();
+        apply_max_exempt();
         apply_hidden();
         sched->measure_unmeasured(lk);
 
@@ -2733,6 +2751,10 @@ void server_models_routes::init_routes() {
             }
             if (context_length > 0) {
                 model_info["context_length"] = context_length;
+            }
+
+            if (meta.max_exempt) {
+                model_info["models_max_exempt"] = true; // loading it unloads no other model
             }
 
             if (models.sched->memory_enabled()) {

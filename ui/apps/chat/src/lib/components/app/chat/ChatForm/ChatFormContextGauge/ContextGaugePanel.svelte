@@ -155,6 +155,10 @@
 
 		<ContextGaugeBreakdown parts={breakdown.parts} used={breakdown.used} />
 
+		{#if gauge.readingNote}
+			<p class="text-caption text-muted-foreground">{gauge.readingNote}</p>
+		{/if}
+
 		{#if breakdown.toolsNote}
 			<p class="text-caption text-muted-foreground">{breakdown.toolsNote}</p>
 		{/if}

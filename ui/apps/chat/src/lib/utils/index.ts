@@ -302,6 +302,7 @@ export { detectThinkingSupport } from './chat-template-thinking-detector';
 // Agentic content utilities (structured section derivation)
 export {
 	deriveAgenticSections,
+	markRunningCalls,
 	buildAssistantRawOutput,
 	parseToolResultWithMedia,
 	splitSearchSummaryList,

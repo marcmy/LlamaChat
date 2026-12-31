@@ -2,6 +2,7 @@
  * Pure, argument-aware auto-approval policy engine for tool calls.
  * No Svelte or DOM dependencies so it stays straightforward to unit test.
  */
+import { isPowerShellAllowed, type PowerShellRules,powerShellScriptOf } from './powershell-policy.ts';
 
 export type PermissionRuleSuggestion =
 	| { kind: 'shell_prefix'; value: string; label: string }
@@ -27,7 +28,25 @@ export interface ToolAutoApprovalPolicy {
 	sensitivePathPatterns: string[];
 }
 
+export interface ShellCheckOptions {
+	/**
+	 * Judge every command of a chain (`cd src && type a.ts & dir`) on its own instead of asking about
+	 * any chain. For a caller that runs what is allowed without looking for programs in the folder
+	 * the chain moves to.
+	 */
+	chains?: boolean;
+	/** Beginnings of commands the user allowed for this run. */
+	runPrefixes?: readonly string[];
+}
+
 export interface ToolPolicyEvaluation {
+	/** Allowing commands that begin like this would be enough to run this one. */
+	runPrefixes?: string[];
+	/**
+	 * Files an allowed command writes, by full path. Their names are in the working directory; whether a
+	 * link leads out of it is for the caller to see.
+	 */
+	writes?: string[];
 	action: 'allow' | 'ask';
 	reason: string;
 	flaggedReason?: string;
@@ -434,6 +453,7 @@ const READ_ONLY_SHELL_COMMANDS: ReadonlySet<string> = new Set([
 	'hostname',
 	'ver',
 	'echo',
+	'echo.',
 	'fc',
 	'comp',
 	'tree',
@@ -498,7 +518,6 @@ const READ_ONLY_SHELL_COMMANDS: ReadonlySet<string> = new Set([
 	'cut',
 	'tr'
 ]);
-
 const SAFE_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
 	'status',
 	'diff',
@@ -512,7 +531,6 @@ const SAFE_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
 	'blame',
 	'shortlog'
 ]);
-
 const GENERIC_SHELL_WRAPPERS: ReadonlySet<string> = new Set([
 	'cmd',
 	'cmd.exe',
@@ -529,7 +547,6 @@ const GENERIC_SHELL_WRAPPERS: ReadonlySet<string> = new Set([
 	'node',
 	'node.exe'
 ]);
-
 const MULTI_TOKEN_SUGGESTION_PREFIXES: ReadonlySet<string> = new Set([
 	'git',
 	'npm',
@@ -546,7 +563,6 @@ const MULTI_TOKEN_SUGGESTION_PREFIXES: ReadonlySet<string> = new Set([
 	'kubectl',
 	'certutil'
 ]);
-
 const DETAIL_MAX_CHARS = 600;
 
 export const SKILLS_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
@@ -636,22 +652,22 @@ export const TOR_BROWSER_INTERACTIVE_TOOLS: ReadonlySet<string> = new Set([
 
 export function createDefaultToolAutoApprovalPolicy(): ToolAutoApprovalPolicy {
 	return {
-		enabled: true,
-		autoAllowSafeReads: true,
-		restrictReadsToCwd: false,
-		autoAllowWritesInCwd: false,
-		autoAllowReadOnlyShell: true,
-		autoAllowStaticRea: true,
-		autoAllowBraveSearch: true,
-		autoAllowTorReadOnly: false,
-		autoAllowTorBrowserInteractive: false,
-		autoAllowBackgroundTaskRead: true,
-		autoAllowSkills: true,
-		autoAllowComputerReadOnly: true,
-		autoAllowComputerInput: false,
-		allowedShellPrefixes: [],
 		allowedMcpSubTools: [],
+		allowedShellPrefixes: [],
+		autoAllowBackgroundTaskRead: true,
+		autoAllowBraveSearch: true,
+		autoAllowComputerInput: false,
+		autoAllowComputerReadOnly: true,
+		autoAllowReadOnlyShell: true,
+		autoAllowSafeReads: true,
+		autoAllowSkills: true,
+		autoAllowStaticRea: true,
+		autoAllowTorBrowserInteractive: false,
+		autoAllowTorReadOnly: false,
+		autoAllowWritesInCwd: false,
 		deniedShellPatterns: [...DEFAULT_DENIED_SHELL_PATTERNS],
+		enabled: true,
+		restrictReadsToCwd: false,
 		sensitivePathPatterns: [...DEFAULT_SENSITIVE_PATH_PATTERNS]
 	};
 }
@@ -690,37 +706,37 @@ export function normalizeToolAutoApprovalPolicy(raw: unknown): ToolAutoApprovalP
 	const obj = raw as Record<string, unknown>;
 
 	return {
-		enabled: readBoolean(obj.enabled, defaults.enabled),
-		autoAllowSafeReads: readBoolean(obj.autoAllowSafeReads, defaults.autoAllowSafeReads),
-		restrictReadsToCwd: readBoolean(obj.restrictReadsToCwd, defaults.restrictReadsToCwd),
-		autoAllowWritesInCwd: readBoolean(obj.autoAllowWritesInCwd, defaults.autoAllowWritesInCwd),
-		autoAllowReadOnlyShell: readBoolean(
-			obj.autoAllowReadOnlyShell,
-			defaults.autoAllowReadOnlyShell
-		),
-		autoAllowStaticRea: readBoolean(obj.autoAllowStaticRea, defaults.autoAllowStaticRea),
-		autoAllowBraveSearch: readBoolean(obj.autoAllowBraveSearch, defaults.autoAllowBraveSearch),
-		autoAllowTorReadOnly: readBoolean(obj.autoAllowTorReadOnly, defaults.autoAllowTorReadOnly),
-		autoAllowTorBrowserInteractive: readBoolean(
-			obj.autoAllowTorBrowserInteractive,
-			defaults.autoAllowTorBrowserInteractive
-		),
+		allowedMcpSubTools: readStringArray(obj.allowedMcpSubTools, defaults.allowedMcpSubTools),
+		allowedShellPrefixes: readStringArray(obj.allowedShellPrefixes, defaults.allowedShellPrefixes),
 		autoAllowBackgroundTaskRead: readBoolean(
 			obj.autoAllowBackgroundTaskRead,
 			defaults.autoAllowBackgroundTaskRead
 		),
-		autoAllowSkills: readBoolean(obj.autoAllowSkills, defaults.autoAllowSkills),
-		autoAllowComputerReadOnly: readBoolean(
-			obj.autoAllowComputerReadOnly,
-			defaults.autoAllowComputerReadOnly
-		),
+		autoAllowBraveSearch: readBoolean(obj.autoAllowBraveSearch, defaults.autoAllowBraveSearch),
 		autoAllowComputerInput: readBoolean(
 			obj.autoAllowComputerInput,
 			defaults.autoAllowComputerInput
 		),
-		allowedShellPrefixes: readStringArray(obj.allowedShellPrefixes, defaults.allowedShellPrefixes),
-		allowedMcpSubTools: readStringArray(obj.allowedMcpSubTools, defaults.allowedMcpSubTools),
+		autoAllowComputerReadOnly: readBoolean(
+			obj.autoAllowComputerReadOnly,
+			defaults.autoAllowComputerReadOnly
+		),
+		autoAllowReadOnlyShell: readBoolean(
+			obj.autoAllowReadOnlyShell,
+			defaults.autoAllowReadOnlyShell
+		),
+		autoAllowSafeReads: readBoolean(obj.autoAllowSafeReads, defaults.autoAllowSafeReads),
+		autoAllowSkills: readBoolean(obj.autoAllowSkills, defaults.autoAllowSkills),
+		autoAllowStaticRea: readBoolean(obj.autoAllowStaticRea, defaults.autoAllowStaticRea),
+		autoAllowTorBrowserInteractive: readBoolean(
+			obj.autoAllowTorBrowserInteractive,
+			defaults.autoAllowTorBrowserInteractive
+		),
+		autoAllowTorReadOnly: readBoolean(obj.autoAllowTorReadOnly, defaults.autoAllowTorReadOnly),
+		autoAllowWritesInCwd: readBoolean(obj.autoAllowWritesInCwd, defaults.autoAllowWritesInCwd),
 		deniedShellPatterns: readStringArray(obj.deniedShellPatterns, defaults.deniedShellPatterns),
+		enabled: readBoolean(obj.enabled, defaults.enabled),
+		restrictReadsToCwd: readBoolean(obj.restrictReadsToCwd, defaults.restrictReadsToCwd),
 		sensitivePathPatterns: readStringArray(
 			obj.sensitivePathPatterns,
 			defaults.sensitivePathPatterns
@@ -868,6 +884,7 @@ function matchesSingleSensitivePattern(normalizedLower: string, pattern: string)
 	const cleanedSegments = normalizedLower.split('/').map((seg, idx) => {
 		// Preserve Windows drive prefix like "c:"
 		if (idx === 0 && /^[a-z]:$/.test(seg)) return seg;
+
 		return stripWindowsAdsAndTrailing(seg);
 	});
 	const cleanedPath = cleanedSegments.join('/');
@@ -943,10 +960,12 @@ function hasUnsafeOutsideQuotes(text: string): boolean {
 		const ch = text[i];
 
 		if (ch === '\r' || ch === '\n' || ch === '^' || ch === '%' || ch === '!') return true;
+
 		if (ch === '\\' && text[i + 1] === '"') return true;
 
 		if (ch === '"') {
 			inDouble = !inDouble;
+
 			continue;
 		}
 
@@ -954,6 +973,7 @@ function hasUnsafeOutsideQuotes(text: string): boolean {
 			if (ch === '`' || (ch === '$' && (text[i + 1] === '(' || text[i + 1] === '{'))) {
 				return true;
 			}
+
 			continue;
 		}
 
@@ -988,6 +1008,7 @@ function unwrapSingleCmdWrapper(command: string): string {
 	if (!match) return trimmed;
 
 	const inner = match[1];
+
 	// Ensure the closing quote at the end truly pairs with the opening quote after /c
 	// rather than ending an earlier quoted segment followed by another command.
 	let quoteOpen = true;
@@ -997,6 +1018,7 @@ function unwrapSingleCmdWrapper(command: string): string {
 
 		if (ch === '\\' && inner[i + 1] === '"') {
 			i++;
+
 			continue;
 		}
 
@@ -1017,77 +1039,107 @@ function unwrapSingleCmdWrapper(command: string): string {
 interface ShellScanResult {
 	unsafe: boolean;
 	segments: string[];
+	/** The segments by command of a chain; a single one without a chain. */
+	pipelines?: string[][];
 }
 
-function scanAndSplitPipeline(command: string): ShellScanResult {
+function scanAndSplitPipeline(command: string, chains = false): ShellScanResult {
 	// cmd.exe parser-accurate scanning (SEC-001):
 	// Single quotes (') and backslash-escaped quotes (\") are NOT delimiters in cmd.exe.
 	// Caret (^), percent (%), bang (!), CR/LF, and parens are rejected outside/inside quotes
 	// because cmd.exe expands %VAR%, !VAR!, and ^ escapes even inside unquoted or mixed contexts.
 	let inDouble = false;
 	let current = '';
+	let pipeline: string[] = [];
+
+	const pipelines: string[][] = [pipeline];
 	const segments: string[] = [];
+	const endSegment = () => {
+		segments.push(current.trim());
+		pipeline.push(current.trim());
+		current = '';
+	};
 
 	for (let i = 0; i < command.length; i++) {
 		const ch = command[i];
 
 		if (ch === '\r' || ch === '\n' || ch === '^' || ch === '%' || ch === '!') {
-			return { unsafe: true, segments: [] };
+			return { segments: [], unsafe: true };
 		}
 
 		// Reject backslash immediately before double quote (cmd.exe parser differential vs POSIX/JS)
 		if (ch === '\\' && command[i + 1] === '"') {
-			return { unsafe: true, segments: [] };
+			return { segments: [], unsafe: true };
 		}
 
 		if (ch === '"') {
 			inDouble = !inDouble;
 			current += ch;
+
 			continue;
 		}
 
 		if (inDouble) {
 			if (ch === '`' || (ch === '$' && (command[i + 1] === '(' || command[i + 1] === '{'))) {
-				return { unsafe: true, segments: [] };
+				return { segments: [], unsafe: true };
 			}
+
 			current += ch;
+
 			continue;
 		}
 
 		// Reject single-quoted segments containing cmd.exe metacharacters (cmd.exe does not protect them)
 		if (ch === "'") {
 			const nextQuote = command.indexOf("'", i + 1);
+
 			if (nextQuote === -1) {
 				// Leave unmatched apostrophes conservatively allowed only if no metachar follows; scanner checks rest.
 				current += ch;
+
 				continue;
 			}
+
 			const inside = command.slice(i + 1, nextQuote);
+
 			if (/[&|;<>^%!`$\r\n()]/.test(inside)) {
-				return { unsafe: true, segments: [] };
+				return { segments: [], unsafe: true };
 			}
+
 			current += command.slice(i, nextQuote + 1);
 			i = nextQuote;
+
 			continue;
 		}
 
 		if (ch === ';' || ch === '<' || ch === '`' || ch === '(' || ch === ')' || ch === '$') {
-			return { unsafe: true, segments: [] };
+			return { segments: [], unsafe: true };
+		}
+
+		if (chains && (ch === '&' || (ch === '|' && command[i + 1] === '|'))) {
+			// a & b, a && b, a || b: any of them may run, so each has to pass
+			if (command[i + 1] === ch) i++;
+
+			endSegment();
+			pipeline = [];
+			pipelines.push(pipeline);
+
+			continue;
 		}
 
 		if (ch === '|') {
 			if (command[i + 1] === '|') {
-				return { unsafe: true, segments: [] };
+				return { segments: [], unsafe: true };
 			}
 
-			segments.push(current.trim());
-			current = '';
+			endSegment();
+
 			continue;
 		}
 
 		if (ch === '&') {
 			// && chaining or stray backgrounding & is unsafe (2>&1 is handled below)
-			return { unsafe: true, segments: [] };
+			return { segments: [], unsafe: true };
 		}
 
 		if (ch === '2' && command.slice(i, i + 4) === '2>&1') {
@@ -1096,6 +1148,7 @@ function scanAndSplitPipeline(command: string): ShellScanResult {
 
 			if (/\s/.test(prev) && /[\s|]/.test(next)) {
 				i += 3;
+
 				continue;
 			}
 		}
@@ -1105,32 +1158,34 @@ function scanAndSplitPipeline(command: string): ShellScanResult {
 
 			if (/\s/.test(prev)) {
 				i += 4;
+
 				continue;
 			}
 		}
 
 		if (ch === '>') {
-			return { unsafe: true, segments: [] };
+			return { segments: [], unsafe: true };
 		}
 
 		current += ch;
 	}
 
 	if (inDouble) {
-		return { unsafe: true, segments: [] };
+		return { segments: [], unsafe: true };
 	}
 
-	segments.push(current.trim());
+	endSegment();
 
 	if (segments.some((seg) => !seg)) {
-		return { unsafe: true, segments: [] };
+		return { segments: [], unsafe: true };
 	}
 
-	return { unsafe: false, segments };
+	return { pipelines, segments, unsafe: false };
 }
 
 function tokenizeCommand(segment: string): string[] {
 	const tokens: string[] = [];
+
 	let current = '';
 	let inDouble = false;
 	let inToken = false;
@@ -1141,11 +1196,13 @@ function tokenizeCommand(segment: string): string[] {
 		if (ch === '"') {
 			inDouble = !inDouble;
 			inToken = true;
+
 			continue;
 		}
 
 		if (inDouble) {
 			current += ch;
+
 			continue;
 		}
 
@@ -1155,6 +1212,7 @@ function tokenizeCommand(segment: string): string[] {
 				current = '';
 				inToken = false;
 			}
+
 			continue;
 		}
 
@@ -1173,6 +1231,442 @@ function normalizeExecutableName(raw: string): string {
 	return base.toLowerCase().replace(/\.exe$/, '');
 }
 
+/** A program by its full path in a folder that only an administrator can write to. */
+function isInstalledProgram(file: string): boolean {
+	return /^[a-z]:\/(?:windows|program files(?: \(x86\))?)\//i.test(normalizeFsPath(file));
+}
+
+/** The folder a `cd` goes to, '' for a bare `cd`, null for anything else or a folder that cannot be told. */
+function changeDirectoryTarget(segment: string): string | null {
+	const match = segment.match(/^(?:cd|chdir)(?=$|[\s.\\/])(?:\s*\/d(?=\s))?\s*(.*)$/i);
+
+	if (!match) return null;
+
+	const target = match[1].replace(/"/g, '').trim();
+
+	// wildcards and short names hide the folder; a network folder would be contacted
+	return /[*?~]|^[\\/]{2}/.test(target) || target.startsWith('/') ? null : target;
+}
+
+/** Programs that run whatever they are given, or can delete or publish: never allowed by name for a run. */
+const NEVER_FOR_A_RUN: ReadonlySet<string> = new Set(
+	(
+		'cmd powershell pwsh sh bash zsh wsl busybox start call for if else do set env xargs forfiles ' +
+		'runas sudo gsudo conhost explorer wmic msbuild robocopy rclone docker podman kubectl gh aws az ' +
+		'gcloud adb setx mklink subst doskey vssadmin wevtutil bcdedit cipher fsutil certutil pushd popd'
+	).split(' ')
+);
+const NEVER_SUBCOMMANDS: ReadonlySet<string> = new Set(
+	(
+		'publish unpublish uninstall un remove rm delete prune clean install i ci add exec dlx x link ' +
+		'login logout token owner deprecate config cache nuget push get'
+	).split(' ')
+);
+const GIT_SUBCOMMANDS_FOR_A_RUN: ReadonlySet<string> = new Set(['add', 'fetch']);
+
+/** What to allow for a run so that this command does not ask again; undefined when nothing narrow fits. */
+function runPrefixOf(segment: string): string | undefined {
+	const tokens = tokenizeCommand(segment);
+	const name = normalizeExecutableName(tokens[0] ?? '').replace(/\.(?:bat|cmd|com)$/, '');
+
+	if (!name || NEVER_FOR_A_RUN.has(name)) return undefined;
+
+	// `cmd/c x` and `@cmd` are cmd too
+	if (!/^[\w.\\:-]+$/.test(tokens[0])) return undefined;
+
+	if (!MULTI_TOKEN_SUGGESTION_PREFIXES.has(name)) return tokens[0];
+
+	// `git -C folder push` would pass for `git`: only `npm test` and the like can be allowed
+	const subcommand = tokens[1]?.toLowerCase() ?? '';
+
+	if (!/^[a-z][\w:.-]*$/.test(subcommand)) return undefined;
+
+	if (
+		name === 'git'
+			? !GIT_SUBCOMMANDS_FOR_A_RUN.has(subcommand)
+			: NEVER_SUBCOMMANDS.has(subcommand)
+	) {
+		return undefined;
+	}
+
+	// one script by its name, not every script
+	if (subcommand === 'run' || subcommand === 'run-script') {
+		return /^[\w:.-]+$/.test(tokens[2] ?? '') && !tokens[2].startsWith('-')
+			? tokens.slice(0, 3).join(' ')
+			: undefined;
+	}
+
+	return `${tokens[0]} ${tokens[1]}`;
+}
+
+/** Judges a chain by its commands, each in the folders the ones before it may have moved to. */
+function evaluateShellChain(
+	command: string,
+	detail: string,
+	policy: ToolAutoApprovalPolicy,
+	cwd: string | undefined,
+	runPrefixes: readonly string[]
+): ToolPolicyEvaluation {
+	const { pipelines = [], unsafe } = scanAndSplitPipeline(command, true);
+
+	if (unsafe) {
+		return {
+			action: 'ask',
+			detail,
+			reason: 'Shell command uses redirection, variables or substitution'
+		};
+	}
+
+	const allowed = [...policy.allowedShellPrefixes, ...runPrefixes];
+	const missing = new Set<string>();
+
+	let folders = [cwd ?? ''];
+	let isOfferable = true;
+	let needsApproval = false;
+
+	for (const segments of pipelines) {
+		const target = segments.length === 1 ? changeDirectoryTarget(segments[0]) : null;
+
+		if (target !== null) {
+			// a cd can fail and the chain go on, so the folder before it still counts
+			if (target) {
+				folders = [
+					...new Set([...folders, ...folders.map((folder) => resolveAgainstCwd(target, folder))])
+				];
+			}
+
+			const sensitive = folders
+				.map((folder) => matchesSensitivePath(folder, undefined, policy.sensitivePathPatterns))
+				.find(Boolean);
+
+			if (sensitive || folders.length > 16) {
+				return {
+					action: 'ask',
+					detail,
+					...(sensitive ? { flaggedReason: `References sensitive path: "${sensitive}"` } : {}),
+					reason: 'Sensitive path referenced'
+				};
+			}
+
+			continue;
+		}
+
+		for (const folder of folders) {
+			const sensitive = segments
+				.map((segment) =>
+					commandReferencesSensitivePath(segment, folder, policy.sensitivePathPatterns)
+				)
+				.find(Boolean);
+
+			if (sensitive) {
+				return {
+					action: 'ask',
+					detail,
+					flaggedReason: `References sensitive path: "${sensitive}"`,
+					reason: 'Sensitive path referenced'
+				};
+			}
+		}
+
+		const isReadOnly = (segment: string) =>
+			policy.autoAllowReadOnlyShell &&
+			isReadOnlySegment(segment) &&
+			!(pipelines.length > 1 && /(?:^|[\s"])\\\\[^\\\s]+\\/.test(segment));
+
+		if (segments.every(isReadOnly)) continue;
+
+		const isRestReadOnly = segments.slice(1).every(isReadOnly);
+
+		if (isRestReadOnly && matchesAllowedShellPrefix(segments[0], allowed)) continue;
+
+		needsApproval = true;
+
+		const prefix = isRestReadOnly ? runPrefixOf(segments[0]) : undefined;
+
+		if (prefix && matchesAllowedShellPrefix(segments[0], [prefix])) missing.add(prefix);
+		else isOfferable = false;
+	}
+
+	if (!needsApproval) return { action: 'allow', reason: 'Every command is read-only or allowed' };
+
+	const suggestion = pipelines.length === 1 ? extractShellRulePrefix(command) : undefined;
+
+	return {
+		action: 'ask',
+		detail,
+		reason: 'Shell command requires confirmation',
+		...(suggestion ? { ruleSuggestion: suggestion } : {}),
+		...(isOfferable ? { runPrefixes: [...missing] } : {})
+	};
+}
+
+/** What the PowerShell reader knows about on its own; any other denied pattern still counts. */
+const READ_BY_POWERSHELL_RULES: ReadonlySet<string> = new Set([
+	'powershell',
+	'pwsh',
+	'set-content',
+	'add-content',
+	'out-file',
+	'new-item'
+]);
+const RESERVED_DEVICE = /^(?:con|prn|aux|nul|clock\$|conin\$|conout\$|com\d|lpt\d)(?:\.|$)/i;
+
+/**
+ * Splits a line with PowerShell in it as cmd.exe does, for which every `"` opens or closes, also the one
+ * of `\"`. Null for what cmd.exe would replace or what goes to a file.
+ */
+function splitPowerShellLine(command: string): string[][] | null {
+	if (command.length > 8000 || /[\r\n!]/.test(command)) return null;
+
+	// `%name%` is replaced, in quotes too. `% { $_ } | % { $_ }` names nothing
+	const between = command.split('%').slice(1, -1);
+
+	if (between.some((name) => !name.split(':')[0].includes('{'))) return null;
+
+	const pipelines: string[][] = [[]];
+
+	let current = '';
+	let inQuotes = false;
+
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+
+		if (ch === '"') inQuotes = !inQuotes;
+
+		if (inQuotes || ch === '"') {
+			current += ch;
+
+			continue;
+		}
+
+		if (/^2>(?:&1|nul)(?=[\s|&]|$)/i.test(command.slice(i, i + 6)) && /\s$/.test(current)) {
+			i += command[i + 2] === '&' ? 3 : 4;
+
+			continue;
+		}
+
+		if (ch === '<' || ch === '>' || ch === '^') return null;
+
+		if (ch !== '&' && ch !== '|') {
+			current += ch;
+
+			continue;
+		}
+
+		pipelines.at(-1)?.push(current.trim());
+		current = '';
+
+		if (ch === '&' || command[i + 1] === '|') pipelines.push([]);
+
+		if (command[i + 1] === ch) i++;
+	}
+
+	pipelines.at(-1)?.push(current.trim());
+
+	return inQuotes || pipelines.flat().some((segment) => !segment) ? null : pipelines;
+}
+
+/** Whether a path is one that can be judged by its name: no other drive, stream, device or short name. */
+function isPlainPath(path: string): boolean {
+	const inDrive = path.replace(/^[a-z]:(?=[\\/])/i, '');
+
+	return (
+		!/[:<>"|]/.test(inDrive) &&
+		!inDrive.startsWith('~') &&
+		!inDrive
+			.split(/[\\/]/)
+			.some(
+				(part) =>
+					(part !== '.' && part !== '..' && /[. ]$/.test(part)) ||
+					part.startsWith(' ') ||
+					/~\d/.test(part) ||
+					RESERVED_DEVICE.test(part)
+			)
+	);
+}
+
+function globMatches(glob: string, name: string): boolean {
+	// a set of letters is taken for any of them
+	const pattern = escapeRegExp(glob.replace(/\[[^\]]*\]?/g, '?')).replace(/\\\*/g, '.*').replace(/\\\?/g, '.?');
+
+	return new RegExp(`^${pattern}$`, 'i').test(name);
+}
+
+/** The name Windows may also know a file by, which its filters look at too: `ENV~1` for `.env`. */
+function shortNameOf(name: string): string {
+	const [base, ...rest] = name.replace(/^\.+/, '').split('.');
+	const extension = rest.at(-1);
+
+	return `${base.slice(0, 6)}~1${extension ? `.${extension.slice(0, 3)}` : ''}`;
+}
+
+/** What PowerShell may do in these folders. New folders and written files are added to the lists. */
+function powerShellRules(
+	policy: ToolAutoApprovalPolicy,
+	cwd: string,
+	folders: string[],
+	writes: Set<string>
+): PowerShellRules {
+	const patterns = policy.sensitivePathPatterns;
+	const isInside = (path: string) =>
+		isPlainPath(path) && folders.every((folder) => isPathInsideCwd(resolveAgainstCwd(path, folder), cwd));
+	const isReadable = (path: string) =>
+		isInside(path) && !folders.some((folder) => matchesSensitivePath(path, folder, patterns));
+
+	return {
+		enter(path) {
+			if (!isReadable(path)) return false;
+
+			for (const folder of [...folders]) {
+				const target = resolveAgainstCwd(path, folder);
+
+				if (!folders.includes(target)) folders.push(target);
+			}
+
+			return folders.length <= 16;
+		},
+		isGitReadOnly: (command) => isReadOnlySegment(command) && !/\s-C(?:\s|$)/.test(command),
+		isInside,
+		isReadable,
+		isSensitive: (text) =>
+			matchesSensitivePath(text, undefined, patterns) !== null ||
+			text
+				.split(/[\s'"`,;|(){}=:@]+/)
+				.some((part) => matchesSensitivePath(part, undefined, patterns) !== null),
+		isWritable(path) {
+			if (!policy.autoAllowWritesInCwd || !isReadable(path)) return false;
+
+			for (const folder of folders) {
+				const target = resolveAgainstCwd(path, folder);
+
+				// git runs what its own files say
+				if (isPathInsideCwd(cwd, target) || /\/\.git(?:\/|$)/i.test(target)) return false;
+
+				writes.add(target);
+			}
+
+			return true;
+		},
+		matchesSensitiveName: (glob) =>
+			// for Windows `.` and `*.` and nothing at all match more than they say
+			!/[a-z0-9_]/i.test(glob) ||
+			/~|[. ]$/.test(glob) ||
+			patterns
+				.map((pattern) => pattern.trim())
+				.filter((name) => name && !/[\\/]/.test(name))
+				.flatMap((name) => (name === '.env' ? [name, '.env.local'] : [name]))
+				.some((name) => globMatches(glob, name) || globMatches(glob, shortNameOf(name)))
+	};
+}
+
+/**
+ * Allows a line with PowerShell in it when all of it only reads in the working directory, or also writes
+ * there and the user allowed that. Null leaves it to the other rules, by which PowerShell always asks.
+ */
+function evaluatePowerShellLine(
+	command: string,
+	policy: ToolAutoApprovalPolicy,
+	cwd: string | undefined
+): ToolPolicyEvaluation | null {
+	if (!policy.autoAllowReadOnlyShell || !cwd?.trim() || !/\b(?:powershell|pwsh)\b/i.test(command)) return null;
+
+	const pipelines = splitPowerShellLine(command);
+
+	if (!pipelines || !pipelines.flat().some((segment) => powerShellScriptOf(segment) !== null)) return null;
+
+	const others = policy.deniedShellPatterns.filter(
+		(pattern) => !READ_BY_POWERSHELL_RULES.has(pattern.trim().toLowerCase())
+	);
+
+	// also as PowerShell sees it, without the backslash of \"
+	if (matchDeniedShellPattern(command, others) || matchDeniedShellPattern(command.replace(/\\"/g, '"'), others)) {
+		return null;
+	}
+
+	const folders = [normalizeFsPath(cwd)];
+	const writes = new Set<string>();
+
+	for (const segments of pipelines) {
+		const target = segments.length === 1 ? changeDirectoryTarget(segments[0]) : null;
+
+		if (target !== null) {
+			if (target && !powerShellRules(policy, cwd, folders, writes).enter(target)) return null;
+
+			continue;
+		}
+
+		for (const segment of segments) {
+			const script = powerShellScriptOf(segment);
+
+			if (script !== null) {
+				// it cannot move the ones after it to another folder
+				if (!isPowerShellAllowed(script, powerShellRules(policy, cwd, [...folders], writes))) return null;
+
+				continue;
+			}
+
+			const scan = scanAndSplitPipeline(segment);
+
+			if (
+				scan.unsafe ||
+				scan.segments.length !== 1 ||
+				!isReadOnlySegment(segment) ||
+				/(?:^|[\s"])\\\\[^\\\s]+\\/.test(segment) ||
+				folders.some((folder) => commandReferencesSensitivePath(segment, folder, policy.sensitivePathPatterns))
+			) {
+				return null;
+			}
+		}
+	}
+
+	return writes.size > 0
+		? { action: 'allow', reason: 'PowerShell write inside working directory', writes: [...writes] }
+		: { action: 'allow', reason: 'PowerShell that only reads in the working directory' };
+}
+
+const ANYTHING: PowerShellRules = {
+	enter: () => true,
+	isGitReadOnly: isReadOnlySegment,
+	isInside: () => true,
+	isReadable: () => true,
+	isSensitive: () => false,
+	isWritable: () => true,
+	matchesSensitiveName: () => false
+};
+/** Git, and commands of cmd itself and of Windows that start no other program. */
+const STARTS_NO_PROGRAM: ReadonlySet<string> = new Set(
+	'git md mkdir copy xcopy move ren rename del erase rd rmdir title rem vol cls'.split(' ')
+);
+
+/**
+ * Whether a command needs no program out of the folder it runs in. Such a command can be run without
+ * looking there, so that a `git.bat` lying in a project is not taken for git.
+ */
+export function needsNoLocalProgram(command: string): boolean {
+	const line = unwrapSingleCmdWrapper(command);
+	const pipelines = /\b(?:powershell|pwsh)\b/i.test(line) ? splitPowerShellLine(line) : null;
+
+	if (pipelines) {
+		return pipelines.flat().every((segment) => {
+			const script = powerShellScriptOf(segment);
+
+			return script === null ? needsNoLocalProgram(segment) : isPowerShellAllowed(script, ANYTHING);
+		});
+	}
+
+	const { segments, unsafe } = scanAndSplitPipeline(line, true);
+
+	return (
+		!unsafe &&
+		segments.every(
+			(segment) =>
+				changeDirectoryTarget(segment) !== null ||
+				isReadOnlySegment(segment) ||
+				STARTS_NO_PROGRAM.has((tokenizeCommand(segment)[0] ?? '').toLowerCase())
+		)
+	);
+}
+
 function isReadOnlySegment(segment: string): boolean {
 	// Reject scriptblocks inside PowerShell/shell segments conservatively
 	if (segment.includes('{') || segment.includes('}')) {
@@ -1183,10 +1677,15 @@ function isReadOnlySegment(segment: string): boolean {
 
 	if (tokens.length === 0) return false;
 
+	// `tools\git.exe` only shares its name with git
+	if (/[\\/]/.test(tokens[0]) && !isInstalledProgram(tokens[0])) return false;
+
 	const exe = normalizeExecutableName(tokens[0]);
 	const args = tokens.slice(1);
 
 	if (exe === 'git') {
+		if (args.length === 1 && args[0] === '--version') return true;
+
 		let subcommand: string | null = null;
 		let subIndex = -1;
 
@@ -1207,8 +1706,8 @@ function isReadOnlySegment(segment: string): boolean {
 				lower.startsWith('--git-dir=') ||
 				lower === '--work-tree' ||
 				lower.startsWith('--work-tree=') ||
-				lower === '--output' ||
-				lower.startsWith('--output=') ||
+				// git takes shortened names too
+				lower.startsWith('--out') ||
 				lower === '--ext-diff' ||
 				lower === '--textconv' ||
 				lower === '--no-index' ||
@@ -1224,6 +1723,7 @@ function isReadOnlySegment(segment: string): boolean {
 			// Exact uppercase -C <dir> takes a path argument
 			if (arg === '-C') {
 				i++;
+
 				continue;
 			}
 
@@ -1250,9 +1750,11 @@ function isReadOnlySegment(segment: string): boolean {
 				'--abbrev', '--merged', '--no-merged', '--contains', '--no-contains',
 				'--points-at', '--sort', '--format', '-i', '--ignore-case'
 			]);
+
 			for (const a of rest) {
 				if (a.startsWith('-')) {
 					const flag = a.split('=')[0];
+
 					if (!allowedListFlags.has(flag)) return false;
 				} else {
 					// Positional branch/tag names can create a ref unless --list/-l is passed
@@ -1269,7 +1771,7 @@ function isReadOnlySegment(segment: string): boolean {
 	if (exe === 'rg') {
 		if (
 			args.some((arg) =>
-				/^(?:--pre|--pre=.*|--pre-glob|--pre-glob=.*)$/i.test(arg)
+				/^(?:--pre|--pre=.*|--pre-glob|--pre-glob=.*|--hostname-bin|--hostname-bin=.*)$/i.test(arg)
 			)
 		) {
 			return false;
@@ -1279,7 +1781,7 @@ function isReadOnlySegment(segment: string): boolean {
 	if (exe === 'fd') {
 		if (
 			args.some((arg) =>
-				/^(?:-x|-X|--exec|--exec-batch|--exec=.*|--exec-batch=.*)$/.test(arg)
+				/^(?:-[a-zA-Z]*[xX].*|--exec.*)$/.test(arg)
 			)
 		) {
 			return false;
@@ -1289,7 +1791,7 @@ function isReadOnlySegment(segment: string): boolean {
 	if (exe === 'sort') {
 		if (
 			args.some((arg) =>
-				/^(?:-o|--output|--output=.*|\/o|\/O)$/i.test(arg) || /^-o.+/.test(arg)
+				/^(?:-[a-z]*o.*|--o.*|\/o.*)$/i.test(arg)
 			)
 		) {
 			return false;
@@ -1298,20 +1800,31 @@ function isReadOnlySegment(segment: string): boolean {
 
 	if (exe === 'xxd') {
 		let positionals = 0;
+
 		for (let i = 0; i < args.length; i++) {
 			const arg = args[i];
+
 			if (arg === '--') {
 				positionals += args.length - i - 1;
+
 				break;
 			}
+
 			if (arg.startsWith('-') && arg.length > 1) {
 				if (/^-[cglso]$/.test(arg)) i++;
+
 				continue;
 			}
+
 			positionals++;
 		}
+
 		if (positionals > 1) return false;
 	}
+
+	if (exe === 'uniq' && args.filter((arg) => !arg.startsWith('-')).length > 1) return false;
+
+	if (exe === 'dumpbin' && args.some((arg) => /^[-/]out/i.test(arg))) return false;
 
 	if (exe === 'certutil') {
 		const first = args[0]?.toLowerCase();
@@ -1435,7 +1948,8 @@ function matchesAllowedShellPrefix(
 export function evaluateShellCommand(
 	command: string,
 	policy: ToolAutoApprovalPolicy,
-	cwd?: string
+	cwd?: string,
+	{ chains = false, runPrefixes = [] }: ShellCheckOptions = {}
 ): ToolPolicyEvaluation {
 	const trimmed = command.trim();
 
@@ -1444,6 +1958,9 @@ export function evaluateShellCommand(
 	}
 
 	const unwrapped = unwrapSingleCmdWrapper(trimmed);
+	const powerShell = chains ? evaluatePowerShellLine(trimmed, policy, cwd) : null;
+
+	if (powerShell) return powerShell;
 
 	const denied =
 		matchDeniedShellPattern(trimmed, policy.deniedShellPatterns) ??
@@ -1470,6 +1987,8 @@ export function evaluateShellCommand(
 			reason: 'Sensitive path referenced'
 		};
 	}
+
+	if (chains) return evaluateShellChain(unwrapped, trimmed, policy, cwd, runPrefixes);
 
 	const scan = scanAndSplitPipeline(unwrapped);
 
@@ -1648,8 +2167,9 @@ export function evaluateToolAutoApproval(params: {
 	rawArgs?: string;
 	cwd?: string;
 	policy: ToolAutoApprovalPolicy;
+	shell?: ShellCheckOptions;
 }): ToolPolicyEvaluation {
-	const { cwd, policy, rawArgs, toolName } = params;
+	const { cwd, policy, rawArgs, shell, toolName } = params;
 
 	if (!policy.enabled) {
 		return { action: 'ask', reason: 'Smart auto-approval disabled' };
@@ -1659,7 +2179,7 @@ export function evaluateToolAutoApproval(params: {
 		const args = parseJsonObject(rawArgs);
 		const command = typeof args?.command === 'string' ? args.command : '';
 
-		return evaluateShellCommand(command, policy, cwd);
+		return evaluateShellCommand(command, policy, cwd, shell);
 	}
 
 	if (toolName === 'read_file' || toolName === 'file_glob_search' || toolName === 'grep_search') {

@@ -280,5 +280,6 @@
 		placeholder={isSystemMode ? 'System message...' : undefined}
 		showBackgroundTasks
 		systemMode={isSystemMode}
+		takesDictationKey={!isSystemMode}
 	/>
 </div>

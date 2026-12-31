@@ -22,6 +22,7 @@
 		SettingsChatFieldsInset,
 		SettingsChatImportExportTab,
 		SettingsChatMcpServersTab,
+		SettingsChatPhoneTab,
 		SettingsChatVoiceTab
 	} from '#lib/components/app/settings/index.ts';
 	import {
@@ -467,6 +468,8 @@
 {#snippet sectionPage(slug: string)}
 	{#if slug === SETTINGS_SECTION_SLUGS.IMPORT_EXPORT}
 		<SettingsChatImportExportTab inset />
+	{:else if slug === SETTINGS_SECTION_SLUGS.PHONE}
+		<SettingsChatPhoneTab />
 	{:else if slug === SETTINGS_SECTION_SLUGS.VOICE}
 		<SettingsChatVoiceTab
 			fields={section?.fields ?? []}

@@ -15,6 +15,7 @@ import {
 } from '#lib/constants/index.ts';
 import { MessageRole, MessageType, StreamConnectionState } from '#lib/enums/index.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
+import { chatSyncState } from '#lib/services/chat-sync/state.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 import type { ChatActivityStore } from '#lib/stores/chat/activity.svelte.ts';
 import type { ChatProcessingStore } from '#lib/stores/chat/processing.svelte.ts';
@@ -99,6 +100,9 @@ export class ChatStreamManager {
 			);
 			// primary path: ask the server which sessions exist for this identity
 			const serverTarget = await this.probeServerStream(streamId);
+
+			// another device runs it and writes the answer, which comes here with the shared chats
+			if (serverTarget && !localState && chatSyncState.isSharing) return;
 
 			if (serverTarget) {
 				// pass the full server side identity (may carry a ::model suffix) so the GET routes

@@ -11,6 +11,13 @@ This directory contains source for the optional Windows launchers, agent service
 
 Optional environment settings: LLAMACHAT_MODEL_LIBRARY (separate model library); LLAMACHAT_TOOLS_PYTHON and LLAMACHAT_COMPUTER_PYTHON (Python executables); LLAMACHAT_CHROMIUM_PATH (override Playwright Chromium executable); LLAMACHAT_UI_DIR (browser-test UI output); LLAMACHAT_PWSH (PowerShell test executable). Tests use synthetic replay input by default; a user-supplied productive trace can be tested via LLAMACHAT_REPLAY_TRACE. The optional actual-schema test accepts a private fixture directory via LLAMACHAT_SCHEMA_FIXTURE_DIR. These fixtures are not part of the public source.
 
+## Optional features
+
+- Dictation needs a speech-to-text model with audio input in your models-router.ini. With `models-max-exempt = 1` it stays loaded beside the chat model and does not take its place. The dictation key (F8 by default, Settings > Voice) works in every program while the page is open and the agent service runs.
+- Paired-device access (Settings > Phone) is off by default. It listens on one private address of the home network, on port 8443, with a certificate made on the PC. See agent-service/SECURITY.md before turning it on.
+- Chats on the PC for paired devices are off by default and kept in the agent service's own data directory.
+- Ctrl+Alt+Shift+Esc stops computer use from any program. Setting AGENT_STOP_KEY to 0 in agent-service.ps1 gives the shortcut back.
+
 The bundled third-party notice for LLVM OpenMP is retained. No new license has been assigned to these original installation helpers; do not infer a license for independently authored additions from the engine's upstream license. Third-party packages retain their respective licenses.
 
 These helper scripts were adapted from a local Windows installation. Full deployment, generated UI and live integration behavior have not yet been verified in a clean checkout.

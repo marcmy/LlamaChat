@@ -9,6 +9,7 @@ import {
 	type AgentMemory,
 	type AgentMemoryScope,
 	type AgentRevertResult,
+	type AgentRunActivity,
 	type AgentRunBudget,
 	type AgentRunDetail,
 	type AgentRunEvent,
@@ -37,6 +38,8 @@ class AgentServiceStore {
 	runs = $state<AgentRunSummary[]>([]);
 	selectedRunId = $state<string | null>(null);
 	selectedDetail = $state<AgentRunDetail | null>(null);
+	/** What the selected run is doing now, and when the service said so. */
+	selectedActivity = $state<{ activity: AgentRunActivity; at: number } | null>(null);
 	events = $state<AgentRunEvent[]>([]);
 	liveTextByMessage = $state<Record<string, string>>({});
 	desktopNotifications = $state(false);
@@ -161,6 +164,7 @@ class AgentServiceStore {
 	async selectRun(runId: string): Promise<void> {
 		this.stopStream();
 		this.selectedRunId = runId;
+		this.selectedActivity = null;
 		this.events = [];
 		this.liveTextByMessage = {};
 		this.lastSeqSeen = 0;
@@ -545,6 +549,10 @@ class AgentServiceStore {
 		return res.content;
 	}
 
+	get serviceClient(): AgentServiceClient {
+		return this.client;
+	}
+
 	disconnect(): void {
 		this.clearReconnect();
 		this.stopStream();
@@ -563,6 +571,9 @@ class AgentServiceStore {
 	private startStream(runId: string, afterSeq: number): void {
 		this.stopStream();
 		this.unsubscribeSse = this.client.subscribeEvents(runId, afterSeq, {
+			onActivity: (activity) => {
+				if (this.selectedRunId === runId) this.selectedActivity = { activity, at: Date.now() };
+			},
 			onError: () => {
 				this.stopStream();
 				this.markDisconnected('Event stream disconnected. Reconnecting...');

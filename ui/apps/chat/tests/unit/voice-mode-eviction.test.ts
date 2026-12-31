@@ -15,6 +15,32 @@ describe('wouldEvictLoadedChatModel', () => {
 		).toBe(true);
 	});
 
+	it('returns false for a model the router keeps outside --models-max, and does not count it', () => {
+		const input = {
+			chatModel: 'SC117-UD-Q4_K_M',
+			exemptModelIds: ['Qwen3-ASR-0.6B'],
+			isRouter: true
+		};
+
+		expect(
+			wouldEvictLoadedChatModel({
+				...input,
+				loadedModelIds: ['SC117-UD-Q4_K_M'],
+				maxInstances: 1,
+				transcriptionModel: 'Qwen3-ASR-0.6B'
+			})
+		).toBe(false);
+
+		expect(
+			wouldEvictLoadedChatModel({
+				...input,
+				loadedModelIds: ['SC117-UD-Q4_K_M', 'Qwen3-ASR-0.6B'],
+				maxInstances: 2,
+				transcriptionModel: 'whisper-large-v3'
+			})
+		).toBe(false);
+	});
+
 	it('is conservative when router maxInstances is unknown', () => {
 		expect(
 			wouldEvictLoadedChatModel({

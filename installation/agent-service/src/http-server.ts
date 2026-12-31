@@ -3,8 +3,15 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { queryArtifactContent, redactSensitiveText, type ArtifactQueryMode } from './artifacts.ts';
+import { handleChats } from './chats/chat-http.ts';
+import type { ChatStore } from './chats/chat-store.ts';
 import type { RedactedLogger } from './config.ts';
 import { AgentDatabase, StaleRevisionError, StorageQuotaExceededError } from './db.ts';
+import { DICTATION_KEY_PATTERN, DictationKey } from './dictation-key.ts';
+import type { EmergencyKey } from './emergency-key.ts';
+import { PHONE_HEADER, phoneMayUse } from './phone/gate.ts';
+import { PhoneAccessError, type PhoneAccess } from './phone/phone-access.ts';
+import { buildRunExport } from './run-export.ts';
 import { discoverProjectInstructions } from './instructions.ts';
 import { HfBroker } from './hf-broker.ts';
 import { createHfProvider } from './hf-provider.ts';
@@ -114,6 +121,13 @@ export async function startHttpServer(params: {
   apiToken: string;
   logger: RedactedLogger;
   startedAt: number;
+  dictationKey?: DictationKey;
+  /** The stop key the user can press anywhere; it is started and ended with the server. */
+  emergencyKey?: EmergencyKey;
+  /** The chats the user's devices share. */
+  chatStore?: ChatStore;
+  /** Made once the port is known, because the phone gate passes requests on to it. */
+  phoneAccess?: (agentUrl: string) => PhoneAccess;
 }): Promise<AgentHttpServer> {
   const { cfg, db, runner, apiToken, logger, startedAt } = params;
   const browserSessions = new Map<string, BrowserSession>();
@@ -122,6 +136,8 @@ export async function startHttpServer(params: {
 
   let actualPort = cfg.port;
   let hfHandler: HfHttpHandler | undefined;
+  let phoneAccess: PhoneAccess | undefined;
+  const dictationKey = params.dictationKey ?? new DictationKey();
 
   function isHostValid(hostHeader: string | undefined): boolean {
     if (!hostHeader) return false;
@@ -212,6 +228,11 @@ export async function startHttpServer(params: {
   const server = http.createServer(async (req, res) => {
     try {
       const rawTarget = req.url ?? '/';
+      // The phone gate refuses these itself; asked here again, because a phone must never let in another one.
+      if (req.headers[PHONE_HEADER] !== undefined && !phoneMayUse(new URL(rawTarget, 'http://127.0.0.1').pathname)) {
+        sendJson(res, 403, { error: 'This can only be done on the PC.' });
+        return;
+      }
       // Dispatch credential routes (including malformed callback query strings) before the shared logger.
       if (rawTarget === '/api/v1/hf' || rawTarget.startsWith('/api/v1/hf/') || rawTarget.startsWith('/api/v1/hf?')) {
         if (!hfHandler) { sendJson(res, 503, { error: 'Hugging Face broker unavailable.' }); return; }
@@ -262,6 +283,7 @@ export async function startHttpServer(params: {
             active: runner.getEmergencyStop().active,
             reason: runner.getEmergencyStop().reason,
             triggeredAt: runner.getEmergencyStop().triggeredAt,
+            key: params.emergencyKey?.state ?? 'off',
           },
           mcp: runner.getMcpStatus(),
         });
@@ -305,6 +327,80 @@ export async function startHttpServer(params: {
       const auth = authenticate(req, isMutating);
       if (!auth.ok) {
         sendJson(res, 401, { error: auth.reason ?? 'Unauthorized' });
+        return;
+      }
+
+      // The user's dictation key, for the one page that listens
+      if (method === 'GET' && pathname === '/api/v1/dictation-key/events') {
+        const key = (parsedUrl.searchParams.get('key') ?? '').toLowerCase();
+        if (!DICTATION_KEY_PATTERN.test(key)) {
+          sendJson(res, 400, { error: 'This key cannot be the dictation key.' });
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+        });
+        res.flushHeaders?.();
+        activeSseResponses.add(res);
+        const unsubscribe = dictationKey.subscribe(key, (ev) => {
+          res.write(`data: ${JSON.stringify(ev)}\n\n`);
+        });
+        const heartbeat = setInterval(() => res.write(': heartbeat\n\n'), 15_000);
+        heartbeat.unref();
+        req.on('close', () => {
+          clearInterval(heartbeat);
+          activeSseResponses.delete(res);
+          unsubscribe();
+        });
+        return;
+      }
+
+      // Access from the user's phone, set up on this PC only
+      if (phoneAccess && (pathname === '/api/v1/phone' || pathname.startsWith('/api/v1/phone/'))) {
+        const deviceId = /^\/api\/v1\/phone\/devices\/([\w-]+)$/.exec(pathname)?.[1];
+        try {
+          if (pathname === '/api/v1/phone' && method === 'GET') {
+            sendJson(res, 200, phoneAccess.status());
+          } else if (pathname === '/api/v1/phone' && method === 'POST') {
+            const body = await readJsonBody(req);
+            if (typeof body.enabled !== 'boolean') throw new PhoneAccessError('"enabled" must be true or false.');
+            sendJson(res, 200, phoneAccess.setEnabled(body.enabled, typeof body.address === 'string' ? body.address : undefined));
+          } else if (pathname === '/api/v1/phone/pairing' && method === 'POST') {
+            sendJson(res, 200, phoneAccess.startPairing());
+          } else if (pathname === '/api/v1/phone/pairing' && method === 'DELETE') {
+            sendJson(res, 200, phoneAccess.cancelPairing());
+          } else if (deviceId && method === 'DELETE') {
+            sendJson(res, 200, phoneAccess.removeDevice(deviceId));
+          } else {
+            sendJson(res, 404, { error: 'Not found' });
+          }
+        } catch (err) {
+          if (err instanceof PhoneAccessError) {
+            sendJson(res, 400, { error: err.message });
+          } else {
+            logger.error('Phone access', { error: String(err) });
+            sendJson(res, 400, { error: 'The phone settings could not be read or changed.' });
+          }
+        }
+        return;
+      }
+
+      // The chats the user's devices share
+      if (
+        params.chatStore &&
+        (await handleChats({
+          method,
+          readBody: (maxBytes) => readJsonBody(req, maxBytes),
+          req,
+          res,
+          send: (status, payload) => sendJson(res, status, payload),
+          store: params.chatStore,
+          streams: activeSseResponses,
+          url: parsedUrl,
+        }))
+      ) {
         return;
       }
 
@@ -686,6 +782,11 @@ export async function startHttpServer(params: {
         return;
       }
 
+      if (pathname === '/api/v1/performance' && method === 'GET') {
+        sendJson(res, 200, { metrics: runner.getPerformance() });
+        return;
+      }
+
       // Single run routes: /api/v1/runs/:id[...]
       const runMatch = /^\/api\/v1\/runs\/([^/]+)(?:\/(.*))?$/.exec(pathname);
       if (runMatch) {
@@ -705,6 +806,8 @@ export async function startHttpServer(params: {
             artifacts: db.listArtifacts(runId),
             steering: db.listSteering(runId),
             snapshots: db.listFileSnapshots(runId),
+            activity: runner.getActivity(runId),
+            pausing: runner.isPausing(runId),
           });
           return;
         }
@@ -724,6 +827,21 @@ export async function startHttpServer(params: {
           }
           const deleted = db.deleteRun(runId);
           sendJson(res, 200, { deleted });
+          return;
+        }
+
+        if (sub === 'export' && method === 'GET') {
+          const wanted = new Set((parsedUrl.searchParams.get('include') ?? '').split(','));
+          const exported = buildRunExport(db, runId, {
+            payloads: wanted.has('payloads'),
+            reasoning: wanted.has('reasoning'),
+            artifacts: wanted.has('artifacts'),
+          });
+          if (!exported) {
+            sendJson(res, 404, { error: 'Run not found' });
+            return;
+          }
+          sendJson(res, 200, exported);
           return;
         }
 
@@ -772,6 +890,14 @@ export async function startHttpServer(params: {
           for (const ev of liveBuffer) sendEvent(ev);
           liveBuffer.length = 0;
 
+          // no id: it must not move the client's place in the history
+          const sendActivity = (activity: unknown) => {
+            res.write(`event: run.activity\ndata: ${JSON.stringify(activity)}\n\n`);
+          };
+          const unsubscribeActivity = runner.subscribeActivity(runId, sendActivity);
+          const activityNow = runner.getActivity(runId);
+          if (activityNow) sendActivity(activityNow);
+
           const heartbeat = setInterval(() => {
             try {
               res.write(': heartbeat\n\n');
@@ -784,6 +910,7 @@ export async function startHttpServer(params: {
           req.on('close', () => {
             clearInterval(heartbeat);
             unsubscribe();
+            unsubscribeActivity();
             activeSseResponses.delete(res);
           });
           return;
@@ -804,6 +931,7 @@ export async function startHttpServer(params: {
               | 'approve_plan'
               | 'keep_going'
               | 'retry_with_evidence',
+            now: body.now === true,
             message: typeof body.message === 'string' ? body.message : undefined,
             parts: Array.isArray(body.parts) ? body.parts : undefined,
             kind:
@@ -852,7 +980,7 @@ export async function startHttpServer(params: {
               body.editedMemory && typeof body.editedMemory === 'object' && !Array.isArray(body.editedMemory)
                 ? (body.editedMemory as Record<string, unknown>)
                 : undefined,
-            grant: body.grant === 'app' || body.grant === 'desktop' ? body.grant : undefined,
+            grant: body.grant === 'app' || body.grant === 'desktop' || body.grant === 'shell' ? body.grant : undefined,
           });
           if (!result.accepted) {
             sendJson(res, 409, {
@@ -1061,6 +1189,9 @@ export async function startHttpServer(params: {
             return auth.ok && auth.via === 'cookie';
           }
         });
+        phoneAccess = params.phoneAccess?.(`http://127.0.0.1:${actualPort}`);
+        phoneAccess?.resume();
+        params.emergencyKey?.start();
       }
       resolve();
     });
@@ -1071,6 +1202,9 @@ export async function startHttpServer(params: {
     port: actualPort,
     async close(): Promise<void> {
       hfHandler?.close();
+      dictationKey.stop();
+      params.emergencyKey?.stop();
+      phoneAccess?.stop();
       for (const sseRes of activeSseResponses) {
         try {
           sseRes.end();

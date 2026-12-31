@@ -1748,7 +1748,9 @@ struct mtmd_model_loader {
                 loaded_tensor_names.insert(name);
                 cur = data_tensor;
                 // add to weight memory counter
-                model.mem_weights[ggml_backend_buft_get_device(buft)] += ggml_nbytes(cur);
+                // the pinned host buffer of a device is reported as that device, but it is not in its memory
+                ggml_backend_dev_t dev = ggml_backend_buft_is_host(buft) ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) : ggml_backend_buft_get_device(buft);
+                model.mem_weights[dev] += ggml_nbytes(cur);
             }
             return cur;
         };

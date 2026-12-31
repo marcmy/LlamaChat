@@ -51,6 +51,7 @@
 				class="mb-2 flex items-start gap-2 rounded-md border border-(--border-warning,hsl(38_92%_50%/0.4)) bg-(--surface-warning,hsl(38_92%_50%/0.12)) px-3 py-2 text-caption text-fg-warning"
 			>
 				<TriangleAlert class="mt-0.5 size-icon-sm shrink-0" />
+
 				<span>{flaggedReason}</span>
 			</div>
 		{/if}

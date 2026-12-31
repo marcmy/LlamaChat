@@ -55,6 +55,7 @@ async function drive(
     if (url === '/tools' && req.method === 'GET') return json(LISTING);
     if (url === '/tools') {
       const { tool, params } = JSON.parse(raw);
+      delete params._host; // the service's own settings, checked in agent93
       sent.push({ tool, params });
       return json(desktop(tool, params));
     }

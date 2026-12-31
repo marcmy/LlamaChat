@@ -6,8 +6,7 @@
  * and live processing state while streaming (chatStore).
  */
 
-import { MS_PER_SECOND } from '#lib/constants/index.ts';
-import { MessageRole, MessageType } from '#lib/enums/index.ts';
+import { CONTEXT_READING_NOTE, MS_PER_SECOND } from '#lib/constants/index.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 import { chatStore } from '#lib/stores/chat/index.svelte.ts';
@@ -15,114 +14,21 @@ import { managedAgentStore } from '#lib/stores/chat/managed-agent.svelte.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
-import type {
-	ApiProcessingState,
-	ChatMessageAgenticTimings,
-	ChatMessageTimings,
-	DatabaseMessage
-} from '#lib/types/index.ts';
+import type { ContextUsage } from '#lib/types/database.js';
+import type { DatabaseMessage } from '#lib/types/index.ts';
+import {
+	deriveLiveReading,
+	NO_READING,
+	summarizeAssistantTimings
+} from '#lib/utils/context-reading.ts';
 import { percentOfContext } from '#lib/utils/index.ts';
 
-interface LiveStats {
-	freshTokens: number;
-	promptTokens: number;
-	cacheTokens: number;
-	outputTokens: number;
-}
-
-interface AssistantTimingsSummary {
-	lastAgenticLlm: ChatMessageAgenticTimings['llm'] | undefined;
-	lastTimings: ChatMessageTimings | undefined;
-	cacheTotal: number;
-	output: number;
-	outputMs: number;
-	/** Milliseconds spent reading prompts: the prefill side of the same run. */
-	promptMs: number;
-	read: number;
-}
-
-/**
- * One forward pass over the messages computing everything the deriveds
- * below need: the last context bearing timings (per-turn gauges), the last
- * agentic llm totals (cumulative gauge) and the cumulative sums. During
- * streaming activeMessages churns every chunk, and each of these used to be
- * its own O(n) scan re-run per chunk.
- *
- * An Agent Service run keeps its timings itself, so `runTimingsOf` gives those of its last request.
- * They count for the current size only: the earlier requests of the run are not in them.
- */
-function summarizeAssistantTimings(
-	messages: DatabaseMessage[],
-	runTimingsOf: (runId: string) => ChatMessageTimings | undefined
-): AssistantTimingsSummary {
-	let lastAgenticLlm: ChatMessageAgenticTimings['llm'] | undefined;
-	let lastTimings: ChatMessageTimings | undefined;
-	let read = 0;
-	let cacheTotal = 0;
-	let output = 0;
-	let outputMs = 0;
-	let promptMs = 0;
-
-	for (const m of messages) {
-		// A stamped compaction node carries the prompt timings of the reduced
-		// context, so it supersedes earlier assistant turns as the current
-		// context size while staying out of the cumulative sums.
-		if (m.type === MessageType.COMPACTION && m.timings) {
-			lastTimings = m.timings;
-
-			continue;
-		}
-
-		if (m.role !== MessageRole.ASSISTANT) continue;
-
-		if (!m.timings) {
-			if (m.agentRunId) lastTimings = runTimingsOf(m.agentRunId) ?? lastTimings;
-
-			continue;
-		}
-
-		lastTimings = m.timings;
-
-		if (m.timings.agentic?.llm?.predicted_n != null) {
-			lastAgenticLlm = m.timings.agentic.llm;
-		}
-
-		read += m.timings.prompt_n ?? 0;
-		cacheTotal += m.timings.cache_n ?? 0;
-		output += m.timings.predicted_n ?? 0;
-		outputMs += m.timings.predicted_ms ?? 0;
-		promptMs += m.timings.prompt_ms ?? 0;
-	}
-
-	return { cacheTotal, lastAgenticLlm, lastTimings, output, outputMs, promptMs, read };
-}
-
-/** The size of the last request of the open conversation's Agent Service run, once it is known. */
-function managedRunTimings(runId: string): ChatMessageTimings | undefined {
-	const run = managedAgentStore.stateFor(conversationsStore.activeConversation?.id ?? null)?.detail
-		?.run;
-
-	if (run?.id !== runId) return undefined;
-
-	const { cache_n, predicted_n, prompt_n } = (run.timings ?? {}) as ChatMessageTimings;
-
-	return prompt_n == null ? undefined : { cache_n, predicted_n, prompt_n };
-}
-
-function deriveLiveStats(state: ApiProcessingState | null): LiveStats | null {
-	if (!state || (state.status !== 'preparing' && state.status !== 'generating')) {
-		return null;
-	}
-
-	const promptTokens = state.promptTokens ?? 0;
-	const cacheTokens = state.cacheTokens ?? 0;
-
-	return {
-		cacheTokens,
-		freshTokens: promptTokens,
-		outputTokens: state.outputTokensUsed ?? 0,
-		promptTokens: promptTokens + cacheTokens
-	};
+/** What the message's Agent Service run last measured: live from the run, else as stored with it. */
+function managedRunUsage(message: DatabaseMessage): ContextUsage | undefined {
+	return (
+		managedAgentStore.contextUsageOf(message.convId, message.agentRunId ?? '') ??
+		message.contextUsage
+	);
 }
 
 class ContextStatsStore {
@@ -135,7 +41,7 @@ class ContextStatsStore {
 	private assistantTimings = $derived.by(() =>
 		summarizeAssistantTimings(
 			conversationsStore.activeMessages as DatabaseMessage[],
-			managedRunTimings
+			managedRunUsage
 		)
 	);
 
@@ -205,31 +111,16 @@ class ContextStatsStore {
 		return this.activeModelId ? modelsStore.props.getModelContextSize(this.activeModelId) : null;
 	});
 
-	private liveStats = $derived(deriveLiveStats(chatStore.processing.activeState));
+	// one report at a time: a smaller one, after a compaction, replaces a larger one
+	private reading = $derived(
+		deriveLiveReading(chatStore.processing.activeState) ??
+			this.assistantTimings.lastReading ??
+			NO_READING
+	);
 
-	currentOutput = $derived.by(() => {
-		if (this.liveStats && this.liveStats.outputTokens > 0) return this.liveStats.outputTokens;
+	currentOutput = $derived(this.reading.predicted_n);
 
-		return this.assistantTimings.lastTimings?.predicted_n ?? 0;
-	});
-
-	currentRead = $derived.by(() => {
-		const timings = this.assistantTimings.lastTimings;
-
-		let read = 0;
-
-		if (timings) {
-			read = (timings.prompt_n ?? 0) + (timings.cache_n ?? 0);
-		}
-
-		// live.promptTokens is already the combined reading (prompt + cache),
-		// so do not also add live.cacheTokens.
-		if (this.liveStats && this.liveStats.promptTokens > 0) {
-			read = Math.max(read, this.liveStats.promptTokens);
-		}
-
-		return read;
-	});
+	currentRead = $derived(this.reading.prompt_n + this.reading.cache_n);
 
 	contextUsed = $derived(this.currentRead + this.currentOutput);
 
@@ -245,21 +136,9 @@ class ContextStatsStore {
 
 	cumulativeRead = $derived(this.cumulative.read);
 
-	currentCache = $derived.by(() => {
-		const cached = this.assistantTimings.lastTimings?.cache_n ?? 0;
+	currentCache = $derived(this.reading.cache_n);
 
-		if (this.liveStats && this.liveStats.promptTokens > 0) {
-			return Math.max(cached, this.liveStats.cacheTokens);
-		}
-
-		return cached;
-	});
-
-	currentFresh = $derived.by(() => {
-		const fresh = this.assistantTimings.lastTimings?.prompt_n ?? 0;
-
-		return Math.max(fresh, this.liveStats?.freshTokens ?? 0);
-	});
+	currentFresh = $derived(this.reading.prompt_n);
 
 	isActiveModelLoaded = $derived(
 		this.activeModelId !== null &&
@@ -272,6 +151,16 @@ class ContextStatsStore {
 	);
 
 	kvTotal = $derived(this.currentRead + this.currentOutput);
+
+	/** Why the numbers are not the current model's or the current turn's; null when they are. */
+	readingNote = $derived.by(() => {
+		const { isCarriedOver, model } = this.reading;
+
+		if (model && this.activeModelId && model !== this.activeModelId)
+			return CONTEXT_READING_NOTE.OTHER_MODEL;
+
+		return isCarriedOver ? CONTEXT_READING_NOTE.CARRIED_OVER : null;
+	});
 }
 
 export const contextStatsStore = new ContextStatsStore();

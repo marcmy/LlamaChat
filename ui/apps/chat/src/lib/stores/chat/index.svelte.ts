@@ -30,7 +30,6 @@ import {
 import { extensions } from '#lib/extensions/index.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
-import { resolveEffectiveSamplingForEffort } from '#lib/utils/reasoning-effort.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
@@ -48,7 +47,6 @@ import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { AgenticToolPolicy } from '#lib/types/agentic.js';
 import type {
 	ApiChatMessageData,
-	OpenAIToolDefinition,
 	ChatMessageCompactionTimings,
 	ChatMessagePromptProgress,
 	ChatMessageTimings,
@@ -56,7 +54,8 @@ import type {
 	DatabaseConversation,
 	DatabaseMessage,
 	DatabaseMessageExtra,
-	ErrorDialogState
+	ErrorDialogState,
+	OpenAIToolDefinition
 } from '#lib/types/index.ts';
 import {
 	canCompactMessages,
@@ -79,6 +78,7 @@ import {
 	toolActivityOf,
 	trimCompactionMessagesForContext
 } from '#lib/utils/index.ts';
+import { resolveEffectiveSamplingForEffort } from '#lib/utils/reasoning-effort.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
 class ChatStore implements ChatStreamHost, ChatFlowsHost {
@@ -1069,7 +1069,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		}
 
 		const owningConv = this.conversationFor(assistantMessage.convId);
-
 		// a router serves the props the request options read once the model is loaded, so the
 		// request waits for the load, and a stop during the wait aborts it
 		const abortController = this.getOrCreateAbortController(assistantMessage.convId);
@@ -1292,7 +1291,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 				console.error('Streaming error:', error);
 				// keep whatever was streamed so far, the message stays in memory and in DB
-				await this.savePartialResponseIfNeeded(convId);
+				await this.savePartialResponseIfNeeded(convId, { stopped: false });
 				cleanupStreamingState();
 				this.returnQueuedMessages(convId);
 
@@ -1437,6 +1436,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 					message: msg,
 					type: ErrorDialogType.SERVER
 				});
+
 				if (onError) onError(err instanceof Error ? err : new Error(msg));
 			} finally {
 				cleanupStreamingState();
@@ -1511,6 +1511,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 					const updateData: Record<string, unknown> = {
 						content,
 						reasoningContent: reasoning || undefined,
+						stopped: false,
 						timings,
 						toolCalls: toolCalls || ''
 					};
@@ -1522,6 +1523,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 					const uiUpdate: Partial<DatabaseMessage> = {
 						content,
 						reasoningContent: reasoning || undefined,
+						stopped: false,
 						toolCalls: toolCalls || ''
 					};
 
@@ -1775,6 +1777,22 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		return stored ? node : null;
 	}
 
+	/**
+	 * Pre-encodes the branch ending at the leaf as the next turn reads it: the
+	 * stored path cut at its last compaction, with the tools, message shaping
+	 * and reasoning effort of the chat, so the server warms the very prefix
+	 * that turn extends. Its prompt timings, or null when it returned none.
+	 */
+	private conversationFor(convId?: string): DatabaseConversation | null {
+		if (!convId) return conversationsStore.activeConversation;
+
+		if (conversationsStore.activeConversation?.id === convId) {
+			return conversationsStore.activeConversation;
+		}
+
+		return conversationsStore.conversations.find((c) => c.id === convId) ?? null;
+	}
+
 	private async generateTitleWithLLM(
 		userContent: string,
 		assistantContent: string,
@@ -1826,22 +1844,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		convId: string
 	): { response: string; messageId: string } | undefined {
 		return this.chatStreamingStates.get(convId);
-	}
-
-	/**
-	 * Pre-encodes the branch ending at the leaf as the next turn reads it: the
-	 * stored path cut at its last compaction, with the tools, message shaping
-	 * and reasoning effort of the chat, so the server warms the very prefix
-	 * that turn extends. Its prompt timings, or null when it returned none.
-	 */
-	private conversationFor(convId?: string): DatabaseConversation | null {
-		if (!convId) return conversationsStore.activeConversation;
-
-		if (conversationsStore.activeConversation?.id === convId) {
-			return conversationsStore.activeConversation;
-		}
-
-		return conversationsStore.conversations.find((c) => c.id === convId) ?? null;
 	}
 
 	private async preEncodeBranch(
@@ -1947,7 +1949,11 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		return agenticStore.requestFor(messages, this.toolPolicy(conv));
 	}
 
-	private async savePartialResponseIfNeeded(convId?: string): Promise<void> {
+	/** Keeps what streamed so far. `stopped` is false when an error ended it, not the user. */
+	private async savePartialResponseIfNeeded(
+		convId?: string,
+		{ stopped }: { stopped: boolean } = { stopped: true }
+	): Promise<void> {
 		const conversationId = convId || conversationsStore.activeConversation?.id;
 
 		if (!conversationId) return;
@@ -1985,7 +1991,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				reasoningContent?: string;
 				toolCalls?: string;
 				timings?: ChatMessageTimings;
+				stopped: boolean;
 			} = {
+				stopped,
 				toolCalls: ''
 			};
 
@@ -2010,6 +2018,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 			await DatabaseService.updateMessage(lastMessage.id, updateData);
 			lastMessage.content = partialContent;
+			lastMessage.stopped = stopped;
 			// mirror the drop into the in-memory message so the next request sent via
 			// sendMessage (queued pending, Send immediately, or manual follow-up) reads
 			// the cleared value, not whatever the streaming widget had been showing
@@ -2130,7 +2139,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				typeof configValue.compactionPrompt === 'string' && configValue.compactionPrompt.trim()
 					? configValue.compactionPrompt
 					: COMPACTION.DEFAULT_PROMPT;
-
 			const sendSummary = async (msgs: ApiChatMessageData[]) => {
 				await ChatService.sendMessage(
 					[...msgs, { content: compactionPrompt, role: MessageRole.USER }],
@@ -2196,7 +2204,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 				const nCtx =
 					overflowCtx ||
-					(effectiveModel ? modelsStore.contextSizeOf(effectiveModel) : modelsStore.activeContextSize) ||
+					(effectiveModel
+						? modelsStore.contextSizeOf(effectiveModel)
+						: modelsStore.activeContextSize) ||
 					32768;
 				const trimmed = trimCompactionMessagesForContext(request.messages, Math.floor(nCtx * 0.65));
 
@@ -2277,7 +2287,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		conversation: DatabaseConversation | null = conversationsStore.activeConversation
 	): AgenticToolPolicy {
 		return {
-			disabledToolCategories: conversationsStore.preferences.getDisabledToolCategories(conversation),
+			disabledToolCategories:
+				conversationsStore.preferences.getDisabledToolCategories(conversation),
 			disabledTools: conversationsStore.preferences.getDisabledTools(conversation)
 		};
 	}

@@ -8,10 +8,11 @@
 		isLoading?: boolean;
 		/** The form's message and files, kept in step with it for the test to read, and how often it sent or stopped. */
 		state: { files: ChatUploadedFile[]; sent?: number; stopped?: number; value: string };
+		takesDictationKey?: boolean;
 		voiceRecorder: VoiceRecorderLike;
 	}
 
-	let { isLoading = false, state, voiceRecorder }: Props = $props();
+	let { isLoading = false, state, takesDictationKey = false, voiceRecorder }: Props = $props();
 </script>
 
 <Tooltip.Provider>
@@ -21,6 +22,7 @@
 		{isLoading}
 		onStop={() => (state.stopped = (state.stopped ?? 0) + 1)}
 		onSubmit={() => (state.sent = (state.sent ?? 0) + 1)}
+		{takesDictationKey}
 		{voiceRecorder}
 	/>
 </Tooltip.Provider>

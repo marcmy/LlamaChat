@@ -1,5 +1,5 @@
 import type { MenuKind, SidebarAction } from '#lib/enums/index.ts';
-import type { ResolvedPathname } from '$app/types';
+import type { ROUTES } from '#lib/constants/index.ts';
 import type { Component, Snippet } from 'svelte';
 
 /**
@@ -8,8 +8,8 @@ import type { Component, Snippet } from 'svelte';
 export interface DesktopIconStripItem {
 	icon: Component;
 	tooltip: string;
-	/** A page of the app, from `resolve()` */
-	route?: ResolvedPathname;
+	/** A page of the app by its route id, e.g. `ROUTES.AGENT`; whoever links to it resolves it */
+	route?: (typeof ROUTES)['AGENT' | 'MODELS' | 'SEARCH' | 'SETTINGS'];
 	/** Custom action handled by the sidebar, e.g. opening a new-chat tab */
 	action?: SidebarAction;
 	activeRouteId?: string;

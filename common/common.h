@@ -648,6 +648,7 @@ struct common_params {
     // multimodal models (see tools/mtmd)
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
+    bool mmproj_stream = false;                 // with mmproj_use_gpu: weights in host memory, copied to the device while encoding
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
@@ -833,6 +834,10 @@ struct common_params {
     std::string tts_speaker_text = "";
 
     bool is_gen_docs = false; // whether we are running inside llama-gen-docs
+
+    // encoded images kept in memory (MiB), so the same image is not encoded twice
+    // at the end and inside the padding: tools built before it still share the layout
+    int image_cache_mib = 256;
 };
 
 // call once at the start of a program if it uses libcommon

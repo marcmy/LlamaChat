@@ -9,10 +9,12 @@ export type ErrorClass =
   | 'tool_unavailable'
   | 'quota_exceeded'
   | 'plan_mode_blocked'
+  | 'outcome_unknown'
   | 'unknown';
 
 export function classifyToolError(message: string): ErrorClass {
   const lower = (message || '').toLowerCase();
+  if (lower.includes('outcome_unknown')) return 'outcome_unknown';
   if (lower.includes('blocked by plan mode')) return 'plan_mode_blocked';
   if (lower.includes('stale file detected')) return 'stale_file';
   if (lower.includes('quota exceeded') || lower.includes('storage quota')) return 'quota_exceeded';

@@ -5,6 +5,7 @@ import {
 	evaluateShellCommand,
 	evaluateToolAutoApproval,
 	isPathInsideCwd,
+	needsNoLocalProgram,
 	normalizeFsPath,
 	normalizeToolAutoApprovalPolicy
 } from '#lib/utils/tool-permission-policy.ts';
@@ -486,11 +487,13 @@ describe('tool-permission-policy', () => {
 				'tor_browser_tabs'
 			]) {
 				const res = evaluateToolAutoApproval({ policy, rawArgs: json({ url: 'https://example.com' }), toolName });
+
 				expect(res.action).toBe('ask');
 				expect(res.ruleSuggestion?.kind).toBe('mcp_subtool');
 			}
 
 			const readOn = { ...policy, autoAllowTorReadOnly: true };
+
 			expect(
 				evaluateToolAutoApproval({
 					policy: readOn,
@@ -504,6 +507,7 @@ describe('tool-permission-policy', () => {
 				rawArgs: json({ ref: 1 }),
 				toolName: 'tor_browser_click'
 			});
+
 			expect(clickDefault.action).toBe('ask');
 			expect(clickDefault.flaggedReason).toBeTruthy();
 			expect(clickDefault.ruleSuggestion).toEqual({
@@ -513,6 +517,7 @@ describe('tool-permission-policy', () => {
 			});
 
 			const scoped = { ...readOn, allowedMcpSubTools: ['tor_browser:click'] };
+
 			expect(
 				evaluateToolAutoApproval({ policy: scoped, rawArgs: json({ ref: 1 }), toolName: 'tor_browser_click' })
 					.action
@@ -523,6 +528,7 @@ describe('tool-permission-policy', () => {
 			).toBe('ask');
 
 			const interactiveOn = { ...policy, autoAllowTorBrowserInteractive: true };
+
 			expect(
 				evaluateToolAutoApproval({
 					policy: interactiveOn,
@@ -584,5 +590,166 @@ describe('tool-permission-policy', () => {
 
 			expect(bypassRes.action).toBe('allow');
 		});
+	});
+});
+
+describe('a chain of commands in a run', () => {
+	const policy = createDefaultToolAutoApprovalPolicy();
+	const CWD = 'C:\\Users\\me\\src\\proj';
+	const check = (command: string, runPrefixes: string[] = [], cwd = CWD) =>
+		evaluateShellCommand(command, policy, cwd, { chains: true, runPrefixes });
+
+	it.each([
+		'cd C:\\Users\\me\\src\\Some-Repo && type plugins\\api\\Storage.ts & echo ==== & type plugins\\api\\Files.ts | more +0',
+		'cd src && dir /b',
+		'cd /d D:\\other && git status',
+		'cd "C:\\Program Files" && dir',
+		'cd.. & dir',
+		'chdir ..\\lib && findstr /n "a & b" x.ts',
+		'git status && git diff 2>&1 | more',
+		'dir x 2>nul || echo none',
+		'type a.ts & echo. & type b.ts',
+		'"C:\\Program Files\\Git\\cmd\\git.exe" status && dir',
+		'git --version',
+		'cd',
+		'dir'
+	])('runs what only reads: %s', (command) => {
+		expect(check(command).action).toBe('allow');
+		expect(needsNoLocalProgram(command)).toBe(true);
+	});
+
+	it.each([
+		// one part that does more is enough
+		'dir & del a.txt',
+		'dir && del a.txt',
+		'dir || del a.txt',
+		'dir&del a.txt',
+		'type a | more & rmdir /s /q x',
+		'cd src && npm test',
+		'type a & copy a b',
+		'dir & start x',
+		'dir & call x.bat',
+		'dir & if exist a type b',
+		// what cmd reads in another way than it looks
+		'type a & (del b)',
+		'type a & %COMSPEC% /c x',
+		'type a & !x!',
+		'type a & d^el b',
+		'dir\ndel a',
+		'type a & echo x > b',
+		'type a & more < b',
+		"type a & echo 'x & copy a b'",
+		'type "a & copy a b',
+		'type "a\\" & copy a b"',
+		'dir &',
+		'& dir',
+		'dir &&& dir',
+		'dir &| more',
+		'cmd /c "dir & copy a b"',
+		// a program that only has the name of a known one
+		'cd src && tools\\git status',
+		'tools\\git.exe status',
+		'.\\more.com a',
+		'C:\\Users\\me\\findstr.exe x',
+		'"C:\\Program Files\\..\\Users\\me\\git.exe" status',
+		// places
+		'cd C:\\Users\\me\\.ssh && type config',
+		'cd C:\\Users\\me & cd .ssh & dir',
+		'cd C:\\Users\\me\\.ss* && type config',
+		'cd C:\\Users\\me\\SSH~1 && type config',
+		'cd C:\\Users\\me\\AppData && cd Roaming && type Microsoft\\x',
+		'cd C:\\Windows && type System32\\config',
+		'cd nowhere & cd C:\\Windows & cd nowhere & type System32\\x',
+		'cd \\\\host\\share && dir',
+		'dir & type \\\\host\\share\\x',
+		'cd src && type .env',
+		'cd src && powershell -Command "Remove-Item a"',
+		'dir && curl http://x',
+		// a reading command that writes or starts something
+		'sort a.txt /output b.txt',
+		'sort -ro b.txt a.txt',
+		'git diff --outpu=x',
+		'uniq a.txt b.txt',
+		'fd -Hx node',
+		'rg --hostname-bin=x.exe a',
+		'dumpbin /all /out:x a.exe',
+		'git status && git push'
+	])('asks about: %s', (command) => {
+		expect(check(command).action).toBe('ask');
+	});
+
+	it('knows when a program of the folder may be meant', () => {
+		expect(needsNoLocalProgram('mkdir a & git status')).toBe(true);
+		expect(needsNoLocalProgram('build.bat')).toBe(false);
+		expect(needsNoLocalProgram('git status && npm test')).toBe(false);
+		expect(needsNoLocalProgram('echo x > a & git status')).toBe(false);
+	});
+
+	it('offers what would be enough, and then does not ask again', () => {
+		const first = check('cd src && npm test 2>&1 | more');
+
+		expect(first.runPrefixes).toEqual(['npm test']);
+		expect(check('cd src && npm test 2>&1 | more', first.runPrefixes).action).toBe('allow');
+		expect(check('npm test -- --run x', first.runPrefixes).action).toBe('allow');
+		expect(check('npm test & python a.py', first.runPrefixes).runPrefixes).toEqual(['python']);
+		expect(check('npm run build -- x').runPrefixes).toEqual(['npm run build']);
+		expect(check('npm run deploy', ['npm run build']).action).toBe('ask');
+		expect(check('git add a.ts').runPrefixes).toEqual(['git add']);
+		expect(check('python a.py').runPrefixes).toEqual(['python']);
+		expect(check('mkdir a && copy x a').runPrefixes).toEqual(['mkdir', 'copy']);
+	});
+
+	it('an allowed beginning covers only its own command', () => {
+		for (const command of [
+			'npm testing',
+			'npm install x',
+			'npm test & del a',
+			'npm test & copy a b',
+			'npm test | node x.js',
+			'npm test > out.txt',
+			'npm test && type .env',
+			'python -c "x"'
+		]) {
+			expect(check(command, ['npm test', 'python']).action, command).toBe('ask');
+		}
+	});
+
+	it.each([
+		'del a',
+		'git push',
+		'git -C x push',
+		'npm --prefix x run y',
+		'powershell -File x.ps1',
+		'cmd /k x',
+		'call x.bat',
+		'start x',
+		'wsl ls',
+		'cmd/c x.bat',
+		'@cmd /c x.bat',
+		'del/q a',
+		'dir & del/q a',
+		'dir & rd/s x',
+		'pushd C:\\x',
+		'npm run',
+		'git restore .',
+		'git stash drop',
+		'git branch -D x',
+		'git config core.pager x',
+		'npm publish',
+		'npm uninstall x',
+		'npm.cmd publish',
+		'docker run x',
+		'gh repo delete x',
+		'robocopy a b /mir',
+		'dir > a.txt',
+		'dir | python x.py',
+		'cd src && type .env'
+	])('offers nothing for the whole run for: %s', (command) => {
+		expect(check(command).action).toBe('ask');
+		expect(check(command).runPrefixes).toBeUndefined();
+	});
+
+	it('leaves chains to be asked about where they are not judged part by part', () => {
+		expect(evaluateShellCommand('cd src && dir', policy, CWD).action).toBe('ask');
 	});
 });

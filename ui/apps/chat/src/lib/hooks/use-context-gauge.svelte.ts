@@ -39,6 +39,8 @@ export interface UseContextGaugeReturn {
 	readonly averagePrefillTokensPerSecond: number | null;
 	readonly contextPercent: number | null;
 	readonly colorLevel: ColorLevel;
+	/** Why the size is not the current turn's or model's; null when it is. */
+	readonly readingNote: string | null;
 	readonly transientDetails: string[];
 	readonly hasAnyUsage: boolean;
 	loadModel(): Promise<void>;
@@ -175,6 +177,9 @@ export function useContextGauge(): UseContextGaugeReturn {
 			return contextStatsStore.kvTotal;
 		},
 		loadModel,
+		get readingNote() {
+			return contextStatsStore.readingNote;
+		},
 		startMonitoring: () => processingState.startMonitoring(),
 		get transientDetails() {
 			return transientDetails;

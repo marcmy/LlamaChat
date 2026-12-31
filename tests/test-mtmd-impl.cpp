@@ -252,10 +252,10 @@ MAKE_TEST(test_mtmd_graph_temporal_merge_layout) {
 //
 
 MAKE_TEST(test_image_filter_layout_bounds) {
-    const auto small = mtmd_image_filter_layout::make(7, 2.25);
-    t.assert_equal("small kernel", 7, small.ksize);
-    t.assert_equal("small coefficient count", size_t(49), small.count);
-    t.assert_equal("small last offset", size_t(42), small.offset(6));
+    const auto filter = mtmd_image_filter_layout::make(7, 2.25);
+    t.assert_equal("small kernel", 7, filter.ksize);
+    t.assert_equal("small coefficient count", size_t(49), filter.count);
+    t.assert_equal("small last offset", size_t(42), filter.offset(6));
 
     // Exercise the same table layout used by both resampling passes, without
     // allocating billions of coefficients or an oversized image.

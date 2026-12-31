@@ -9,6 +9,7 @@
 		CheckCircle2,
 		Clock,
 		Cpu,
+		Download,
 		HelpCircle,
 		PanelRight,
 		Pause,
@@ -20,6 +21,7 @@
 		X
 	} from '@lucide/svelte';
 	import { ChatAgentGrantButtons } from '#lib/components/app/chat/index.ts';
+	import { DialogAgentRunExport } from '#lib/components/app/dialogs/index.ts';
 	import { ROUTES } from '#lib/constants/index.ts';
 	import type {
 		AgentClarificationAnswerEntry,
@@ -30,6 +32,7 @@
 	} from '#lib/services/agent-service.client.ts';
 	import { managedAgentStore } from '#lib/stores/chat/managed-agent.svelte.ts';
 	import { hadNothingToVerify } from '#lib/utils/agent-verification.ts';
+	import { describeActivity, stageSeconds } from '#lib/utils/managed-reply.ts';
 	import { resolve } from '$app/paths';
 
 	interface Props {
@@ -47,10 +50,12 @@
 	let retryGuidanceDraft = $state('');
 	let queueGuidanceOpen = $state(false);
 	let queueGuidanceDraft = $state('');
+	let exportOpen = $state(false);
 
 	const st = $derived(managedAgentStore.stateFor(convId));
 	const detail = $derived(st?.detail ?? null);
 	const stallAdvisory = $derived(st?.stallAdvisory ?? null);
+	const activity = $derived(st?.disconnected ? null : (st?.activity ?? null));
 	const estopActive = $derived(Boolean(managedAgentStore.health?.emergencyStop?.active));
 	const pendingDecisions = $derived(detail?.decisions.filter((d) => d.status === 'pending') ?? []);
 	const pendingApprovals = $derived(
@@ -122,6 +127,10 @@
 		return `${m}:${String(s).padStart(2, '0')}`;
 	});
 
+	const isPaused = $derived(
+		detail?.run.status === 'paused' || detail?.run.status === 'interrupted'
+	);
+
 	// Distinct human-readable status (never conflates inference, tool exec, waiting, or unverified completion)
 	const statusInfo = $derived.by(() => {
 		if (!detail) {
@@ -138,6 +147,10 @@
 			return { label: 'Reconnecting', variant: 'destructive' as const, icon: 'warn' };
 		}
 
+		if (detail.pausing) {
+			return { label: 'Pausing', variant: 'outline' as const, icon: 'pause' };
+		}
+
 		if (s === 'waiting_approval') {
 			return { label: 'Approval needed', variant: 'outline' as const, icon: 'approval' };
 		}
@@ -147,11 +160,11 @@
 		}
 
 		if (s === 'running') {
-			if (st?.livePhase === 'tool') {
+			if (activity ? activity.stage === 'executing_tool' : st?.livePhase === 'tool') {
 				return { label: 'Running tool', variant: 'secondary' as const, icon: 'tool' };
 			}
 
-			return { label: 'Inferring', variant: 'secondary' as const, icon: 'infer' };
+			return { label: 'Working', variant: 'secondary' as const, icon: 'infer' };
 		}
 
 		if (s === 'queued') {
@@ -225,6 +238,13 @@
 		}
 
 		if (st?.disconnected && !isTerminal) return 'Event stream disconnected';
+
+		if (activity && !isTerminal) {
+			const seconds = stageSeconds(activity, st?.activityAt ?? nowMs, nowMs);
+
+			// a stage that just began needs no clock
+			return seconds < 3 ? describeActivity(activity) : `${describeActivity(activity)} · ${seconds} s`;
+		}
 
 		return detail.run.currentAction ?? '';
 	});
@@ -416,20 +436,32 @@
 							Approve Plan rev {detail.run.planRevision}
 						</Button>
 					{/if}
-					{#if detail && (detail.run.status === 'paused' || detail.run.status === 'interrupted')}
+					{#if isPaused || detail?.pausing}
 						<Button
-							aria-label="Resume run"
+							aria-label={detail?.pausing ? 'Carry on without pausing' : 'Resume run'}
 							onclick={() => void managedAgentStore.resume(convId)}
 							size="sm"
+							title={detail?.pausing ? 'Carry on without pausing' : undefined}
 							variant="outline"
 						>
 							<Play class="size-3.5" />
 						</Button>
-					{:else if detail && !isTerminal}
+					{/if}
+					{#if detail?.pausing}
+						<Button
+							onclick={() => void managedAgentStore.pause(convId, true)}
+							size="sm"
+							title="Stops the step at work instead of waiting for it"
+							variant="outline"
+						>
+							Pause now
+						</Button>
+					{:else if detail && !isTerminal && !isPaused}
 						<Button
 							aria-label="Pause run"
 							onclick={() => void managedAgentStore.pause(convId)}
 							size="sm"
+							title="Pauses once the step at work is finished"
 							variant="outline"
 						>
 							<Pause class="size-3.5" />
@@ -473,6 +505,17 @@
 							{/if}
 						</Button>
 					{/if}
+					{#if detail}
+						<Button
+							aria-label="Export run"
+							onclick={() => (exportOpen = true)}
+							size="sm"
+							title="Export run"
+							variant="outline"
+						>
+							<Download class="size-3.5" />
+						</Button>
+					{/if}
 					<a
 						class="px-1 text-muted-foreground underline hover:text-foreground"
 						href={resolve(ROUTES.AGENT)}
@@ -484,6 +527,17 @@
 
 			{#if st.error && st.disconnected}
 				<p class="rounded bg-destructive/10 px-2.5 py-1.5 text-destructive">{st.error}</p>
+			{/if}
+
+			{#if activity?.notice && !isTerminal}
+				<p
+					class="flex items-start gap-2 rounded border border-border bg-muted/40 px-2.5 py-1.5"
+					data-testid="agent-activity-notice"
+					role="status"
+				>
+					<Clock class="mt-0.5 size-3.5 shrink-0" />
+					<span>{activity.notice.message}</span>
+				</p>
 			{/if}
 
 			{#if st.mcpWarning}
@@ -814,4 +868,13 @@
 			{/if}
 		{/if}
 	</div>
+{/if}
+
+{#if detail}
+	<DialogAgentRunExport
+		bind:open={exportOpen}
+		client={managedAgentStore.serviceClient}
+		conversationId={convId}
+		runId={detail.run.id}
+	/>
 {/if}

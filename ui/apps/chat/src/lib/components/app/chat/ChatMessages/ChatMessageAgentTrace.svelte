@@ -1,10 +1,11 @@
 <script lang="ts">
 	import ChatMessageToolCallBlock from './ChatMessage/ChatMessageToolCall/ChatMessageToolCallBlock.svelte';
+	import ChatMessageToolCallBlockDefault from './ChatMessage/ChatMessageToolCall/ChatMessageToolCallBlockDefault.svelte';
 	import ChatMessageToolCallGroup from './ChatMessage/ChatMessageToolCall/ChatMessageToolCallGroup.svelte';
 	import { parseExecShellCommandMeta } from './ChatMessage/ChatMessageToolCall/parsers/exec-shell-command';
 	import { setToolCallElapsedContext } from './ChatMessage/ChatMessageToolCall/tool-call-elapsed';
 	import ChatMessageReasoningBlock from './ChatMessageReasoningBlock.svelte';
-	import { groupToolCallRuns, isToolCallStep } from '@ggml-org/llama-harness';
+	import { groupToolCallRuns, isReasoningStep, isToolCallStep } from '@ggml-org/llama-harness';
 	import {
 		ChatMessageActionCardContinueRequest,
 		ChatMessageActionCardPermissionRequest,
@@ -12,10 +13,15 @@
 		ChatMessageStatistics,
 		MarkdownContent
 	} from '#lib/components/app/index.ts';
-	import { REPLY_STATUS_FALLBACK, TOOL_CALL_GROUP_MIN_CALLS } from '#lib/constants/index.ts';
+	import {
+		REPLY_STATUS_FALLBACK,
+		SETTINGS_KEYS,
+		TOOL_CALL_GROUP_MIN_CALLS
+	} from '#lib/constants/index.ts';
 	import {
 		AgenticSectionType,
 		ChatMessageStatsView,
+		type ReasoningOutcome,
 		ToolPermissionDecision
 	} from '#lib/enums/index.ts';
 	import { agenticStore, conversationsStore, settingsStore } from '#lib/stores/index.ts';
@@ -28,6 +34,7 @@
 	import {
 		deriveAgenticSections,
 		isSectionExpandedByDefault,
+		markRunningCalls,
 		showsReplyStatus
 	} from '#lib/utils/index.ts';
 
@@ -41,12 +48,15 @@
 		 * 40%" ), empty while tokens stream, null when the reply is not live.
 		 */
 		statusText?: string | null;
+		/** How the last thought ended, for a reply an Agent Service run writes. */
+		reasoningOutcome?: ReasoningOutcome;
 	}
 
 	let {
 		isLastAssistantMessage = false,
 		isStreaming: isChatStreaming = false,
 		message,
+		reasoningOutcome,
 		statusText = null,
 		toolMessages = []
 	}: Props = $props();
@@ -109,7 +119,49 @@
 		agenticStore.resolveContinue(message.convId, shouldContinue);
 	}
 
-	const sections = $derived(deriveAgenticSections(message, toolMessages, [], isStreaming));
+	// a reply an Agent Service run writes; the run is live for as long as it has a status
+	const isManaged = $derived(Boolean(message.agentRunId));
+	const isRunLive = $derived(isManaged && statusText !== null);
+	const showAgentReasoning = $derived(
+		isManaged && Boolean(settingsStore.config.showAgentReasoning)
+	);
+
+	const ownSections = $derived(deriveAgenticSections(message, toolMessages, [], isStreaming));
+	const sections = $derived(isRunLive ? markRunningCalls(ownSections) : ownSections);
+	const hasReasoning = $derived(sections.some((section) => isReasoningStep(section)));
+
+	function toggleAgentReasoning() {
+		// one switch for every thought, so those opened or closed by hand follow it too
+		for (const index of Object.keys(expandedStates).map(Number)) {
+			if (sections[index] && isReasoningStep(sections[index])) delete expandedStates[index];
+		}
+
+		settingsStore.updateConfig(SETTINGS_KEYS.SHOW_AGENT_REASONING, !showAgentReasoning);
+	}
+
+	/** Runs of calls as one row. Thoughts that are to be seen stay out of it and part the runs. */
+	function groupRows(indices: number[]): TraceItem[] {
+		if (!showAgentReasoning) {
+			return groupToolCallRuns(sections, indices, TOOL_CALL_GROUP_MIN_CALLS);
+		}
+
+		const rows: TraceItem[] = [];
+
+		let run: number[] = [];
+
+		for (const index of indices) {
+			if (!isReasoningStep(sections[index])) {
+				run.push(index);
+
+				continue;
+			}
+
+			rows.push(...groupToolCallRuns(sections, run, TOOL_CALL_GROUP_MIN_CALLS), index);
+			run = [];
+		}
+
+		return [...rows, ...groupToolCallRuns(sections, run, TOOL_CALL_GROUP_MIN_CALLS)];
+	}
 
 	// The command the pending call would run, for the permission card: the gate
 	// names the call it is asking about, so an earlier call of the same tool
@@ -143,13 +195,7 @@
 	// the reply is a single list.
 	const turns: TraceItem[][] = $derived.by(() => {
 		if (!showAgenticTurnStats) {
-			return [
-				groupToolCallRuns(
-					sections,
-					sections.map((_, i) => i),
-					TOOL_CALL_GROUP_MIN_CALLS
-				)
-			];
+			return [groupRows(sections.map((_, i) => i))];
 		}
 
 		const result: TraceItem[][] = [];
@@ -157,8 +203,7 @@
 		let indices: number[] = [];
 		let prevWasTool = false;
 
-		const pushTurn = () =>
-			result.push(groupToolCallRuns(sections, indices, TOOL_CALL_GROUP_MIN_CALLS));
+		const pushTurn = () => result.push(groupRows(indices));
 
 		for (let i = 0; i < sections.length; i++) {
 			const isTool = isToolCallStep(sections[i]);
@@ -231,6 +276,12 @@
 		return toolCallId && startedAt !== null ? { startedAt, toolCallId } : null;
 	});
 
+	const lastReasoningIndex = $derived(
+		sections.findLastIndex(
+			({ type }) =>
+				type === AgenticSectionType.REASONING || type === AgenticSectionType.REASONING_PENDING
+		)
+	);
 	const lastToolIndex = $derived(sections.findLastIndex((section) => isToolCallStep(section)));
 
 	// The status row shows only while nothing else in the reply is moving: a
@@ -256,6 +307,8 @@
 		if (expandedStates[index] !== undefined) {
 			return expandedStates[index];
 		}
+
+		if (showAgentReasoning && isReasoningStep(section)) return true;
 
 		// opening a group while a call runs shows that call's live output
 		if (inOpenGroup && isExecutingCall(section)) return true;
@@ -310,18 +363,29 @@
 			{isStreaming}
 			onToggle={() => toggleExpanded(index, section)}
 			open={isExpanded(index, section)}
+			outcome={index === lastReasoningIndex ? reasoningOutcome : undefined}
 			{section}
 		/>
 	{:else if section.type === AgenticSectionType.TOOL_CALL || section.type === AgenticSectionType.TOOL_CALL_PENDING || section.type === AgenticSectionType.TOOL_CALL_STREAMING}
-		<ChatMessageToolCallBlock
-			attachments={section.toolResultExtras}
-			{conversationCwd}
-			isExecuting={isExecutingCall(section)}
-			{isStreaming}
-			onToggle={() => toggleExpanded(index, section, inOpenGroup)}
-			open={isExpanded(index, section, inOpenGroup)}
-			{section}
-		/>
+		{#if isManaged}
+			<!-- the service's own tools share names with the server's, not arguments or results -->
+			<ChatMessageToolCallBlockDefault
+				isStreaming={isRunLive}
+				onToggle={() => toggleExpanded(index, section, inOpenGroup)}
+				open={isExpanded(index, section, inOpenGroup)}
+				{section}
+			/>
+		{:else}
+			<ChatMessageToolCallBlock
+				attachments={section.toolResultExtras}
+				{conversationCwd}
+				isExecuting={isExecutingCall(section)}
+				{isStreaming}
+				onToggle={() => toggleExpanded(index, section, inOpenGroup)}
+				open={isExpanded(index, section, inOpenGroup)}
+				{section}
+			/>
+		{/if}
 	{/if}
 {/snippet}
 
@@ -333,7 +397,8 @@
 			elapsedEndedAt={loop?.endedAt ?? null}
 			elapsedStartedAt={loop?.startedAt ?? null}
 			executingToolCallId={currentlyExecutingToolCallId}
-			{isStreaming}
+			isStreaming={isStreaming || isRunLive}
+			keepCount={isManaged}
 			onToggle={() => toggleGroupExpanded(item)}
 			open={groupOpen}
 			sections={item.map((i) => sections[i])}
@@ -355,6 +420,17 @@
 {/snippet}
 
 <div class="agent-trace gap-2">
+	{#if isManaged && hasReasoning}
+		<button
+			aria-pressed={showAgentReasoning}
+			class="cursor-pointer self-end text-caption text-muted-foreground transition-colors hover:text-foreground"
+			onclick={toggleAgentReasoning}
+			type="button"
+		>
+			{showAgentReasoning ? 'Fold all reasoning' : 'Show all reasoning'}
+		</button>
+	{/if}
+
 	{#each turns as items, turnIndex (turnIndex)}
 		{#if showTurnStats}
 			{@const turnStats = message?.timings?.agentic?.perTurn?.[turnIndex]}
@@ -363,7 +439,7 @@
 				{@render renderItems(items)}
 
 				{#if turnStats}
-					<div class="turn-stats transition-opacity duration-150 mt-1 mb-4">
+					<div class="turn-stats mt-1 mb-4 transition-opacity duration-150">
 						<ChatMessageStatistics
 							agenticTimings={turnStats.toolCalls.length > 0
 								? buildTurnAgenticTimings(turnStats)

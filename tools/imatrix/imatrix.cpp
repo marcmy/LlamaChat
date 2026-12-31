@@ -2389,6 +2389,9 @@ static bool show_statistics(const common_params & params) {
 }
 
 int main(int argc, char ** argv) {
+    // every return must write out the queued log lines: the error that explains it is the last one
+    struct log_flush { ~log_flush() { common_log_flush(common_log_main()); } } flush_at_exit;
+
     std::setlocale(LC_NUMERIC, "C");
 
     common_params params;
