@@ -32,6 +32,9 @@ const defs = [
 const entries = buildToolIndex(defs, providers);
 const pick = (goal: string, from = entries) => selectAdaptiveTools({ entries: from, goal, matchedSkills: matchLocalSkills(goal, 2) }).selectedNames;
 
+// The computer-use guide is a local skill (mcp-skills/roots.json) and not part of this repository.
+const NO_GUIDE = matchLocalSkills('Open Calculator', 1)[0]?.id === 'computer-use' ? false : 'needs the local computer-use skill';
+
 const DESKTOP_GOALS = [
   'Open Calculator', 'Open Notepad and write a poem', 'Interact with a Windows application',
   'Check what is displayed in a particular window', 'Click a button', 'Change a dropdown selection',
@@ -39,7 +42,7 @@ const DESKTOP_GOALS = [
   'Take a screenshot of a specific application', 'Interact with a window without stealing focus',
 ];
 
-test('every desktop prompt exposes desktop tools, no browser tools, and the local skill first', () => {
+test('every desktop prompt exposes desktop tools, no browser tools, and the local skill first', { skip: NO_GUIDE }, () => {
   for (const goal of DESKTOP_GOALS) {
     const names = pick(goal);
     assert.ok(names.includes('computer_find_apps') && names.includes('computer_find_elements'), goal);
@@ -128,7 +131,7 @@ test('tool_catalog finds the right desktop tool by task wording', () => {
   assert.equal(searchToolIndex({ entries, query: 'computer_find_apps' }).items[0].permission, 'read');
 });
 
-test('early guidance names the semantic route, stays short, and never suggests acting when it cannot', () => {
+test('early guidance names the semantic route, stays short, and never suggests acting when it cannot', { skip: NO_GUIDE }, () => {
   const make = (goal: string, activeTools: string[], mode: 'execute' | 'plan' = 'execute') =>
     buildEarlyTaskGuidance({ goal, mode, verifyEnabled: false, activeTools, matchedSkills: matchLocalSkills(goal, 1) });
   const hint = make('Open Notepad and write a poem', pick('Open Notepad and write a poem'));

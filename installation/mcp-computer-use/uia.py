@@ -550,7 +550,10 @@ class UiaService:
         detail: bool = False,
         changes_only: bool = False,
         budget_s: float = 4.5,
+        against: list[tuple[str, str]] | None = None,
+        remember: bool = True,
     ) -> dict[str, Any]:
+        """against: compare with this earlier list of states instead of with the last outline the model asked for."""
         win = self._window(hwnd)
 
         def work(drv: Any, _job: Job) -> dict[str, Any]:
@@ -596,8 +599,9 @@ class UiaService:
                         pass
             out: dict[str, Any] = {"window": _short(root.name or win["title"], 140), "hwnd": hwnd, "process": win["process"]}
             truncated = bool(pending)
-            if changes_only and hwnd in self._last_tree:
-                old = collections.Counter(state for _, state in self._last_tree[hwnd])
+            earlier = against if against is not None else self._last_tree.get(hwnd) if changes_only else None
+            if earlier is not None:
+                old = collections.Counter(state for _, state in earlier)
                 fresh = []
                 for item, (_, state) in zip(elements, seen):
                     if old[state] > 0:
@@ -606,11 +610,14 @@ class UiaService:
                         fresh.append(item)
                 elements = fresh
                 labels = {label for label, _ in seen}
-                gone = [label for label, _ in self._last_tree[hwnd] if label not in labels]
+                gone = [label for label, _ in earlier if label not in labels]
                 out["changes_only"] = True
                 if gone and not truncated:
                     out["removed"] = gone[:40]
-            self._last_tree[hwnd] = seen
+            if remember:
+                self._last_tree[hwnd] = seen
+            else:
+                out["states"] = seen
             while len(self._last_tree) > 20:
                 self._last_tree.pop(next(iter(self._last_tree)))
             out.update(element_count=len(elements), truncated=truncated, elements=elements)
@@ -625,6 +632,11 @@ class UiaService:
             return out
 
         return self.run(work, budget_s + 6.0)
+
+    def outline(self, hwnd: int, *, max_elements: int, against: list[tuple[str, str]] | None, budget_s: float) -> dict[str, Any]:
+        """The controls of a window for the look after an action, with their states under 'states'."""
+        return self.tree(hwnd, ref_bounds=wb.get_monitor_bounds(1), max_depth=8, max_elements=max_elements, budget_s=budget_s,
+                         against=against, remember=False)  # fmt: skip
 
     @staticmethod
     def _listed(node: Node, interactive_only: bool) -> bool:

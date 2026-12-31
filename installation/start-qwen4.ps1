@@ -68,7 +68,9 @@ if (Test-Path (Join-Path $customUi "index.html")) {
 $torState = $null
 if (-not $NoTor -and (Test-Path "$PSScriptRoot\ensure-tor.ps1")) {
   . "$PSScriptRoot\ensure-tor.ps1" -Action Lib
+  . "$PSScriptRoot\process-guard.ps1"
   $torState = Start-LocalTor
+  Set-LauncherOwned $torState 'tor.exe' '*\tor-runtime\torrc*'
 }
 
 try {

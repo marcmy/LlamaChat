@@ -1,6 +1,7 @@
 """Window-specific capture: Windows Graphics Capture first, PrintWindow second.
 
-Nothing stays open between calls. A failed window capture is reported as a failure;
+No window is being captured between calls. The Direct3D device is kept for a few seconds, because making one takes
+longer than the capture itself. A failed window capture is reported as a failure;
 it only falls back to desktop pixels when no other window covers the target.
 """
 
@@ -8,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import queue
 import sys
 import threading
 import time
@@ -20,6 +22,7 @@ import winapi as wa
 FRAME_TIMEOUT_S = 1.5
 WORKER_TIMEOUT_S = 6.0
 MAX_STUCK = 2
+IDLE_S = 10.0  # then the Direct3D device and its thread are gone too
 
 _stuck: list[threading.Thread] = []
 
@@ -76,7 +79,7 @@ def _release(ptr: Any) -> None:
 
 
 class D3DDevice:
-    """Short-lived Direct3D 11 device exposed to WinRT."""
+    """Direct3D 11 device exposed to WinRT."""
 
     def __init__(self) -> None:
         from winrt.windows.graphics.directx.direct3d11.interop import create_direct3d11_device_from_dxgi_device
@@ -127,67 +130,221 @@ def surface_to_image(surface: Any) -> Any:
         bmp.copy_to_buffer(raw)
     finally:
         bmp.close()
-    return Image.frombuffer("RGB", (w, h), bytes(raw), "raw", "BGRX", 0, 1)
+    return Image.frombuffer("RGB", (w, h), raw, "raw", "BGRX", 0, 1)
 
 
-def grab_wgc(hwnd: int, cursor: bool, item_factory: Any = None) -> Any:
+class _Session:
+    """Windows Graphics Capture of one window. Lives on the worker thread."""
+
+    def __init__(self, device: D3DDevice, make_item: Any, cursor: bool) -> None:
+        from winrt.windows.graphics.capture import Direct3D11CaptureFramePool
+        from winrt.windows.graphics.directx import DirectXPixelFormat
+
+        self.device, self.format = device, DirectXPixelFormat.B8_G8_R8_A8_UINT_NORMALIZED
+        self.pool = self.session = self.last = None
+        self.item = make_item()
+        self.size = (self.item.size.width, self.item.size.height)
+        if min(self.size) <= 0:
+            raise CaptureFailed("the window has no capturable surface")
+        self.pool = Direct3D11CaptureFramePool.create_free_threaded(device.winrt, self.format, 2, self.item.size)
+        try:
+            self.session = self.pool.create_capture_session(self.item)
+            for attr, val in (("is_cursor_capture_enabled", cursor), ("is_border_required", False)):
+                try:
+                    setattr(self.session, attr, val)
+                except Exception:
+                    pass  # older Windows builds lack the property
+            self.session.start_capture()
+        except BaseException:
+            self.close()
+            raise
+
+    def grab(self) -> Any:
+        """The window as it is now. Windows sends a frame per change, so no new one means the last still holds."""
+        end = time.monotonic() + FRAME_TIMEOUT_S
+        while True:
+            newest = None
+            while (frame := self.pool.try_get_next_frame()) is not None:
+                if newest is not None:
+                    newest.close()
+                newest = frame
+            if newest is not None:
+                try:
+                    size = newest.content_size
+                    if (size.width, size.height) != self.size and min(size.width, size.height) > 0:
+                        # resized: this frame was cut to the old size, so wait for one of the new
+                        self.size, self.last = (size.width, size.height), None
+                        self.pool.recreate(self.device.winrt, self.format, 2, size)
+                        continue
+                    img = surface_to_image(newest.surface)
+                    self.last = img.crop((0, 0, min(img.width, size.width), min(img.height, size.height)))
+                finally:
+                    newest.close()
+            if self.last is not None:
+                return self.last
+            if time.monotonic() > end:
+                raise CaptureFailed("the window delivered no frame")
+            time.sleep(0.004)
+
+    def close(self) -> None:
+        for obj in (self.session, self.pool):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        self.session = self.pool = self.item = self.last = None
+
+
+class _Worker:
+    """The one thread that owns the Direct3D device. It ends by itself when idle."""
+
+    def __init__(self) -> None:
+        self.jobs: queue.SimpleQueue[tuple[Any, dict[str, Any], threading.Event]] = queue.SimpleQueue()
+        self.device: D3DDevice | None = None
+        self.alive = True
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._run, name="Windows Graphics Capture", daemon=True)
+        self.thread.start()
+
+    def submit(self, fn: Any) -> tuple[dict[str, Any], threading.Event] | None:
+        box: dict[str, Any] = {}
+        done = threading.Event()
+        with self.lock:
+            if not self.alive:
+                return None
+            self.jobs.put((fn, box, done))
+        return box, done
+
+    def the_device(self) -> D3DDevice:
+        if self.device is None:
+            self.device = D3DDevice()
+        return self.device
+
+    def drop_device(self) -> None:
+        if self.device is not None:
+            self.device.close()
+            self.device = None
+
+    def _run(self) -> None:
+        from winrt.runtime import ApartmentType, init_apartment, uninit_apartment
+
+        init_apartment(ApartmentType.MULTI_THREADED)
+        try:
+            while True:
+                try:
+                    fn, box, done = self.jobs.get(timeout=IDLE_S)
+                except queue.Empty:
+                    with self.lock:
+                        if self.jobs.empty():
+                            self.alive = False
+                            return
+                    continue
+                try:
+                    box["ok"] = fn(self)
+                except BaseException as exc:
+                    box["err"] = exc
+                    self.drop_device()  # a lost device would fail every later capture as well
+                done.set()
+                del fn, box, done
+                if not self.alive:
+                    return
+        finally:
+            self.alive = False
+            self.drop_device()
+            uninit_apartment()
+
+
+_worker: _Worker | None = None
+_worker_lock = threading.Lock()
+
+
+def _on_worker(fn: Any) -> Any:
+    global _worker
+    with _worker_lock:
+        _stuck[:] = [t for t in _stuck if t.is_alive()]
+        if len(_stuck) >= MAX_STUCK:
+            raise CaptureFailed("earlier captures are still blocked by an unresponsive app")
+        job = _worker.submit(fn) if _worker else None
+        if job is None:
+            _worker = _Worker()
+            job = _worker.submit(fn)
+        worker = _worker
+    assert job is not None
+    box, done = job
+    if not done.wait(WORKER_TIMEOUT_S):
+        with _worker_lock:
+            worker.alive = False
+            if _worker is worker:
+                _worker = None
+                _stuck.append(worker.thread)
+        raise CaptureFailed("Windows Graphics Capture timed out")
+    if "err" in box:
+        exc = box["err"]
+        raise exc if isinstance(exc, CaptureFailed) else CaptureFailed(f"{type(exc).__name__}: {exc}")
+    return box["ok"]
+
+
+class Burst:
+    """Several pictures of one window in a row, over one capture session. Close it when done."""
+
+    def __init__(self, item_factory: Any = None) -> None:
+        self.hwnd = 0
+        self.session: _Session | None = None
+        self.owner: _Worker | None = None
+        self.item_factory = item_factory
+
+    def grab(self, hwnd: int, cursor: bool = False) -> Any:
+        make_item = self.item_factory or _item_maker(hwnd)
+
+        def work(worker: _Worker) -> Any:
+            from winrt.windows.graphics.capture import GraphicsCaptureSession
+
+            if self.session is None or self.hwnd != hwnd or self.owner is not worker:
+                self._end()
+                if not GraphicsCaptureSession.is_supported():
+                    raise CaptureFailed("Windows Graphics Capture is not supported here")
+                self.session, self.hwnd, self.owner = _Session(worker.the_device(), make_item, cursor), hwnd, worker
+            try:
+                return self.session.grab()
+            except BaseException:
+                self._end()
+                raise
+
+        return _on_worker(work)
+
+    def _end(self) -> None:
+        session, self.session = self.session, None
+        if session is not None:
+            session.close()
+
+    def close(self) -> None:
+        if self.session is not None:
+            try:
+                _on_worker(lambda _worker: self._end())
+            except CaptureFailed:
+                pass
+
+
+def _item_maker(hwnd: int) -> Any:
     try:
         with COM_IMPORT_LOCK:
             sys.coinit_flags = 0  # type: ignore[attr-defined]
             import winrt.windows.foundation  # noqa: F401
             import winrt.windows.graphics  # noqa: F401
-            from winrt.runtime import ApartmentType, init_apartment, uninit_apartment
-            from winrt.windows.graphics.capture import Direct3D11CaptureFramePool, GraphicsCaptureSession
+            import winrt.windows.graphics.directx  # noqa: F401
             from winrt.windows.graphics.capture.interop import create_for_window
-            from winrt.windows.graphics.directx import DirectXPixelFormat
     except ImportError as exc:
         raise CaptureFailed(f"Windows Graphics Capture packages are missing ({exc.name})") from exc
+    return lambda: create_for_window(hwnd)
 
-    make_item = item_factory or (lambda: create_for_window(hwnd))
 
-    def work() -> Any:
-        init_apartment(ApartmentType.MULTI_THREADED)
-        device = pool = session = frame = item = None
-        try:
-            if not GraphicsCaptureSession.is_supported():
-                raise CaptureFailed("Windows Graphics Capture is not supported here")
-            item = make_item()
-            if item.size.width <= 0 or item.size.height <= 0:
-                raise CaptureFailed("the window has no capturable surface")
-            device = D3DDevice()
-            pool = Direct3D11CaptureFramePool.create_free_threaded(
-                device.winrt, DirectXPixelFormat.B8_G8_R8_A8_UINT_NORMALIZED, 1, item.size
-            )
-            session = pool.create_capture_session(item)
-            for attr, val in (("is_cursor_capture_enabled", cursor), ("is_border_required", False)):
-                try:
-                    setattr(session, attr, val)
-                except Exception:
-                    pass  # older Windows builds lack the property
-            session.start_capture()
-            end = time.monotonic() + FRAME_TIMEOUT_S
-            while frame is None:
-                frame = pool.try_get_next_frame()
-                if frame is None:
-                    if time.monotonic() > end:
-                        raise CaptureFailed("the window delivered no frame")
-                    time.sleep(0.01)
-            size = frame.content_size
-            img = surface_to_image(frame.surface)
-            return img.crop((0, 0, min(img.width, size.width), min(img.height, size.height)))
-        finally:
-            for obj in (frame, session, pool):
-                if obj is not None:
-                    try:
-                        obj.close()
-                    except Exception:
-                        pass
-            frame = session = pool = item = None
-            if device is not None:
-                device.close()
-            uninit_apartment()
-
-    return _bounded(work, WORKER_TIMEOUT_S, "Windows Graphics Capture")
+def grab_wgc(hwnd: int, cursor: bool, item_factory: Any = None) -> Any:
+    burst = Burst(item_factory)
+    try:
+        return burst.grab(hwnd, cursor)
+    finally:
+        burst.close()
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +471,7 @@ def _grab_desktop(bounds: dict[str, int]) -> Any:
         return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
 
-def capture_window(hwnd: int, *, method: str = "auto", cursor: bool = False) -> tuple[Any, dict[str, Any]]:
+def capture_window(hwnd: int, *, method: str = "auto", cursor: bool = False, burst: Burst | None = None) -> tuple[Any, dict[str, Any]]:
     """Return (image, details). The image covers details['source_bounds_px'] exactly."""
     if method not in ("auto", "wgc", "printwindow", "desktop"):
         raise ToolError("invalid_argument", f"Unknown capture method {method!r}.")
@@ -336,7 +493,7 @@ def capture_window(hwnd: int, *, method: str = "auto", cursor: bool = False) -> 
         before = wa.frame_bounds(hwnd)
         try:
             if how == "wgc":
-                img = grab_wgc(hwnd, cursor)
+                img = burst.grab(hwnd, cursor) if burst else grab_wgc(hwnd, cursor)
             elif how == "printwindow":
                 img = grab_printwindow(hwnd)
             else:

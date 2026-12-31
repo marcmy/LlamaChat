@@ -274,5 +274,18 @@ server.setRequestHandler(CallToolRequestSchema,async(req,extra)=>{
    return out;
  }catch(e){return result(String(e.message).slice(0,500),true,null,false)}
 });
-server.onclose=()=>{for(const c of clients.values())c.close().catch(()=>{});};
+// The SDK does not notice that llama-server is gone: without this the proxy and its upstreams stay forever.
+let ending=false;
+async function end(){
+  if(ending)return;
+  ending=true;
+  setTimeout(()=>process.exit(0),8000).unref();
+  if(pending)await Promise.race([pending.catch(()=>{}),new Promise(r=>setTimeout(r,3000))]);
+  await Promise.all([...clients.values()].map(c=>c.close().catch(()=>{})));
+  process.exit(0);
+}
+server.onclose=end;
+process.stdin.on('end',end);
+process.stdin.on('close',end);
+process.stdout.on('error',end);
 server.connect(new StdioServerTransport()).catch(()=>process.exit(1));

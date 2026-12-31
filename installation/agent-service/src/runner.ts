@@ -18,12 +18,17 @@ import {
   buildContextBreakdown,
   estimateMessageTokens,
   hardTrimForOverflow,
+  imagePartCount,
+  isEarlyPruneWorthwhile,
   pruneStaleToolOutputs,
   runServiceCompaction,
+  stripObsoleteMedia,
 } from './compaction.ts';
 import { isOnDemandTool } from '../../../ui/apps/chat/src/lib/utils/on-demand-tools.ts';
 import type { RedactedLogger } from './config.ts';
-import { AgentDatabase, StaleRevisionError, StorageQuotaExceededError } from './db.ts';
+import { AgentDatabase, extractAttachmentIds, StaleRevisionError, StorageQuotaExceededError } from './db.ts';
+import { beginThoughts, needsThoughtBegun } from './begin-thought.ts';
+import { settleHistory } from './resume-history.ts';
 import { recoverIncompleteRevertJournals, revertTurnSnapshots } from './diff-snapshots.ts';
 import {
   clearEmergencyStopLatch,
@@ -43,6 +48,12 @@ import { InferenceQueue } from './inference-queue.ts';
 import { discoverProjectInstructions } from './instructions.ts';
 import { sendNativeNotification } from './notify.ts';
 import { ADAPTER_TOOL_DEFINITIONS, ProviderManager } from './providers.ts';
+import {
+  PerformanceStats,
+  RunActivity,
+  type MetricSummary,
+  type RunActivitySnapshot,
+} from './run-activity.ts';
 import { SecretStore } from './secrets.ts';
 import { StallObserver } from './stall-observer.ts';
 import {
@@ -60,6 +71,7 @@ import {
   type DesktopGrantOffer,
   type DesktopGrants,
 } from './desktop-grants.ts';
+import { desktopHostSettings, desktopProfileOf } from './desktop-profile.ts';
 import {
   actsOnDesktop,
   argumentProblem,
@@ -75,10 +87,13 @@ import {
   executeServiceTool,
   extractUnwrappedTarget,
   filterDisabledTools,
+  isDesktopRead,
   isParallelSafeToolCall,
   isHiddenInPlanMode,
   isToolAllowedInPlanMode,
   isToolDisabled,
+  looksAtDesktop,
+  unconfirmedDesktopAction,
   MEMORY_TOOL_DEFINITIONS,
   MEMORY_TOOL_NAMES,
   parseArgsObject,
@@ -93,6 +108,7 @@ import {
   validateClarificationAnswer,
   validateClarificationQuestions,
   validatePlanUpdate,
+  type ServiceToolOutcome,
 } from './tools.ts';
 import {
   buildVerifyDirective,
@@ -167,7 +183,11 @@ export function extractLoopGuardChoice(resolution: Record<string, unknown>): {
   };
 }
 
+/** The last of these says whether a run was asked to pause and has not yet. */
+const PAUSE_EVENTS = ['run.pause_requested', 'run.paused', 'run.resumed'];
+
 type EventListener = (event: RunEventRecord) => void;
+type ActivityListener = (activity: RunActivitySnapshot) => void;
 
 interface DecisionWaiter {
   resolve: (resolution: Record<string, unknown>) => void;
@@ -190,12 +210,29 @@ interface ActiveRunControl {
   startedAtMs: number;
   toolCallsUsed: number;
   promise: Promise<void>;
+  activity: RunActivity;
+  /** A desktop action that got no answer: another one waits until the model has looked at the screen. */
+  unconfirmedAction: string | null;
+  /** When the last desktop action ended, on the monotonic clock. */
+  lastDesktopActionAt: number | null;
+  /** Goes up whenever earlier messages are shortened or removed. */
+  historyRevision: number;
 }
 
 const TOKEN_FLUSH_MS = 80;
 const TOKEN_FLUSH_CHARS = 256;
 const LEASE_DURATION_MS = 120_000;
 const MAX_TRANSIENT_RETRIES = 2;
+/** Clients take silence for a dead connection after several of these. */
+const ACTIVITY_INTERVAL_MS = 5_000;
+/** Asking the model again changes nothing outside it, so a lost connection to it is retried after these waits. */
+const INFERENCE_RETRY_DELAYS_MS = [2_000, 5_000];
+/** Old pictures kept when the context is reduced: the current view and those to compare it with. */
+const KEPT_IMAGES_AFTER_REDUCTION = 3;
+/** A reduction must get below this share of the threshold, or the next turn would need another one. */
+const REDUCTION_TARGET = 0.85;
+/** Encoded pictures of a run kept in memory, so each request does not read and encode them all again. */
+const MAX_IMAGE_CACHE_BYTES = 48 * 1024 * 1024;
 const MAX_SENT_TOOLS_RUNS = 20;
 const ENDED_STATUSES: ReadonlySet<string> = new Set([
   RUN_STATUS.COMPLETED,
@@ -212,12 +249,23 @@ export class RunManager {
 
   private readonly activeRuns = new Map<string, ActiveRunControl>();
   private readonly decisionWaiters = new Map<string, DecisionWaiter>();
+  /** Runs asked to pause as soon as the step they are in is finished. */
+  private readonly pausing = new Set<string>();
+  /** Runs whose approved tool is carried out outside a run loop, as after a restart of the service. */
+  private readonly finishing = new Set<string>();
   private readonly listeners = new Map<string, Set<EventListener>>();
+  private readonly activityListeners = new Map<string, Set<ActivityListener>>();
+  /** Timings of every run since the service started. */
+  private readonly performanceStats = new PerformanceStats();
   private mcpServerByTool: Record<string, string> = {};
+  /** The desktop server takes the host settings of a profile. One from before 2.1 refuses arguments it does not know. */
+  private desktopTakesHostSettings = false;
   private readonly permittedToolDefsByRun = new Map<string, typeof BUILTIN_TOOL_DEFINITIONS>();
   private readonly providerByToolByRun = new Map<string, Record<string, string>>();
   /** Desktop approvals the user gave for a whole run. Gone when the run ends or the service restarts. */
   private readonly desktopGrantsByRun = new Map<string, DesktopGrants>();
+  /** Beginnings of shell commands allowed until the run ends. In memory only, like the desktop approvals. */
+  private readonly shellGrantsByRun = new Map<string, Set<string>>();
   /** What each recent run last sent the model, for the context breakdown. Kept after the run ends. */
   private readonly sentToolsByRun = new Map<string, Array<{ def: ToolDefinition; provider: string }>>();
   private mcpStatus: McpDiscoveryStatus = {
@@ -251,10 +299,18 @@ export class RunManager {
     };
   }
 
+  private desktopExtras(run: RunRecord, toolName: string, control: { historyRevision: number } | undefined) {
+    if (!this.desktopTakesHostSettings || !toolName.startsWith('computer_')) return undefined;
+    return { _host: desktopHostSettings(desktopProfileOf(run.contextBudget), run.id, control?.historyRevision ?? 0) };
+  }
+
   async refreshMcpDiscovery(opts?: { retries?: number; backoffMs?: number; timeoutMs?: number }) {
     const res = await discoverLlamaMcpTools(this.cfg.llamaUrl, opts);
     if (res.ok) {
       this.mcpServerByTool = { ...res.serverByTool };
+      const click = res.tools.find((t) => t.function.name === 'computer_click');
+      const properties = (click?.function.parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
+      this.desktopTakesHostSettings = Boolean(properties?.observe_after);
     }
     this.mcpStatus = {
       status: res.ok ? 'ready' : 'unavailable',
@@ -377,6 +433,31 @@ export class RunManager {
     };
   }
 
+  /** Follows what the run is doing. Apart from the events: it is neither stored nor replayed. */
+  subscribeActivity(runId: string, listener: ActivityListener): () => void {
+    const set = this.activityListeners.get(runId) ?? new Set();
+    this.activityListeners.set(runId, set);
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+      if (set.size === 0 && this.activityListeners.get(runId) === set) this.activityListeners.delete(runId);
+    };
+  }
+
+  /** Null for a run that is not being worked on: ended, paused, or waiting for a restart. */
+  getActivity(runId: string): RunActivitySnapshot | null {
+    return this.activeRuns.get(runId)?.activity.snapshot() ?? null;
+  }
+
+  getPerformance(): Record<string, MetricSummary> {
+    return this.performanceStats.summary();
+  }
+
+  private measure(control: ActiveRunControl, name: string, value: number | null | undefined): void {
+    control.activity.stats.record(name, value);
+    this.performanceStats.record(name, value);
+  }
+
   private hasSubscribers(runId: string): boolean {
     const set = this.listeners.get(runId);
     return Boolean(set && set.size > 0);
@@ -417,7 +498,10 @@ export class RunManager {
     };
     const safePayload = redactUnknownPayload(payload);
     const res = this.db.transitionRun(runId, safePatch, eventType, safePayload);
-    if (ENDED_STATUSES.has(res.run.status)) this.desktopGrantsByRun.delete(runId);
+    if (ENDED_STATUSES.has(res.run.status)) {
+      this.desktopGrantsByRun.delete(runId);
+      this.shellGrantsByRun.delete(runId);
+    }
     this.broadcast(res.event);
     return res;
   }
@@ -521,8 +605,12 @@ export class RunManager {
           status: run.status,
           pendingDecisions: pending.length,
         });
-        continue;
+        // answered already, but its tool had not finished: that is looked at below
+        if (pending.length > 0) continue;
       }
+
+      // the service was closed before the step was finished, so the pause is due now
+      if (this.db.lastEventType(run.id, PAUSE_EVENTS) === 'run.pause_requested') this.pausing.add(run.id);
 
       if (run.status === RUN_STATUS.QUEUED) {
         this.scheduleRun(run.id);
@@ -658,6 +746,7 @@ export class RunManager {
           'run.status',
           { reason: 'recovery_review_required' }
         );
+        if (this.pausing.has(run.id)) this.pauseNow(run.id, 'recovery');
       } else {
         this.emitTransition(
           run.id,
@@ -852,6 +941,10 @@ export class RunManager {
 
   scheduleRun(runId: string): void {
     if (this.activeRuns.has(runId)) return;
+    if (this.pausing.has(runId)) {
+      this.pauseNow(runId, 'step_finished');
+      return;
+    }
     const run = this.db.getRun(runId);
     const budget = run?.budget ?? null;
     const controller = new AbortController();
@@ -875,15 +968,78 @@ export class RunManager {
       startedAtMs: Date.now(),
       toolCallsUsed: 0,
       promise: Promise.resolve(),
+      activity: new RunActivity({
+        runId,
+        timings: run?.timings as Record<string, unknown> | null | undefined,
+        publish: (snapshot) => {
+          for (const listener of this.activityListeners.get(runId) ?? []) {
+            try {
+              listener(snapshot);
+            } catch {
+              // ignore subscriber errors
+            }
+          }
+        },
+      }),
+      unconfirmedAction: unconfirmedDesktopAction(this.db.getToolAttempts(runId)),
+      lastDesktopActionAt: null,
+      historyRevision: 0,
     };
+    const ticker = setInterval(() => control.activity.tick(), ACTIVITY_INTERVAL_MS);
+    ticker.unref();
     control.promise = this.runLoop(runId, control).finally(() => {
+      clearInterval(ticker);
       if (this.activeRuns.get(runId) === control) {
         this.activeRuns.delete(runId);
+        // it ended before the pause
+        this.pausing.delete(runId);
       }
       this.permittedToolDefsByRun.delete(runId);
       this.providerByToolByRun.delete(runId);
     });
     this.activeRuns.set(runId, control);
+  }
+
+  /** True from the moment a pause is asked for until the step at work is finished. */
+  isPausing(runId: string): boolean {
+    return this.pausing.has(runId);
+  }
+
+  /** Whether pausing now would cut something off: a thought, an answer or a tool at work. */
+  private isInStep(runId: string): boolean {
+    if (this.finishing.has(runId)) return true;
+    const active = this.activeRuns.get(runId);
+    if (!active) return false;
+    for (const decisionId of this.decisionWaiters.keys()) {
+      if (this.db.getDecision(decisionId)?.runId === runId) return false;
+    }
+    // nothing of the next step exists while the model still reads
+    const stage = active.activity.getStage();
+    return stage !== 'queued' && stage !== 'processing_prompt';
+  }
+
+  /** Pauses at once. Whatever is at work is stopped. */
+  private pauseNow(runId: string, reason?: string): RunRecord {
+    this.pausing.delete(runId);
+    // SEC-010: reject decision waiters on pause so a stale approval cannot resurrect a paused run
+    for (const [decId, waiter] of [...this.decisionWaiters.entries()]) {
+      const dec = this.db.getDecision(decId);
+      if (dec?.runId === runId) {
+        this.decisionWaiters.delete(decId);
+        waiter.reject(createAbortError('Run paused'));
+      }
+    }
+    const active = this.activeRuns.get(runId);
+    if (active) {
+      active.pauseRequested = true;
+      active.controller.abort();
+    }
+    return this.emitTransition(
+      runId,
+      { status: RUN_STATUS.PAUSED, currentAction: 'Paused by user' },
+      'run.paused',
+      reason ? { reason } : {}
+    ).run;
   }
 
   async controlRun(
@@ -901,6 +1057,8 @@ export class RunManager {
         | 'approve_plan'
         | 'keep_going'
         | 'retry_with_evidence';
+      /** With `pause`: do not wait for the step to finish. */
+      now?: boolean;
       message?: string;
       kind?: SteeringItemRecord['kind'];
       parts?: unknown[];
@@ -924,6 +1082,8 @@ export class RunManager {
       active?.stallObserver.resetAfterUserGuidance();
       this.emitEvent(runId, 'run.stall_advisory_dismissed', { action: 'keep_going' });
       if (run.status === RUN_STATUS.PAUSED || run.status === RUN_STATUS.INTERRUPTED) {
+        const waiting = this.resumeOpenDecision(runId);
+        if (waiting) return waiting;
         const { run: updated } = this.emitTransition(
           runId,
           { status: RUN_STATUS.QUEUED, currentAction: 'Continuing after advisory', errorText: null },
@@ -937,6 +1097,7 @@ export class RunManager {
     }
 
     if (body.action === 'retry_with_evidence') {
+      this.pausing.delete(runId);
       const active = this.activeRuns.get(runId);
       if (active) {
         active.pauseRequested = true;
@@ -1065,29 +1226,23 @@ export class RunManager {
       ) {
         throw new StaleRevisionError(`Cannot pause run in terminal state "${run.status}".`);
       }
-      // SEC-010: reject decision waiters on pause so a stale approval cannot resurrect a paused run
-      for (const [decId, waiter] of [...this.decisionWaiters.entries()]) {
-        const dec = this.db.getDecision(decId);
-        if (dec?.runId === runId) {
-          this.decisionWaiters.delete(decId);
-          waiter.reject(createAbortError('Run paused'));
+      if (run.status === RUN_STATUS.PAUSED) return run;
+      // a tool finishing outside a run loop cannot be stopped, so its result is waited for either way
+      if (this.finishing.has(runId) || (!body.now && this.isInStep(runId))) {
+        if (!this.pausing.has(runId)) {
+          this.pausing.add(runId);
+          this.emitEvent(runId, 'run.pause_requested', {});
         }
+        return this.db.getRun(runId)!;
       }
-      const active = this.activeRuns.get(runId);
-      if (active) {
-        active.pauseRequested = true;
-        active.controller.abort();
-      }
-      const { run: updated } = this.emitTransition(
-        runId,
-        { status: RUN_STATUS.PAUSED, currentAction: 'Paused by user' },
-        'run.paused',
-        {}
-      );
-      return updated;
+      return this.pauseNow(runId);
     }
 
     if (body.action === 'resume') {
+      if (this.pausing.delete(runId)) {
+        this.emitEvent(runId, 'run.resumed', { reason: 'pause_withdrawn' });
+        return this.db.getRun(runId)!;
+      }
       if (
         run.status !== RUN_STATUS.PAUSED &&
         run.status !== RUN_STATUS.INTERRUPTED &&
@@ -1095,6 +1250,8 @@ export class RunManager {
       ) {
         throw new StaleRevisionError(`Cannot resume run in state "${run.status}".`);
       }
+      const waiting = this.resumeOpenDecision(runId);
+      if (waiting) return waiting;
       const { run: updated } = this.emitTransition(
         runId,
         { status: RUN_STATUS.QUEUED, currentAction: 'Resumed by user', errorText: null },
@@ -1109,6 +1266,7 @@ export class RunManager {
       if (run.status === RUN_STATUS.COMPLETED || run.status === RUN_STATUS.CANCELLED) {
         throw new StaleRevisionError(`Cannot cancel run in state "${run.status}".`);
       }
+      this.pausing.delete(runId);
       this.db.cancelPendingDecisionsForRun(runId);
       for (const [decId, waiter] of [...this.decisionWaiters.entries()]) {
         const dec = this.db.getDecision(decId);
@@ -1147,7 +1305,7 @@ export class RunManager {
       answer?: unknown;
       acceptedHunks?: number[];
       editedMemory?: Record<string, unknown>;
-      grant?: DesktopGrantOffer['scope'];
+      grant?: DesktopGrantOffer['scope'] | 'shell';
     }
   ): Promise<{ accepted: boolean; decision: PendingDecisionRecord | null; reason?: string; run?: RunRecord }> {
     const existingDec = this.db.getDecision(decisionId);
@@ -1157,7 +1315,11 @@ export class RunManager {
 
     const offers = Array.isArray(existingDec.payload.grants) ? (existingDec.payload.grants as DesktopGrantOffer[]) : [];
     const grant = body.grant && body.decision === 'approve' ? offers.find((o) => o.scope === body.grant) : undefined;
-    if (body.grant && !grant) {
+    const shellGrant =
+      body.grant === 'shell' && body.decision === 'approve' && Array.isArray(existingDec.payload.shellPrefixes)
+        ? (existingDec.payload.shellPrefixes as string[])
+        : undefined;
+    if (body.grant && !grant && !shellGrant) {
       return { accepted: false, decision: existingDec, reason: 'This approval was not offered for the run' };
     }
 
@@ -1182,6 +1344,7 @@ export class RunManager {
         ? { editedMemory: body.editedMemory }
         : {}),
       ...(grant ? { grant } : {}),
+      ...(shellGrant ? { shellGrant } : {}),
       resolvedAt: new Date().toISOString(),
     };
 
@@ -1195,6 +1358,9 @@ export class RunManager {
       if (grant.scope === 'desktop') grants.desktop = true;
       else grants.apps.set(grant.key, grant.name);
       this.desktopGrantsByRun.set(runId, grants);
+    }
+    if (shellGrant) {
+      this.shellGrantsByRun.set(runId, new Set([...(this.shellGrantsByRun.get(runId) ?? []), ...shellGrant]));
     }
 
     this.emitEvent(runId, 'decision.resolved', {
@@ -1212,7 +1378,17 @@ export class RunManager {
     }
 
     if (res.decision.attemptId) {
-      await this.finishRestoredAttempt(runId, res.decision, resolution);
+      this.finishing.add(runId);
+      try {
+        await this.finishRestoredAttempt(runId, res.decision, resolution);
+      } finally {
+        this.finishing.delete(runId);
+        // it stopped without a next step to pause before
+        if (this.pausing.has(runId) && !this.activeRuns.has(runId)) {
+          if (this.db.getRun(runId)?.status === RUN_STATUS.FAILED) this.pausing.delete(runId);
+          else this.pauseNow(runId);
+        }
+      }
     } else if (res.decision.payload.loopPause) {
       const parsed = extractLoopGuardChoice(resolution);
       if (parsed.action === 'cancel') {
@@ -1236,6 +1412,32 @@ export class RunManager {
     }
 
     return { accepted: true, decision: res.decision, run: this.db.getRun(runId) ?? undefined };
+  }
+
+  /** A run paused while it asked something goes back to asking: its answer continues the run. */
+  private resumeOpenDecision(runId: string): RunRecord | null {
+    const open = this.db.getDecisions(runId, true).find((d) => {
+      const attempt = d.attemptId ? this.db.getToolAttempt(d.attemptId) : null;
+      return attempt?.status === TOOL_ATTEMPT_STATUS.WAITING_APPROVAL || attempt?.status === TOOL_ATTEMPT_STATUS.UNCERTAIN;
+    });
+    if (!open) return null;
+    this.revalidatePendingDecision(open);
+    const isApproval = open.kind === DECISION_KIND.TOOL_APPROVAL || open.kind === DECISION_KIND.RECOVERY_REVIEW;
+    return this.emitTransition(
+      runId,
+      {
+        status: isApproval ? RUN_STATUS.WAITING_APPROVAL : RUN_STATUS.WAITING_INPUT,
+        currentAction: `Waiting for approval: ${open.title}`,
+        errorText: null,
+      },
+      'run.resumed',
+      { reason: 'waiting_for_decision', decisionId: open.id }
+    ).run;
+  }
+
+  /** A run stopped while its tool was at work keeps the result, and stays stopped. */
+  private isCancelled(runId: string): boolean {
+    return this.db.getRun(runId)?.status === RUN_STATUS.CANCELLED;
   }
 
   private async finishRestoredAttempt(
@@ -1478,6 +1680,7 @@ export class RunManager {
         attemptId: attempt.id,
         acceptedHunks,
         desktopScope: decision.payload.desktopScope as string[] | undefined,
+        desktopExtras: this.desktopExtras(run, attempt.toolName, this.activeRuns.get(runId)),
       });
 
       if (outcome.snapshotId) {
@@ -1509,7 +1712,7 @@ export class RunManager {
       });
       this.emitTransition(
         runId,
-        { status: RUN_STATUS.QUEUED, messages, currentAction: outcome.summary },
+        this.isCancelled(runId) ? { messages } : { status: RUN_STATUS.QUEUED, messages, currentAction: outcome.summary },
         'tool.result',
         {
           attemptId: attempt.id,
@@ -1540,12 +1743,14 @@ export class RunManager {
       });
       this.emitTransition(
         runId,
-        {
-          status: isStale || isQuota ? RUN_STATUS.FAILED : RUN_STATUS.QUEUED,
-          messages,
-          errorText: isStale || isQuota ? msg : null,
-          currentAction: isStale || isQuota ? null : `Tool error: ${attempt.toolName}`,
-        },
+        this.isCancelled(runId)
+          ? { messages }
+          : {
+              status: isStale || isQuota ? RUN_STATUS.FAILED : RUN_STATUS.QUEUED,
+              messages,
+              errorText: isStale || isQuota ? msg : null,
+              currentAction: isStale || isQuota ? null : `Tool error: ${attempt.toolName}`,
+            },
         'tool.result',
         {
           attemptId: attempt.id,
@@ -1815,9 +2020,33 @@ export class RunManager {
       return;
     }
 
+    const attempts = this.db.getToolAttempts(runId);
+    const settled = settleHistory(initialRun.messages, (id) => attempts.findLast((a) => a.toolCallId === id));
+    if (settled.closed.length > 0) {
+      // the calls have their answer now, so nothing may run or ask about them later
+      this.db.cancelPendingDecisionsForRun(runId);
+      for (const a of attempts) {
+        const isOpen = a.status === TOOL_ATTEMPT_STATUS.DISPATCHED || a.status === TOOL_ATTEMPT_STATUS.APPROVED || a.status === TOOL_ATTEMPT_STATUS.WAITING_APPROVAL || a.status === TOOL_ATTEMPT_STATUS.INTENDED;
+        if (isOpen && settled.closed.includes(a.toolCallId)) {
+          this.db.updateToolAttempt(a.id, {
+            status: TOOL_ATTEMPT_STATUS.CANCELLED,
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            resultSummary: 'Stopped when the job was paused',
+            finishedAt: new Date().toISOString(),
+          });
+        }
+      }
+    }
+
     this.emitTransition(
       runId,
-      { status: RUN_STATUS.RUNNING, currentAction: 'Starting turn', errorText: null },
+      {
+        status: RUN_STATUS.RUNNING,
+        currentAction: 'Starting turn',
+        errorText: null,
+        ...(settled.changed ? { messages: settled.messages as RunRecord['messages'] } : {}),
+      },
       'run.status',
       { reason: 'started' }
     );
@@ -1863,7 +2092,8 @@ export class RunManager {
     const baseClient = createOpenAIClient({
       baseUrl: this.cfg.llamaUrl,
       model: initialRun.model ?? undefined,
-      params: initialRun.inferenceParams ?? undefined,
+      // the server then says how far it is with a long prompt, so a slow one is not taken for a dead one
+      params: { ...(initialRun.inferenceParams ?? {}), return_progress: true },
     });
     const compactionBaseClient = createOpenAIClient({
       baseUrl: this.cfg.llamaUrl,
@@ -1879,44 +2109,92 @@ export class RunManager {
     });
 
     const self = this;
+    const imageUrls = new Map<string, string>();
+    let imageUrlBytes = 0;
+    const rememberImage = (id: string, url: string) => {
+      imageUrls.set(id, url);
+      imageUrlBytes += url.length;
+      for (const [oldId, oldUrl] of imageUrls) {
+        if (imageUrlBytes <= MAX_IMAGE_CACHE_BYTES) break;
+        imageUrls.delete(oldId);
+        imageUrlBytes -= oldUrl.length;
+      }
+    };
     const hydrateMessages = (msgs: Message[]): Message[] =>
       msgs.map((msg) => {
         if (!Array.isArray(msg.content)) return msg;
         const nextParts = msg.content.map((part) => {
           const rec = part as unknown as { type?: string; attachmentId?: string };
           if (rec.type !== 'agent_attachment' || !rec.attachmentId) return part;
+          // only what passed the workspace check below for this very run gets in here
+          const known = imageUrls.get(rec.attachmentId);
+          if (known) return { type: 'image_url' as const, image_url: { url: known } };
           const loaded = self.db.readAttachmentBuffer(rec.attachmentId);
           // SEC-030: enforce same-workspace attachment isolation
           if (!loaded || (initialRun.workspaceId && loaded.attachment.workspaceId !== initialRun.workspaceId)) {
             return { type: 'text' as const, text: `[Missing attachment ${rec.attachmentId}]` };
           }
-          return {
-            type: 'image_url' as const,
-            image_url: {
-              url: `data:${loaded.attachment.mimeType};base64,${loaded.buffer.toString('base64')}`,
-            },
-          };
+          const url = `data:${loaded.attachment.mimeType};base64,${loaded.buffer.toString('base64')}`;
+          rememberImage(rec.attachmentId, url);
+          return { type: 'image_url' as const, image_url: { url } };
         });
         return { ...msg, content: nextParts } as Message;
       });
 
     let currentTurnIndex = 0;
+    // from the events, as compaction may have left no step with reasoning in the history
+    let hasReasoned = this.db.hasEvent(runId, 'assistant.reasoning_delta');
+    const thinkingClient = beginThoughts(baseClient, (msgs) => needsThoughtBegun(msgs, hasReasoned));
     const queuedClient: InferenceClient = {
       stream: async function* (req): AsyncGenerator<InferenceEvent> {
         const latest = self.db.getRun(runId);
         const priority = latest?.priority ?? 0;
+        const { activity } = control;
+        const queuedAt = performance.now();
+        activity.enter('queued');
         const release = await self.queue.acquire(runId, priority, req.signal);
         try {
+          const startedAt = performance.now();
+          self.measure(control, 'queue_wait_ms', startedAt - queuedAt);
           const controlled = applyContextControlsForInference(
             req.messages,
             latest?.contextControls
           );
-          for await (const ev of baseClient.stream({
-            ...req,
-            messages: hydrateMessages(controlled),
-          })) {
+          const messages = hydrateMessages(controlled);
+          self.measure(
+            control,
+            'images_in_request',
+            messages.reduce((sum, msg) => sum + imagePartCount(msg), 0)
+          );
+          const sentAt = performance.now();
+          self.measure(control, 'request_prepare_ms', sentAt - startedAt);
+          activity.enter('processing_prompt');
+          let sawToken = false;
+          let reasoningAt: number | null = null;
+          const endReasoning = () => {
+            if (reasoningAt !== null) self.measure(control, 'reasoning_ms', performance.now() - reasoningAt);
+            reasoningAt = null;
+          };
+          for await (const ev of thinkingClient.stream({ ...req, messages })) {
+            if (ev.type === 'reasoning' || ev.type === 'text' || ev.type === 'tool_calls') {
+              if (!sawToken) self.measure(control, 'first_token_ms', performance.now() - sentAt);
+              sawToken = true;
+              if (ev.type === 'reasoning') {
+                reasoningAt ??= performance.now();
+                activity.enter('reasoning');
+              } else {
+                endReasoning();
+                if (ev.type === 'text') activity.enter('responding');
+                else activity.enter('preparing_tool', ev.toolCalls.at(-1)?.function?.name || null);
+              }
+            } else if (ev.type === 'timings' && ev.progress && !sawToken) {
+              activity.promptProgress(ev.progress);
+            } else {
+              activity.progress();
+            }
             yield ev;
           }
+          endReasoning();
         } finally {
           release();
         }
@@ -1932,6 +2210,7 @@ export class RunManager {
             ...req,
             messages: hydrateMessages(req.messages),
           })) {
+            control.activity.progress();
             yield ev;
           }
         } finally {
@@ -2044,9 +2323,14 @@ export class RunManager {
 
     // Outer loop allows immediate steering, overflow compaction recovery, or follow-up tasks
     let overflowRetried = false;
+    let inferenceRetries = 0;
     let lastReportedTimings: { prompt_n?: number; cache_n?: number; predicted_n?: number } | null = null;
     while (true) {
       let restartForSteering = false;
+      let turnsStarted = 0;
+      /** Where the unfinished answer of a lost connection was stored. Everything else in the history is kept. */
+      let partialAt: number | null = null;
+      let turnTimings = false;
 
       try {
         const stream = harness.run(workingMessages, tools, control.controller.signal, {
@@ -2069,6 +2353,12 @@ export class RunManager {
           prepareTurn: async (history) => {
             let next = [...history];
             let changed = false;
+
+            // everything of the step before is stored, and nothing of the next one has begun
+            if (this.pausing.has(runId)) {
+              this.pauseNow(runId, 'step_finished');
+              return undefined;
+            }
 
             const steered = this.db.consumePendingSteering(runId, ['immediate', 'next_turn']);
             if (steered.length > 0) {
@@ -2131,7 +2421,9 @@ export class RunManager {
               : 0;
             let estTokens = Math.max(reportedTokens, estimateMessageTokens(next));
 
-            // Selective pruning of stale large tool outputs BEFORE expensive full summarization
+            // Selective pruning of stale large tool outputs BEFORE expensive full summarization.
+            // Before the context is full it is done only where it costs less to read again than it saves.
+            const isFull = estTokens >= thresholdTokens;
             const selectiveEnabled = runNow?.contextBudget?.selectivePruning !== false;
             const pruneTrigger = Math.max(120, Math.floor(thresholdTokens * 0.75));
             if (autoCompactEnabled && selectiveEnabled && estTokens >= pruneTrigger && runNow) {
@@ -2141,28 +2433,39 @@ export class RunManager {
                   .filter((a) => a.pinned)
                   .map((a) => a.id)
               );
-              const pruned = pruneStaleToolOutputs({
+              const pruneOptions = {
                 messages: next,
                 controls: runNow.contextControls,
                 preserveRecentToolCount: 2,
                 preserveSteps,
                 minCharsToPrune: 2400,
-                storeArtifact: (name, redactedContent) =>
-                  self.db.storeArtifact({
-                    runId,
-                    workspaceId: runNow.workspaceId,
-                    kind: 'pruned_tool_output',
-                    name,
-                    mimeType: 'text/plain',
-                    content: redactedContent,
-                  }),
-                isArtifactPinned: (artId) => pinnedArtifactIds.has(artId),
+                isArtifactPinned: (artId: string) => pinnedArtifactIds.has(artId),
+              };
+              const planned = pruneStaleToolOutputs({
+                ...pruneOptions,
+                storeArtifact: (_name, content) => ({ id: 'art_planned0000', byteSize: content.length }),
               });
-              if (pruned.prunedCount > 0) {
+              const pruned =
+                planned.prunedCount > 0 && (isFull || isEarlyPruneWorthwhile(next, planned))
+                  ? pruneStaleToolOutputs({
+                      ...pruneOptions,
+                      storeArtifact: (name, redactedContent) =>
+                        self.db.storeArtifact({
+                          runId,
+                          workspaceId: runNow.workspaceId,
+                          kind: 'pruned_tool_output',
+                          name,
+                          mimeType: 'text/plain',
+                          content: redactedContent,
+                        }),
+                    })
+                  : null;
+              if (pruned) {
                 next = pruned.messages;
                 changed = true;
                 lastReportedTimings = null;
-                estTokens = estimateMessageTokens(next);
+                // the server's count includes the tools' definitions, which the estimate cannot see
+                estTokens = Math.max(estimateMessageTokens(next), estTokens - pruned.savedTokens);
                 this.emitEvent(runId, 'run.context_pruned', {
                   prunedCount: pruned.prunedCount,
                   beforeTokens: pruned.beforeTokens,
@@ -2173,7 +2476,34 @@ export class RunManager {
               }
             }
 
-            if (autoCompactEnabled && estTokens >= thresholdTokens) {
+            // The prompt is read again from its first change anyway, so old screenshots go in the same step.
+            let removedImages = 0;
+            if (autoCompactEnabled && isFull) {
+              const before = estimateMessageTokens(next);
+              const lighter = stripObsoleteMedia(next, KEPT_IMAGES_AFTER_REDUCTION);
+              const saved = before - estimateMessageTokens(lighter);
+              if (saved > 0) {
+                removedImages =
+                  next.reduce((sum, msg) => sum + imagePartCount(msg), 0) -
+                  lighter.reduce((sum, msg) => sum + imagePartCount(msg), 0);
+                next = lighter;
+                changed = true;
+                lastReportedTimings = null;
+                estTokens = Math.max(before - saved, estTokens - saved);
+                this.emitEvent(runId, 'run.context_pruned', {
+                  prunedCount: 0,
+                  removedImages,
+                  beforeTokens: before,
+                  afterTokens: before - saved,
+                  savedTokens: saved,
+                  artifactIds: [],
+                });
+              }
+            }
+
+            const compactAt = removedImages > 0 ? thresholdTokens * REDUCTION_TARGET : thresholdTokens;
+            if (autoCompactEnabled && estTokens >= compactAt) {
+              control.activity.enter('compacting');
               const comp = await runServiceCompaction({
                 messages: next,
                 client: queuedCompactionClient,
@@ -2205,40 +2535,71 @@ export class RunManager {
             }
 
             if (!changed) return undefined;
+            control.historyRevision++;
             this.db.transitionRun(
               runId,
               { messages: next },
               'run.messages_updated',
               { count: next.length }
             );
+            // asked for during a compaction
+            if (this.pausing.has(runId)) this.pauseNow(runId, 'step_finished');
             return next;
           },
         });
 
         for await (const event of stream) {
           if (event.type === 'turn_start') {
+            // the turn before this one was answered, so the connection is fine again
+            if (turnsStarted++ > 0) inferenceRetries = 0;
+            partialAt = null;
+            turnTimings = false;
             currentTurnIndex = typeof event.turn === 'number' ? event.turn : currentTurnIndex + 1;
             currentMessageId = `msg_${crypto.randomUUID().slice(0, 12)}`;
-            this.emitEvent(runId, 'turn.started', { turn: event.turn, messageId: currentMessageId });
+            const started = this.emitTransition(
+              runId,
+              { currentAction: 'Waiting for the model' },
+              'turn.started',
+              { turn: event.turn, messageId: currentMessageId }
+            );
+            control.activity.startTurn(currentTurnIndex, started.event.seq);
           } else if (event.type === 'text') {
             control.stallObserver.observeStreamChunk(event.delta, 'text');
             textBuf += event.delta;
             flushBuffers(false);
           } else if (event.type === 'reasoning') {
             control.stallObserver.observeStreamChunk(event.delta, 'reasoning');
+            hasReasoned = true;
             reasoningBuf += event.delta;
             flushBuffers(false);
           } else if (event.type === 'timings') {
-            if (event.timings) {
+            // with progress, the counts are of a prompt still being read
+            if (event.timings && !event.progress) {
+              turnTimings = true;
               lastReportedTimings = event.timings as { prompt_n?: number; cache_n?: number; predicted_n?: number };
               control.stallObserver.recordTimings(event.timings as { prompt_n?: number; predicted_n?: number; reasoning_n?: number });
               this.db.updateRunStallMetrics(runId, control.stallObserver.getMetrics());
             }
           } else if (event.type === 'message') {
             flushBuffers(true);
-            if (event.timings) {
-              lastReportedTimings = event.timings as { prompt_n?: number; cache_n?: number; predicted_n?: number };
-              control.stallObserver.recordTimings(event.timings as { prompt_n?: number; predicted_n?: number; reasoning_n?: number });
+            // paused before the model wrote anything: an empty answer would be gone on with later
+            if (control.pauseRequested && !event.content && !event.reasoning && !event.toolCalls?.length) continue;
+            // a cut-off answer comes with the numbers of the request before it
+            const timings = turnTimings ? event.timings : undefined;
+            if (timings) {
+              const { activity } = control;
+              activity.requestDone(timings as Record<string, unknown>);
+              for (const [name, key] of [
+                ['prompt_ms', 'prompt_ms'],
+                ['generation_ms', 'predicted_ms'],
+                ['prompt_fresh_tokens', 'prompt_n'],
+                ['prompt_cached_tokens', 'cache_n'],
+                ['generated_tokens', 'predicted_n'],
+              ] as const) {
+                this.performanceStats.record(name, (timings as Record<string, number>)[key]);
+              }
+              lastReportedTimings = timings as { prompt_n?: number; cache_n?: number; predicted_n?: number };
+              control.stallObserver.recordTimings(timings as { prompt_n?: number; predicted_n?: number; reasoning_n?: number });
               this.db.updateRunStallMetrics(runId, control.stallObserver.getMetrics());
             }
             const assistantMsg: Message = {
@@ -2251,11 +2612,18 @@ export class RunManager {
             };
             const curRun = this.db.getRun(runId);
             const nextMsgs = [...(curRun?.messages ?? workingMessages), assistantMsg];
+            partialAt = event.final ? nextMsgs.length - 1 : null;
             this.emitTransition(
               runId,
               {
                 messages: nextMsgs,
-                timings: (event.timings as Record<string, unknown> | undefined) ?? curRun?.timings ?? null,
+                timings: timings
+                  ? {
+                      ...(timings as Record<string, unknown>),
+                      totals: control.activity.getTotals(),
+                      performance: control.activity.stats.summary(),
+                    }
+                  : (curRun?.timings ?? null),
                 currentAction:
                   event.toolCalls && event.toolCalls.length > 0
                     ? `Preparing ${event.toolCalls.map((c) => c.function.name).join(', ')}`
@@ -2268,6 +2636,7 @@ export class RunManager {
                 reasoning: event.reasoning ?? null,
                 toolCalls: event.toolCalls ?? [],
                 final: event.final,
+                usage: timings ?? null,
               }
             );
           } else if (event.type === 'tool_result') {
@@ -2290,7 +2659,10 @@ export class RunManager {
             ];
             this.db.transitionRun(
               runId,
-              { messages: nextMsgs },
+              {
+                messages: nextMsgs,
+                currentAction: `Finished ${event.toolCall.function.name}; continuing`,
+              },
               'run.messages_updated',
               { count: nextMsgs.length, toolCallId: event.toolCall.id }
             );
@@ -2311,6 +2683,7 @@ export class RunManager {
               curRun.status !== RUN_STATUS.PAUSED
             ) {
               overflowRetried = true;
+              control.activity.enter('compacting');
               const maxCtx = curRun.contextBudget?.maxContextTokens ?? 131072;
               const reserveOut = Math.max(1024, curRun.contextBudget?.reserveOutputTokens ?? 1024);
               const curMsgs = curRun.messages as Message[];
@@ -2332,6 +2705,7 @@ export class RunManager {
                     curRun.goal
                   );
               lastReportedTimings = null;
+              control.historyRevision++;
               this.emitTransition(
                 runId,
                 { messages: nextMsgs, currentAction: 'Recovered from context overflow via compaction' },
@@ -2350,6 +2724,32 @@ export class RunManager {
               break;
             }
 
+            // The lost answer led to no action, so it is dropped and the same request made again.
+            if (
+              !isOverflow &&
+              inferenceRetries < INFERENCE_RETRY_DELAYS_MS.length &&
+              /fetch failed|terminated|ECONNRE(?:FUSED|SET)|socket|other side closed|HTTP 50[234]/i.test(errMsg) &&
+              curRun?.status === RUN_STATUS.RUNNING &&
+              !control.controller.signal.aborted
+            ) {
+              const configured = Number(process.env.AGENT_INFERENCE_RETRY_DELAY_MS ?? NaN);
+              const delayMs = Number.isFinite(configured)
+                ? configured
+                : INFERENCE_RETRY_DELAYS_MS[inferenceRetries];
+              inferenceRetries++;
+              workingMessages = curRun.messages.filter((_, i) => i !== partialAt) as Message[];
+              this.emitTransition(
+                runId,
+                { messages: workingMessages, currentAction: 'Lost the connection to the model; trying again' },
+                'inference.retry',
+                { retry: inferenceRetries, delayMs, error: errMsg }
+              );
+              control.activity.enter('queued');
+              await waitOrAbort(delayMs, control.controller.signal);
+              restartForSteering = true;
+              break;
+            }
+
             const isModelOutage = /fetch failed|ECONNREFUSED|HTTP 50[234]|timeout|socket/i.test(errMsg);
             if (curRun && curRun.status !== RUN_STATUS.CANCELLED && curRun.status !== RUN_STATUS.PAUSED) {
               const failed = this.emitTransition(
@@ -2358,7 +2758,7 @@ export class RunManager {
                   status: RUN_STATUS.FAILED,
                   errorText: errMsg,
                   currentAction: null,
-                  timings: (event.timings as Record<string, unknown> | undefined) ?? curRun.timings ?? null,
+                  timings: { ...(curRun.timings ?? {}), ...((event.timings as Record<string, unknown> | undefined) ?? {}) },
                   completedAt: new Date().toISOString(),
                 },
                 'run.failed',
@@ -2512,6 +2912,16 @@ export class RunManager {
     decisionId: string,
     signal?: AbortSignal
   ): Promise<Record<string, unknown>> {
+    const control = this.activeRuns.get(runId);
+    const decision = this.db.getDecisions(runId).find((d) => d.id === decisionId);
+    const askedAt = performance.now();
+    const toolName = decision?.payload?.toolName;
+    control?.activity.enter(
+      decision?.kind === DECISION_KIND.TOOL_APPROVAL ? 'waiting_approval' : 'waiting_input',
+      typeof toolName === 'string' ? toolName : null
+    );
+    // nothing is at work any more, and resuming asks the same again
+    if (this.pausing.has(runId)) this.pauseNow(runId, 'waiting_for_decision');
     return await new Promise<Record<string, unknown>>((resolve, reject) => {
       if (signal?.aborted) {
         reject(createAbortError('Run aborted while waiting for decision'));
@@ -2525,6 +2935,10 @@ export class RunManager {
       this.decisionWaiters.set(decisionId, {
         resolve: (res) => {
           signal?.removeEventListener('abort', onAbort);
+          if (control) {
+            this.measure(control, 'approval_wait_ms', performance.now() - askedAt);
+            control.activity.enter('processing_result', typeof toolName === 'string' ? toolName : null);
+          }
           resolve(res);
         },
         reject: (err) => {
@@ -3296,6 +3710,30 @@ export class RunManager {
       actionRevision,
     });
 
+    // The last action got no answer, so nobody knows whether it happened. Acting on top of that is a guess.
+    if (isMcp && actsOnDesktop(toolName) && control.unconfirmedAction) {
+      const msg = JSON.stringify({
+        error: 'look_first',
+        message: `Nothing was done: the last ${control.unconfirmedAction} got no answer and may have happened.`,
+        next: 'Look at the window with computer_find_elements or computer_screenshot, then decide.',
+      });
+      this.db.updateToolAttempt(attempt.id, {
+        status: TOOL_ATTEMPT_STATUS.FAILED,
+        resultSummary: msg,
+        isError: true,
+        finishedAt: new Date().toISOString(),
+      });
+      this.emitEvent(runId, 'tool.result', {
+        attemptId: attempt.id,
+        toolCallId: call.id,
+        toolName,
+        isError: true,
+        errorCode: 'outcome_unknown',
+        summary: msg,
+      });
+      return this.applyLoopGuard(runId, control, toolName, unwrappedTarget, rawArgs, msg, true, signal);
+    }
+
     let evalResult = authorizeToolCall({
       toolName,
       rawArgs,
@@ -3305,6 +3743,7 @@ export class RunManager {
       permissionMode: run.permissionMode,
       alwaysAllowedTools: run.alwaysAllowedTools,
       mcpServer: this.mcpServerByTool[toolName],
+      runShellPrefixes: [...(this.shellGrantsByRun.get(runId) ?? [])],
     });
 
     // Desktop actions can be approved for the whole run, by app or for the desktop. "Always ask" means just that.
@@ -3312,11 +3751,14 @@ export class RunManager {
     let desktopApps: DesktopApp[] = [];
     let grantOffersNow: DesktopGrantOffer[] = [];
     if (evalResult.action === 'ask' && isMcp && actsOnDesktop(toolName) && run.permissionMode === 'auto') {
+      const checkedAt = performance.now();
+      control.activity.enter('checking_permission', toolName);
       const target = await describeDesktopTarget(toolName, parseArgsObject(rawArgs), {
         llamaUrl: this.cfg.llamaUrl,
         workspaceRoot: run.workspacePath,
         signal,
       });
+      this.measure(control, 'permission_check_ms', performance.now() - checkedAt);
       const grants = this.desktopGrantsByRun.get(runId);
       if (target.status === 'known') {
         desktopApps = target.apps;
@@ -3355,6 +3797,7 @@ export class RunManager {
           diffPreview: preState?.diffPreview ?? null,
           hunks: preState?.hunks ?? null,
           ...(grantOffersNow.length > 0 ? { grants: grantOffersNow } : {}),
+          ...(evalResult.runPrefixes?.length ? { shellPrefixes: evalResult.runPrefixes } : {}),
           ...(desktopApps.length > 0 ? { desktopScope: desktopApps.map((a) => a.key) } : {}),
         },
       });
@@ -3457,15 +3900,17 @@ export class RunManager {
       leaseOwner: this.cfg.instanceId,
       leaseExpiresAt: new Date(Date.now() + LEASE_DURATION_MS).toISOString(),
     });
-    this.emitEvent(runId, 'tool.dispatched', {
+    this.emitTransition(runId, { currentAction: `Running ${unwrappedTarget ?? toolName}` }, 'tool.dispatched', {
       attemptId: attempt.id,
       toolCallId: call.id,
       toolName,
       unwrappedTarget,
     });
+    control.activity.enter('executing_tool', toolName);
+    const dispatchedAt = performance.now();
 
     try {
-      let outcome = await executeServiceTool(toolName, rawArgs, {
+      const execute = (): Promise<ServiceToolOutcome> => executeServiceTool(toolName, rawArgs, {
         runId,
         workspaceId: run.workspaceId,
         workspaceRoot: run.workspacePath,
@@ -3480,8 +3925,10 @@ export class RunManager {
         attemptId: attempt.id,
         acceptedHunks,
         desktopScope,
+        desktopExtras: this.desktopExtras(run, toolName, control),
         signal,
       });
+      let outcome = await execute();
 
       if (outcome.snapshotId) {
         this.emitEvent(runId, 'file.snapshotted', {
@@ -3505,25 +3952,21 @@ export class RunManager {
             retry: r,
             delayMs,
           });
-          await new Promise((res) => setTimeout(res, delayMs));
-          outcome = await executeServiceTool(toolName, rawArgs, {
-            runId,
-            workspaceId: run.workspaceId,
-            workspaceRoot: run.workspacePath,
-            conversationId: run.conversationId,
-            proxyArtifactsDir: this.cfg.proxyArtifactsDir,
-            db: this.db,
-            llamaUrl: this.cfg.llamaUrl,
-            enableMcpTools: run.enableMcpTools,
-            providers: this.providers,
-            preState: activePreState,
-            turnIndex,
-            attemptId: attempt.id,
-            acceptedHunks,
-            signal,
-          });
+          await waitOrAbort(delayMs, signal);
+          outcome = await execute();
         }
       }
+      // A look at the desktop that got no answer is asked for once more. An action never is.
+      if (outcome.safeToRetry && isDesktopRead(toolName) && !signal?.aborted && !this.getEmergencyStop().active) {
+        this.emitEvent(runId, 'tool.retry', { attemptId: attempt.id, toolName, retry: 1, delayMs: 250 });
+        await waitOrAbort(250, signal);
+        outcome = await execute();
+      }
+
+      control.activity.enter('processing_result', toolName);
+      this.recordToolTiming(control, toolName, outcome, performance.now() - dispatchedAt);
+      if (outcome.outcomeUnknown && actsOnDesktop(toolName)) control.unconfirmedAction = toolName;
+      else if (!outcome.isError && looksAtDesktop(toolName)) control.unconfirmedAction = null;
 
       if (isMcp && isOnDemandTool(toolName) && classifyToolError(outcome.isError ? outcome.content : '') !== 'transient_network') {
         control.failures.record(toolName, callSignature, {
@@ -3551,6 +3994,9 @@ export class RunManager {
         errorCode: outcome.isError ? classifyToolError(outcome.content) : null,
         summary: safeSummary,
         artifactId: outcome.artifactId,
+        // a shortened context no longer names them, an export still can
+        ...(outcome.parts?.length ? { images: extractAttachmentIds([{ content: outcome.parts }]) } : {}),
+        ...(outcome.timing ? { timing: outcome.timing } : {}),
       });
 
       const verifyGuidance = this.recordOutcomeVerification(
@@ -3628,6 +4074,29 @@ export class RunManager {
     }
   }
 
+  /** Milliseconds only. Each stage has its own name, so the total is never added to its parts. */
+  private recordToolTiming(
+    control: ActiveRunControl,
+    toolName: string,
+    outcome: ServiceToolOutcome,
+    totalMs: number
+  ): void {
+    if (!toolName.startsWith('computer_')) {
+      this.measure(control, 'other_tool_ms', totalMs);
+      return;
+    }
+    this.measure(control, actsOnDesktop(toolName) ? 'desktop_action_ms' : 'desktop_look_ms', totalMs);
+    for (const [stage, ms] of Object.entries(outcome.timing ?? {})) {
+      if (stage !== 'total') this.measure(control, `desktop_${stage}_ms`, ms);
+    }
+    if (!actsOnDesktop(toolName)) return;
+    const now = performance.now();
+    if (control.lastDesktopActionAt !== null) {
+      this.measure(control, 'between_actions_ms', now - control.lastDesktopActionAt);
+    }
+    control.lastDesktopActionAt = now;
+  }
+
   private updateAttemptSafePreState(
     attemptId: string,
     preState: FilePreState | null,
@@ -3671,6 +4140,10 @@ export class RunManager {
     if (check.action === 'require_strategy') {
       this.emitEvent(runId, 'guard.strategy_required', check);
       return { content: `${content}\n\n${check.message}`, isError };
+    }
+    // a run about to pause stops anyway, with the result of this tool kept
+    if (check.action === 'pause' && this.pausing.has(runId)) {
+      return { content: `${content}\n\n${check.message ?? 'Repeated equivalent failure detected.'}`, isError };
     }
     if (check.action === 'pause') {
       const run = this.db.getRun(runId);
@@ -3745,6 +4218,21 @@ export class RunManager {
     this.decisionWaiters.clear();
     await Promise.allSettled(controls.map((c) => c.promise));
   }
+}
+
+function waitOrAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(createAbortError('Run aborted while waiting'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', abort);
+      resolve();
+    }, ms);
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
+  });
 }
 
 function createAbortError(message: string): Error {

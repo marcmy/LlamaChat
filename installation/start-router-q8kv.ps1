@@ -74,7 +74,9 @@ if (Test-Path (Join-Path $customUi "index.html")) {
 $torState = $null
 if (-not $NoTor -and (Test-Path "$PSScriptRoot\ensure-tor.ps1")) {
   . "$PSScriptRoot\ensure-tor.ps1" -Action Lib
+  . "$PSScriptRoot\process-guard.ps1"
   $torState = Start-LocalTor
+  Set-LauncherOwned $torState 'tor.exe' '*\tor-runtime\torrc*'
 }
 
 $routerPort = $Port
@@ -82,7 +84,9 @@ $routerUrl  = "http://127.0.0.1:$routerPort"
 $agentState = $null
 if (-not $NoAgentService -and (Test-Path "$PSScriptRoot\agent-service.ps1")) {
   . "$PSScriptRoot\agent-service.ps1" -Action Lib
+  . "$PSScriptRoot\process-guard.ps1"
   $agentState = Start-LocalAgentService -Port $AgentPort -LlamaUrl $routerUrl -DataDir $AgentDataDir
+  Set-LauncherOwned $agentState 'node.exe' "*\agent-service\src\index.ts*--port $AgentPort *"
 }
 
 try {

@@ -1171,6 +1171,18 @@ export class AgentDatabase {
     return rows.map(mapEvent);
   }
 
+  hasEvent(runId: string, type: string): boolean {
+    return this.db.prepare('SELECT 1 FROM run_events WHERE run_id = ? AND type = ? LIMIT 1').get(runId, type) !== undefined;
+  }
+
+  /** The latest of the given events in the run's history. */
+  lastEventType(runId: string, types: string[]): string | null {
+    const row = this.db
+      .prepare(`SELECT type FROM run_events WHERE run_id = ? AND type IN (${types.map(() => '?').join(', ')}) ORDER BY seq DESC LIMIT 1`)
+      .get(runId, ...types) as { type: string } | undefined;
+    return row?.type ?? null;
+  }
+
   insertToolAttempt(input: {
     runId: string;
     stepSeq: number;
@@ -1494,6 +1506,14 @@ export class AgentDatabase {
     for (const attId of attachmentIds) {
       stmt.run(runId, attId);
     }
+  }
+
+  /** Every attachment the run ever used, also those its shortened context no longer names. */
+  listRunAttachmentIds(runId: string): string[] {
+    const rows = this.db
+      .prepare('SELECT ra.attachment_id AS id FROM run_attachments ra JOIN attachments a ON a.id = ra.attachment_id WHERE ra.run_id = ? ORDER BY a.created_at, a.id')
+      .all(runId) as Array<{ id: string }>;
+    return rows.map((r) => r.id);
   }
 
   cleanupUnreferencedAttachments(candidateIds?: string[], minOrphanAgeMs = 0): number {

@@ -1,4 +1,5 @@
 import { setDynamicSecretProvider } from './artifacts.ts';
+import { ChatStore } from './chats/chat-store.ts';
 import {
   acquireServiceLock,
   createLogger,
@@ -9,7 +10,10 @@ import {
   updateServiceLockPort,
 } from './config.ts';
 import { AgentDatabase } from './db.ts';
+import { EmergencyKey } from './emergency-key.ts';
+import { resolveEmergencyStopPath } from './emergency-stop.ts';
 import { startHttpServer } from './http-server.ts';
+import { PhoneAccess } from './phone/phone-access.ts';
 import { ProviderManager } from './providers.ts';
 import { RunManager } from './runner.ts';
 import { SecretStore } from './secrets.ts';
@@ -29,6 +33,7 @@ async function main(): Promise<void> {
     ...secrets.activeSecretValuesForRedaction(),
   ]);
   const db = new AgentDatabase(cfg.dbPath, cfg.artifactsDir, cfg.storageQuotaBytes, cfg.attachmentsDir);
+  const chatStore = new ChatStore(cfg.dataDir);
   const runner = new RunManager(cfg, db, logger, providers);
 
   let httpSvc: Awaited<ReturnType<typeof startHttpServer>> | null = null;
@@ -49,6 +54,7 @@ async function main(): Promise<void> {
       // ignore
     }
     try {
+      chatStore.close();
       db.close();
     } catch {
       // ignore
@@ -70,6 +76,17 @@ async function main(): Promise<void> {
     apiToken,
     logger,
     startedAt,
+    chatStore,
+    emergencyKey:
+      process.env.AGENT_STOP_KEY === '1'
+        ? new EmergencyKey({
+            latchPath: resolveEmergencyStopPath(cfg),
+            onPress: () => void runner.triggerEmergencyStop('You pressed Ctrl+Alt+Shift+Esc.'),
+            onState: (state) => logger.info('Emergency stop key', { state }),
+          })
+        : undefined,
+    phoneAccess: (agentUrl) =>
+      new PhoneAccess({ agentUrl, dataDir: cfg.dataDir, logger, routerUrl: new URL(cfg.llamaUrl).origin }),
   });
 
   updateServiceLockPort(cfg.lockPath, httpSvc.port);

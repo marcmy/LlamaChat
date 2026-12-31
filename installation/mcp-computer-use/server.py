@@ -22,7 +22,7 @@ import uia_actions
 import win32_backend as wb
 import winapi as wa
 
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.1.0"
 
 # ---------------------------------------------------------------------------
 # Tool Definitions (17 tools: 8 read-only + 9 that act)
@@ -69,6 +69,12 @@ POINT_PROPS: dict[str, Any] = {
     "capture_id": _p(STR, "From screenshot: x,y are then 0..1000 across that image."),
     "monitor": _p(INT, "Monitor for 0..1000 coordinates (default 1 = primary)."),
     "pixel": _p(BOOL, "x,y are physical desktop pixels."),
+}
+
+OBSERVE_AFTER: dict[str, Any] = {
+    **STR,
+    "enum": ["none", "auto", "accessibility", "screenshot"],
+    "description": "Also return what the window shows afterwards, instead of a second call. auto picks controls or a picture.",
 }
 
 REGION: dict[str, Any] = {
@@ -200,6 +206,7 @@ TOOLS: list[types.Tool] = [
             "new_instance": BOOL,
             "focus": _p(BOOL, "Bring the window to the front (default false)."),
             "timeout": _p(INT, "Seconds to wait for the window (default 15).", minimum=2, maximum=40),
+            "observe_after": OBSERVE_AFTER,
         },
         ["app"],
     ),
@@ -220,13 +227,14 @@ TOOLS: list[types.Tool] = [
             "expected": _p(STR, "Refuse unless this is the current state or value."),
             "replace": _p(BOOL, "Allow set_value to overwrite a non-empty document."),
             "observe": _p(STR, "Ref, id or exact name of another control to return afterwards, e.g. a result field."),
+            "observe_after": OBSERVE_AFTER,
         },
         ["action"],
     ),
     _tool(
         "focus_window",
         "Bring a window to the front and restore it if minimized. Needed before click, type_text and press_keys.",
-        {"hwnd": _p(INT, "Window handle."), "title": _p(STR, "Title substring, instead of hwnd.")},
+        {"hwnd": _p(INT, "Window handle."), "title": _p(STR, "Title substring, instead of hwnd."), "observe_after": OBSERVE_AFTER},
     ),
     _tool(
         "click",
@@ -238,6 +246,7 @@ TOOLS: list[types.Tool] = [
             "y": NUM,
             "button": _p(STR, "Default left.", enum=["left", "right", "middle"]),
             "clicks": _p(INT, "2 = double-click.", minimum=1, maximum=3),
+            "observe_after": OBSERVE_AFTER,
             **POINT_PROPS,
             **FOCUS_GUARD_PROPS,
         },
@@ -257,6 +266,7 @@ TOOLS: list[types.Tool] = [
             "y2": NUM,
             "button": {**STR, "enum": ["left", "right", "middle"]},
             "duration_ms": {**INT, "minimum": 50, "maximum": 3000},
+            "observe_after": OBSERVE_AFTER,
             **POINT_PROPS,
             **FOCUS_GUARD_PROPS,
         },
@@ -271,6 +281,7 @@ TOOLS: list[types.Tool] = [
             "x": NUM,
             "y": NUM,
             "horizontal": BOOL,
+            "observe_after": OBSERVE_AFTER,
             **POINT_PROPS,
             **FOCUS_GUARD_PROPS,
         },
@@ -283,6 +294,7 @@ TOOLS: list[types.Tool] = [
             "text": STR,
             "press_enter": BOOL,
             "interval_ms": _p(INT, "Default 5.", minimum=0, maximum=200),
+            "observe_after": OBSERVE_AFTER,
             **FOCUS_GUARD_PROPS,
         },
         ["text"],
@@ -290,7 +302,7 @@ TOOLS: list[types.Tool] = [
     _tool(
         "press_keys",
         "Press a key or hotkey in the active window, e.g. enter, ctrl+s, alt+f4.",
-        {"keys": STR, "repeat": _p(INT, "Default 1.", minimum=1, maximum=20), **FOCUS_GUARD_PROPS},
+        {"keys": STR, "repeat": _p(INT, "Default 1.", minimum=1, maximum=20), "observe_after": OBSERVE_AFTER, **FOCUS_GUARD_PROPS},
         ["keys"],
     ),
 ]
@@ -432,7 +444,7 @@ def _window_row(w: dict[str, Any], with_norm: bool) -> dict[str, Any]:
     return row
 
 
-def _dispatch_sync(name: str, args: dict[str, Any]) -> types.CallToolResult:
+def _dispatch_sync(name: str, args: dict[str, Any], host: dict[str, Any] | None = None, clock: Any = None) -> types.CallToolResult:
     if name == "find_apps":
         import apps
 
@@ -515,17 +527,27 @@ def _dispatch_sync(name: str, args: dict[str, Any]) -> types.CallToolResult:
             hwnd = spot["hwnd"]
             r = spot["rect"]
             crop = {"left": r["left"] - 8, "top": r["top"] - 8, "width": r["width"] + 16, "height": r["height"] + 16}
+        run, shown = (host or {}).get("run"), None
+        if run:
+            import observe
+
+            def shown(window: int, img: Any, capture_id: str) -> None:
+                observe.remember_shown(run, window, img, capture_id)
+
         metadata, b64 = wb.capture_screenshot(
             monitor=int(args.get("monitor", 1)),
             window_title=args.get("window_title") if hwnd is None else None,
             region=args.get("region"),
-            max_width=int(args.get("max_width", 1280)),
-            quality=int(args.get("quality", 75)),
+            max_width=int(args.get("max_width") or (2560 if (host or {}).get("max_pixels") else 1280)),
+            quality=int(args.get("quality") or (host or {}).get("quality") or 75),
             show_cursor=bool(args.get("show_cursor", True)),
             hwnd=hwnd,
             area=str(args.get("area", "window")),
             method=str(args.get("method", "auto")),
             crop_px=crop,
+            max_pixels=(host or {}).get("max_pixels") if args.get("max_width") is None else None,
+            clock=clock,
+            shown=shown,
         )
         return types.CallToolResult(
             content=[
@@ -688,6 +710,93 @@ def _scoped(name: str, args: dict[str, Any], limit: dict[str, Any]) -> types.Cal
     return _dispatch_sync(name, {**safe_args, "expected_hwnd": front} if front else safe_args)
 
 
+# From the Agent Service, never offered to the model. They choose how much is looked at, not what may be done.
+_HOST_KEYS = {"timing": bool, "observe": str, "run": str, "max_pixels": int, "quality": int, "precise": bool}
+# The host's "light" default: looks only after input that has no result of its own.
+_LIGHT_TOOLS = frozenset({"click", "drag", "scroll", "type_text", "press_keys"})
+
+
+def _checked_host(host: Any) -> dict[str, Any]:
+    if host is None:
+        return {}
+    ok = isinstance(host, dict) and all(k in _HOST_KEYS and type(v) is _HOST_KEYS[k] for k, v in host.items())
+    if not ok or host.get("observe", "none") not in (*OBSERVE_AFTER["enum"], "light"):
+        raise ToolError("invalid_argument", "Malformed _host parameter.")
+    return host
+
+
+def _watched_window(name: str, args: dict[str, Any]) -> int | None:
+    """The window an action is aimed at, to see how it looks before. The action itself is checked separately."""
+    if name in ("launch_app", "focus_window"):
+        return None  # known only afterwards
+    try:
+        hwnd = _int(args, "hwnd") if name == "element_action" else _int(args, "expected_hwnd")
+        if args.get("ref"):
+            import uia
+
+            hwnd = uia.service.window_of(str(args["ref"]))
+        elif args.get("capture_id"):
+            hwnd = wb.capture_window_of(str(args["capture_id"])) or hwnd
+        hwnd = hwnd or wa.foreground()
+        return (wa.ancestor(hwnd, wa.GA_ROOT) or hwnd) if hwnd else None
+    except Exception:
+        return None
+
+
+def _act(name: str, args: dict[str, Any], limit: dict[str, Any] | None, host: dict[str, Any]) -> types.CallToolResult:
+    """Do the action, then look once. The action runs exactly once, and a failed look never changes its result."""
+    import observe
+
+    args = dict(args)
+    asked = args.pop("observe_after", None)
+    if asked is not None and asked not in OBSERVE_AFTER["enum"]:
+        raise ToolError("invalid_argument", f"observe_after must be one of: {', '.join(OBSERVE_AFTER['enum'])}.",
+                        next_step="Nothing was done. Send the call again.")  # fmt: skip
+    if limit is not None and limit.get("describe"):
+        return _scoped(name, args, limit)
+    mode = asked or host.get("observe") or "none"
+    if name == "move" or (mode == observe.LIGHT and name not in _LIGHT_TOOLS):
+        mode = "none"
+    wb.check_emergency_stop()
+    clock = observe.Stopwatch()
+    visual = not args.get("ref") and name in _POINTS and any(args.get(kx) is not None for kx, _ in _POINTS[name])
+    watcher = observe.Observer(mode, _watched_window(name, args) if mode != "none" else None, visual=visual, clock=clock, host=host)
+    try:
+        result = _scoped(name, args, limit) if limit is not None else _dispatch_sync(name, args)
+        clock.lap("action")
+        first = result.content[0]
+        if result.is_error or not isinstance(first, types.TextContent):
+            return result
+        payload = json.loads(first.text)
+        content: list[Any] = []
+        if mode != "none":
+            seen, jpeg = watcher.look(_int(payload, "hwnd"))
+            payload["after"] = seen
+            if jpeg:
+                content.append(types.ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
+        if host.get("timing"):
+            payload["_timing"] = clock.done()
+        return types.CallToolResult(content=[types.TextContent(type="text", text=_dumps(payload)), *content], isError=False)
+    finally:
+        watcher.close()
+
+
+def _look(name: str, args: dict[str, Any], host: dict[str, Any]) -> types.CallToolResult:
+    if not host:
+        return _dispatch_sync(name, args)
+    import observe
+
+    clock = observe.Stopwatch()
+    result = _dispatch_sync(name, args, host, clock)
+    if name != "screenshot":
+        clock.lap("read")
+    first = result.content[0]
+    if host.get("timing") and not result.is_error and isinstance(first, types.TextContent):
+        payload = {**json.loads(first.text), "_timing": clock.done()}
+        return types.CallToolResult(content=[types.TextContent(type="text", text=_dumps(payload)), *result.content[1:]], isError=False)
+    return result
+
+
 async def _on_call_tool(
     _ctx: Any, params: types.CallToolRequestParams
 ) -> types.CallToolResult:
@@ -695,6 +804,7 @@ async def _on_call_tool(
     try:
         raw = dict(params.arguments or {})
         scope = raw.pop("_scope", None)  # from the Agent Service, never offered to the model
+        host = _checked_host(raw.pop("_host", None))
         raw.pop("allow_unverified_focus", None)  # CU-007: removed from model-callable args
         if scope is not None:
             # CU-001: validate strict _scope schema
@@ -707,13 +817,13 @@ async def _on_call_tool(
         elif os.environ.get("COMPUTER_REQUIRE_SCOPE", "0") == "1" and name not in READ_ONLY:
             raise ToolError("permission_denied", "Scoped authorization (_scope) is required for acting tools.")
         args = _checked_args(name, raw)
-        if scope is not None and name not in READ_ONLY:
-            return await asyncio.to_thread(_scoped, name, args, scope)
+        if name not in READ_ONLY:
+            return await asyncio.to_thread(_act, name, args, scope, host)
         if name == "wait" and not args.get("until"):
             seconds = max(0.1, min(15.0, float(args.get("seconds", 1.0))))
             await asyncio.sleep(seconds)
             return _json_result({"waited_seconds": seconds})
-        return await asyncio.to_thread(_dispatch_sync, name, args)
+        return await asyncio.to_thread(_look, name, args, host)
     except Exception as exc:
         return _error_result(_describe_error(exc))
 

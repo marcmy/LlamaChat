@@ -69,13 +69,13 @@ class ScopeTests(unittest.TestCase):
         return out.get("error", "done")
 
     def test_every_kind_of_call_names_its_app(self) -> None:
-        calc = [{"key": CALC_KEY, "name": "Calculator"}]
+        calc = [{"key": CALC_KEY, "name": "Calculator", "sensitive": False}]
         self.assertEqual(self.describe("launch_app", app="calculator"), calc)
         self.assertEqual(self.describe("element_action", hwnd=CALC, name="Seven", action="invoke"), calc)
         self.assertEqual(self.describe("focus_window", hwnd=CALC), calc)
         self.assertEqual(self.describe("type_text", text="1", expected_hwnd=CALC), calc)
         self.assertEqual(self.describe("click", x=0.5, y=0.5, expected_hwnd=CALC), calc)
-        self.assertEqual(self.describe("element_action", ref="e1", action="invoke"), [{"key": PAD_KEY, "name": "notepad++.exe"}])
+        self.assertEqual(self.describe("element_action", ref="e1", action="invoke"), [{"key": PAD_KEY, "name": "notepad++.exe", "sensitive": False}])
 
     def test_an_approved_app_runs_and_any_other_is_refused(self) -> None:
         self.assertEqual(self.run_in([CALC_KEY], "element_action", hwnd=CALC, name="Seven", action="invoke"), "done")
@@ -98,9 +98,9 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(self.describe("type_text", text="calc", expected_hwnd=RUN), [{"key": "shell:dialog", "name": "Windows dialogs", "sensitive": True}])
 
     def test_leaving_the_app_is_named(self) -> None:
-        for keys in ("win+r", "alt+tab", "ctrl+esc"):
+        for keys in ("win+r", "alt+tab", "ctrl+esc", "alt+f4"):
             self.assertIn("shell:keys", [a["key"] for a in self.describe("press_keys", keys=keys, expected_hwnd=CALC)], keys)
-        for keys in ("ctrl+s", "alt+f4", "esc", "tab"):
+        for keys in ("ctrl+s", "esc", "tab"):
             self.assertEqual([CALC_KEY], [a["key"] for a in self.describe("press_keys", keys=keys, expected_hwnd=CALC)], keys)
         self.under = BAR
         self.assertEqual([CALC_KEY, "shell:taskbar"], [a["key"] for a in self.describe("click", x=0.5, y=0.99, expected_hwnd=CALC)])
@@ -130,10 +130,21 @@ class TypingTests(unittest.TestCase):
             mock.patch.object(wb, "verify_keyboard_target", return_value={"hwnd": PAD}), mock.patch.object(wb, "check_emergency_stop"),
             mock.patch.object(wb, "check_failsafe"), mock.patch.object(wb, "_send_inputs") as sent,
             mock.patch.object(wb, "get_foreground_window_info", side_effect=lambda: {"hwnd": next(fronts), "title": "Other"}),
-            self.assertRaisesRegex(wb.FocusGuardError, "after 40 of 100"),
+            self.assertRaisesRegex(wb.FocusGuardError, "after 10 of 100"),
         ):  # fmt: skip
             wb.type_text("x" * 100, interval_ms=0)
-        self.assertEqual(sent.call_count, 40)
+        self.assertEqual(sent.call_count, 10)
+
+    def test_slow_typing_ends_before_the_caller_gives_up(self) -> None:
+        now = [0.0]
+        with (
+            mock.patch.object(wb, "verify_keyboard_target", return_value={"hwnd": PAD}), mock.patch.object(wb, "check_emergency_stop"),
+            mock.patch.object(wb, "check_failsafe"), mock.patch.object(wb, "_send_inputs"),
+            mock.patch.object(wb, "get_foreground_window_info", return_value={"hwnd": PAD, "title": "Pad"}),
+            mock.patch.object(wb.time, "monotonic", lambda: now[0]), mock.patch.object(wb.time, "sleep", lambda s: now.__setitem__(0, now[0] + s)),
+        ):  # fmt: skip
+            self.assertEqual(wb.type_text("x" * 4000, interval_ms=200)["chars_typed"], 4000)
+        self.assertLess(now[0], 31)
 
 
 if __name__ == "__main__":

@@ -18,10 +18,11 @@ import re
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 from cu_errors import ToolError
+import hotkey_listener
 import winapi as wa
 
 # ---------------------------------------------------------------------------
@@ -30,6 +31,7 @@ import winapi as wa
 
 FAILSAFE_CORNER_PX = 2
 MAX_TYPE_CHARS = 4000
+MAX_TYPE_PAUSES_S = 30.0
 MAX_KEY_REPEAT = 20
 
 INPUT_MOUSE = 0
@@ -1172,6 +1174,8 @@ def type_text(
     if len(text) > MAX_TYPE_CHARS:
         raise ValueError(f"Text too long ({len(text)} chars); max is {MAX_TYPE_CHARS}.")
     safe_interval_s = clamp(interval_ms, 0, 200) / 1000.0
+    # the caller stops waiting after a while and must not find us still typing
+    pauses_end = time.monotonic() + MAX_TYPE_PAUSES_S
 
     typed = 0
     for idx, ch in enumerate(text):
@@ -1202,7 +1206,7 @@ def type_text(
                 events.append(_make_key_input(scan=code_unit, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
             _send_inputs(events)
         typed += 1
-        if safe_interval_s > 0:
+        if safe_interval_s > 0 and time.monotonic() < pauses_end:
             time.sleep(safe_interval_s)
 
     if press_enter:
@@ -1228,6 +1232,8 @@ def press_keys(
     # Split leading modifiers vs main key(s); if all keys are modifiers, treat last as main.
     modifiers = vks[:-1]
     main_vk = vks[-1]
+    if not modifiers and hotkey_listener.is_dictation_key(main_vk):
+        raise ValueError(f"{keys_str} is the key the user dictates with, so it does not reach the window. Do this another way, for example through a menu.")
 
     pressed_mods: list[int] = []
     try:
@@ -1287,6 +1293,11 @@ def _remember_capture(bounds: dict[str, int], hwnd: int | None = None) -> str:
     return cid
 
 
+def capture_window_of(capture_id: str) -> int | None:
+    with _state_lock:
+        return (_captures.get(str(capture_id)) or {}).get("hwnd")
+
+
 def capture_point(capture_id: str, x: float, y: float) -> tuple[int, int, int | None]:
     """Map 0..1000 image coordinates to (px, py, hwnd). Refuses a mapping that is no longer true."""
     with _state_lock:
@@ -1323,10 +1334,18 @@ def _region_px(region: dict[str, float], bounds: dict[str, int]) -> dict[str, in
     return {"left": x1, "top": y1, "width": max(1, x2 - x1), "height": max(1, y2 - y1)}
 
 
-def _encode(img: Any, bounds: dict[str, int], max_width: int, quality: int, cursor: tuple[int, int] | None) -> tuple[Any, bytes]:
+# The model reads an image in 32 px squares, never fewer than 1024 of them (--image-min-tokens). A picture of this
+# size uses exactly those. A larger one takes longer in proportion, a smaller one is enlarged again and saves nothing.
+DEFAULT_MAX_PIXELS = 1024 * 32 * 32
+
+
+def _encode(
+    img: Any, bounds: dict[str, int], max_width: int, quality: int, cursor: tuple[int, int] | None, max_pixels: int | None = None
+) -> tuple[Any, bytes]:
     from PIL import Image, ImageDraw
 
     if cursor:
+        img = img.copy()  # the caller may still compare it with a later one
         rel_x, rel_y = cursor[0] - bounds["left"], cursor[1] - bounds["top"]
         if 0 <= rel_x < bounds["width"] and 0 <= rel_y < bounds["height"]:
             draw = ImageDraw.Draw(img)
@@ -1335,10 +1354,14 @@ def _encode(img: Any, bounds: dict[str, int], max_width: int, quality: int, curs
             draw.line((rel_x - r - 6, rel_y, rel_x + r + 6, rel_y), fill=(255, 40, 40), width=2)
             draw.line((rel_x, rel_y - r - 6, rel_x, rel_y + r + 6), fill=(255, 40, 40), width=2)
     safe_max_w = int(clamp(max_width, 320, 2560))
-    if img.width > safe_max_w:
-        img = img.resize((safe_max_w, max(1, round(img.height * (safe_max_w / img.width)))), Image.Resampling.LANCZOS)
+    scale = min(1.0, safe_max_w / img.width)
+    if max_pixels:
+        scale = min(scale, (clamp(max_pixels, 256_000, 4_200_000) / (img.width * img.height)) ** 0.5)
+    if scale < 1.0:
+        size = (max(1, round(img.width * scale)), max(1, round(img.height * scale)))
+        img = img.resize(size, Image.Resampling.LANCZOS, reducing_gap=3.0)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=int(clamp(quality, 30, 95)), optimize=True)
+    img.save(buf, format="JPEG", quality=int(clamp(quality, 30, 95)))
     return img, buf.getvalue()
 
 
@@ -1353,12 +1376,17 @@ def capture_screenshot(
     area: str = "window",
     method: str = "auto",
     crop_px: dict[str, int] | None = None,
+    max_pixels: int | None = None,
+    clock: Any = None,
+    shown: Callable[[int, Any, str], None] | None = None,
 ) -> tuple[dict[str, Any], str]:
+    """shown: told about a picture of a whole window, as (hwnd, image, capture_id)."""
     enable_dpi_awareness()
     if hwnd is not None or window_title:
         return _capture_window(
-            target_window(title=window_title, hwnd=hwnd), region, max_width, quality, show_cursor, area, method, crop_px
-        )
+            target_window(title=window_title, hwnd=hwnd), region, max_width, quality, show_cursor, area, method, crop_px,
+            max_pixels, clock, shown,
+        )  # fmt: skip
     import mss
     from PIL import Image
 
@@ -1368,8 +1396,12 @@ def capture_screenshot(
     with mss.mss() as sct:
         shot = sct.grab(bounds)
         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+    if clock:
+        clock.lap("capture")
     cur_px = get_cursor_pos()
-    img, jpeg = _encode(img, bounds, max_width, quality, cur_px if show_cursor else None)
+    img, jpeg = _encode(img, bounds, max_width, quality, cur_px if show_cursor else None, max_pixels)
+    if clock:
+        clock.lap("encode")
 
     fg_hwnd = wa.foreground()
     active = _describe_window(fg_hwnd, mon) if fg_hwnd else None
@@ -1401,12 +1433,17 @@ def _capture_window(
     area: str,
     method: str,
     crop_px: dict[str, int] | None,
+    max_pixels: int | None = None,
+    clock: Any = None,
+    shown: Callable[[int, Any, str], None] | None = None,
 ) -> tuple[dict[str, Any], str]:
     import capture
 
     hwnd = int(target["hwnd"])
     img, info = capture.capture_window(hwnd, method=method)
-    bounds = dict(info["source_bounds_px"])
+    if clock:
+        clock.lap("capture")
+    whole, bounds = img, dict(info["source_bounds_px"])
     if area == "client":
         img, bounds = _crop(img, bounds, wa.client_bounds(hwnd))
     if region:
@@ -1416,7 +1453,9 @@ def _capture_window(
     # The cursor belongs in the picture only when it is really over this window.
     cur_px = get_cursor_pos()
     over = wa.ancestor(wa.window_from_point(*cur_px), wa.GA_ROOT) == hwnd
-    img, jpeg = _encode(img, bounds, max_width, quality, cur_px if show_cursor and over else None)
+    img, jpeg = _encode(img, bounds, max_width, quality, cur_px if show_cursor and over else None, max_pixels)
+    if clock:
+        clock.lap("encode")
     captured_at_ms = int(time.time() * 1000)
     _record_last_inspection(target, captured_at_ms)
     metadata = {
@@ -1439,7 +1478,33 @@ def _capture_window(
         metadata["fallback_reason"] = info["fallback_reason"]
     if info["method"] == "printwindow":
         metadata["limitations"] = "Drawn by the app itself; video or hardware-rendered parts may be missing."
+    if shown and bounds == info["source_bounds_px"]:
+        shown(hwnd, whole, metadata["capture_id"])
     return metadata, base64.b64encode(jpeg).decode("ascii")
+
+
+def window_picture(
+    target: dict[str, Any], img: Any, info: dict[str, Any], *, max_pixels: int | None, quality: int | None, encode: bool, clock: Any
+) -> tuple[dict[str, Any], str | None]:
+    """Describe a picture just taken of a whole window, for the result of an action. encode=False: without the picture."""
+    hwnd, bounds = int(target["hwnd"]), dict(info["source_bounds_px"])
+    _record_last_inspection(target)
+    meta: dict[str, Any] = {
+        "capture_id": _remember_capture(bounds, hwnd),
+        "coord_space": "0..1000 across this window's image, together with capture_id",
+        "hwnd": hwnd,
+        "window": _truncate(target["title"], 80),
+    }
+    if wa.foreground() != hwnd:
+        meta["is_foreground"] = False
+    if info["method"] != "wgc":
+        meta["method"] = info["method"]
+    if not encode:
+        return meta, None
+    small, jpeg = _encode(img, bounds, 2560, quality or 75, None, max_pixels or DEFAULT_MAX_PIXELS)
+    meta["image_size"] = [small.width, small.height]
+    clock.lap("encode")
+    return meta, base64.b64encode(jpeg).decode("ascii")
 
 
 # ---------------------------------------------------------------------------

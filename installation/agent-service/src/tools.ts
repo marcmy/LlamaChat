@@ -10,6 +10,7 @@ import {
   createDefaultToolAutoApprovalPolicy,
   DEFAULT_SENSITIVE_PATH_PATTERNS,
   evaluateToolAutoApproval,
+  needsNoLocalProgram,
   LOCAL_ADAPTER_READ_TOOLS,
   matchesSensitivePath,
   normalizeToolAutoApprovalPolicy,
@@ -396,8 +397,10 @@ export function isToolAllowedInPlanMode(
         ...policy,
         enabled: true,
         autoAllowReadOnlyShell: true,
+        autoAllowWritesInCwd: false,
         allowedShellPrefixes: [],
       },
+      shell: { chains: true },
     });
     if (readOnlyCheck.action === 'allow') {
       return { allowed: true };
@@ -602,6 +605,21 @@ export function validateClarificationAnswer(
   return normalized;
 }
 
+function staysInWorkspace(workspaceRoot: string, file: string): boolean {
+  try {
+    const { absPath } = resolveWorkspacePath(workspaceRoot, file, { allowMissingLeaf: true });
+    // what is copied into a folder goes through a link of the same name there
+    if (fs.statSync(absPath, { throwIfNoEntry: false })?.isDirectory()) {
+      for (const entry of fs.readdirSync(absPath, { withFileTypes: true })) {
+        if (entry.isSymbolicLink()) resolveWorkspacePath(workspaceRoot, path.join(absPath, entry.name), { allowMissingLeaf: true });
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function authorizeToolCall(params: {
   toolName: string;
   rawArgs: string;
@@ -611,6 +629,8 @@ export function authorizeToolCall(params: {
   permissionMode?: PermissionMode;
   alwaysAllowedTools?: string[];
   mcpServer?: string;
+  /** Beginnings of shell commands the user allowed for this run. */
+  runShellPrefixes?: readonly string[];
 }): ToolPolicyEvaluation {
   const {
     toolName,
@@ -621,6 +641,7 @@ export function authorizeToolCall(params: {
     permissionMode = 'auto',
     alwaysAllowedTools = [],
     mcpServer,
+    runShellPrefixes = [],
   } = params;
 
   if (permissionMode === 'bypass') {
@@ -632,7 +653,13 @@ export function authorizeToolCall(params: {
     rawArgs,
     cwd: workspaceRoot,
     policy,
+    shell: { chains: true, runPrefixes: runShellPrefixes },
   });
+
+  // a link in the folder can lead a file that seems to be in it somewhere else
+  if (evaluation.writes?.some((file) => !staysInWorkspace(workspaceRoot, file))) {
+    return { action: 'ask', detail: evaluation.detail, reason: 'Writes through a link out of the working directory' };
+  }
 
   if (permissionMode === 'ask') {
     return {
@@ -758,6 +785,20 @@ function globToRegex(pattern: string): RegExp {
   return new RegExp(regexStr, 'i');
 }
 
+const MAX_GLOB_FILES = 2000;
+const MAX_GREP_FILES = 1000;
+
+/** The files below a folder up to a limit, and what to tell the model when there are more. */
+function listWorkspaceFiles(dir: string, root: string, limit: number): { files: string[]; note: string | null } {
+  const files: string[] = [];
+  walkWorkspaceFiles(dir, root, files, limit + 1);
+  if (files.length <= limit) return { files, note: null };
+  return {
+    files: files.slice(0, limit),
+    note: `Incomplete: only the first ${limit} files were looked at, up to ${files[limit - 1]}. Give "path" a subfolder to search the rest.`,
+  };
+}
+
 function walkWorkspaceFiles(dir: string, root: string, out: string[], limit: number): void {
   if (out.length >= limit) return;
   let entries: fs.Dirent[];
@@ -795,6 +836,8 @@ export interface ToolExecContext {
   /** App keys a desktop call is limited to when a run-wide approval lets it through. The server enforces them. */
   desktopScope?: string[];
   acceptedHunks?: number[];
+  /** Arguments the service adds to a desktop call. The model neither sees nor sets them. */
+  desktopExtras?: Record<string, unknown>;
   signal?: AbortSignal;
 }
 
@@ -805,6 +848,118 @@ export interface ServiceToolOutcome {
   artifactId: string | null;
   summary: string;
   snapshotId?: string | null;
+  /** The call was sent and no answer came back: what it was to do may have happened, or not. */
+  outcomeUnknown?: boolean;
+  /** No answer came back, and asking again can do no harm. */
+  safeToRetry?: boolean;
+  /** Milliseconds by stage, as measured here and by the tool's own server. Numbers only. */
+  timing?: Record<string, number>;
+}
+
+const DESKTOP_TOOL_TIMEOUT_MS = 75_000;
+
+/**
+ * How long a desktop call may take before the service stops waiting. Every such call is bounded on its
+ * own side too, at 45 seconds for the longest, slow typing included. Other tools have no limit: an analysis may run for hours.
+ */
+export function toolTimeoutMs(toolName: string): number | null {
+  if (!toolName.startsWith('computer_')) return null;
+  const configured = Number(process.env.AGENT_DESKTOP_TOOL_TIMEOUT_MS);
+  return Number.isFinite(configured) && configured >= 1_000 ? configured : DESKTOP_TOOL_TIMEOUT_MS;
+}
+
+/** Desktop calls that change nothing, so asking again can do no harm. */
+export function isDesktopRead(toolName: string): boolean {
+  return toolName.startsWith('computer_') && COMPUTER_READ_ONLY_TOOLS.has(toolName);
+}
+
+/** Desktop reads that show what is on the screen now. */
+const DESKTOP_LOOKS: ReadonlySet<string> = new Set([
+  'computer_screenshot',
+  'computer_find_elements',
+  'computer_inspect_element',
+  'computer_ui_tree',
+  'computer_list_windows',
+]);
+
+export function looksAtDesktop(toolName: string): boolean {
+  return DESKTOP_LOOKS.has(toolName);
+}
+
+/** The connection to the tool's server failed, as opposed to the tool answering with an error. */
+const MCP_NO_ANSWER_RX = /^(?:MCP error[^:]*:\s*)?(?:request timed out|transport closed|cancelled)\.?$/i;
+
+function mcpErrorText(error: unknown): string | null {
+  if (typeof error === 'string') return error;
+  if (error && typeof error === 'object') {
+    const { message } = error as { message?: unknown };
+    return typeof message === 'string' ? message : JSON.stringify(error);
+  }
+  return null;
+}
+
+const OUTCOME_UNKNOWN = 'Outcome unknown (';
+
+/** The desktop action that got no answer and was not followed by a look, also after a pause or a restart. */
+export function unconfirmedDesktopAction(
+  attempts: ReadonlyArray<{ toolName: string; isError: boolean; finishedAt: string | null; resultSummary: string | null }>
+): string | null {
+  let action: string | null = null;
+  for (const a of attempts) {
+    if (actsOnDesktop(a.toolName) && a.resultSummary?.startsWith(OUTCOME_UNKNOWN)) action = a.toolName;
+    else if (a.finishedAt && !a.isError && looksAtDesktop(a.toolName)) action = null;
+  }
+  return action;
+}
+
+/** A call that got no answer. Whether it acted is unknown unless it cannot act or was never sent. */
+function mcpNoAnswer(
+  toolName: string,
+  reason: string,
+  opts: { neverSent?: boolean; timing?: Record<string, number> } = {}
+): ServiceToolOutcome {
+  const safeReason = redactSensitiveText(reason).text;
+  if (opts.neverSent || isDesktopRead(toolName)) {
+    return {
+      content: `MCP tool "${toolName}" unavailable: ${safeReason}`,
+      isError: true,
+      artifactId: null,
+      summary: `MCP unavailable (${toolName})`,
+      safeToRetry: isDesktopRead(toolName),
+      timing: opts.timing,
+    };
+  }
+  return {
+    content: JSON.stringify({
+      error: 'outcome_unknown',
+      message: `No answer came back from "${toolName}" (${safeReason}). It may have done its work, or part of it.`,
+      next: toolName.startsWith('computer_')
+        ? 'Do not send it again yet. Look at the window first (computer_find_elements or computer_screenshot) and continue from what you see.'
+        : 'Do not send it again yet. Read the current state first and continue from what you find.',
+    }),
+    isError: true,
+    artifactId: null,
+    summary: `${OUTCOME_UNKNOWN}${toolName}): no answer`,
+    outcomeUnknown: true,
+    timing: opts.timing,
+  };
+}
+
+/** Takes the server's own stage timings out of a desktop result, so the model does not read them. */
+function takeServerTiming(text: string): { text: string; timing: Record<string, number> } {
+  const end = text.indexOf('\n');
+  const head = end < 0 ? text : text.slice(0, end);
+  if (!head.startsWith('{') || !head.includes('"_timing"')) return { text, timing: {} };
+  try {
+    const { _timing, ...rest } = JSON.parse(head) as Record<string, unknown>;
+    const timing: Record<string, number> = {};
+    for (const [key, value] of Object.entries((_timing ?? {}) as Record<string, unknown>)) {
+      if (/^[a-z_]{1,40}$/.test(key) && typeof value === 'number' && Number.isFinite(value)) timing[key] = value;
+    }
+    return { text: JSON.stringify(rest) + (end < 0 ? '' : text.slice(end)), timing };
+  } catch {
+    return { text, timing: {} };
+  }
 }
 
 function finalizeToolOutput(
@@ -1062,12 +1217,11 @@ export async function executeServiceTool(
     const baseSub = typeof args.path === 'string' && args.path.trim() ? args.path : '.';
     const limit = Math.max(1, Math.min(500, Number(args.limit ?? 100)));
     const { absPath } = resolveWorkspacePath(ctx.workspaceRoot, baseSub);
-    const files: string[] = [];
-    walkWorkspaceFiles(absPath, ctx.workspaceRoot, files, 2000);
+    const { files, note } = listWorkspaceFiles(absPath, ctx.workspaceRoot, MAX_GLOB_FILES);
     const rx = globToRegex(pattern);
     const matches = files.filter((f) => rx.test(f)).slice(0, limit);
     return {
-      content: JSON.stringify({ total: matches.length, files: matches }, null, 2),
+      content: JSON.stringify({ total: matches.length, files: matches, ...(note ? { note } : {}) }, null, 2),
       isError: false,
       artifactId: null,
       summary: `Glob ${pattern}: ${matches.length} files`,
@@ -1085,12 +1239,9 @@ export async function executeServiceTool(
     const baseSub = typeof args.path === 'string' && args.path.trim() ? args.path : '.';
     const limit = Math.max(1, Math.min(200, Number(args.limit ?? 50)));
     const { absPath } = resolveWorkspacePath(ctx.workspaceRoot, baseSub);
-    const files: string[] = [];
-    if (fs.statSync(absPath).isFile()) {
-      files.push(path.relative(ctx.workspaceRoot, absPath).replace(/\\/g, '/'));
-    } else {
-      walkWorkspaceFiles(absPath, ctx.workspaceRoot, files, 1000);
-    }
+    const { files, note } = fs.statSync(absPath).isFile()
+      ? { files: [path.relative(ctx.workspaceRoot, absPath).replace(/\\/g, '/')], note: null }
+      : listWorkspaceFiles(absPath, ctx.workspaceRoot, MAX_GREP_FILES);
     const lowerQuery = query.toLowerCase();
     const hits: string[] = [];
     for (const rel of files) {
@@ -1114,7 +1265,9 @@ export async function executeServiceTool(
         }
       }
     }
-    const text = hits.length > 0 ? hits.join('\n') : 'No matches found.';
+    const found = hits.length > 0 ? hits.join('\n') : 'No matches found.';
+    // with the limit of matches reached there is more to find anyway
+    const text = note && hits.length < limit ? `${note}\n${found}` : found;
     const stored = finalizeToolOutput(ctx, 'grep_search.txt', text);
     return {
       content: stored.content,
@@ -1400,7 +1553,8 @@ export async function executeServiceTool(
     return await new Promise<ServiceToolOutcome>((resolve) => {
       const child = spawn('cmd.exe', ['/d', '/s', '/c', `"${command}"`], {
         cwd: ctx.workspaceRoot,
-        env: buildMinimalSubprocessEnv(),
+        // `git` is then the installed one, not a git.bat lying in the folder
+        env: buildMinimalSubprocessEnv(needsNoLocalProgram(command) ? { NoDefaultCurrentDirectoryInExePath: '1' } : {}),
         windowsHide: true,
         windowsVerbatimArguments: true,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -1509,6 +1663,10 @@ export async function executeServiceTool(
   }
 
   if (ctx.enableMcpTools) {
+    const startedAt = performance.now();
+    const timeoutMs = toolTimeoutMs(toolName);
+    const timeout = timeoutMs === null ? null : AbortSignal.timeout(timeoutMs);
+    const elapsed = () => ({ total: performance.now() - startedAt });
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -1517,10 +1675,12 @@ export async function executeServiceTool(
       if (ctx.conversationId) {
         headers['X-Conversation-Id'] = ctx.conversationId;
       }
-      // SEC-029: always strip model-supplied _scope before forwarding to /tools
+      // SEC-029: always strip model-supplied private arguments before forwarding to /tools
       const safeParams = { ...args };
       delete safeParams._scope;
-      // Do NOT impose a short client timeout: honors ctx.signal only so long REA/Ghidra runs finish cleanly.
+      delete safeParams._host;
+      if (ctx.desktopExtras) Object.assign(safeParams, ctx.desktopExtras);
+      // Only desktop calls have a time limit: long REA/Ghidra runs honor ctx.signal alone and finish cleanly.
       const resp = await fetch(`${ctx.llamaUrl}/tools`, {
         method: 'POST',
         headers,
@@ -1528,10 +1688,14 @@ export async function executeServiceTool(
           tool: toolName,
           params: ctx.desktopScope ? { ...safeParams, _scope: { allow: ctx.desktopScope } } : safeParams,
         }),
-        signal: ctx.signal,
+        signal: timeout ? AbortSignal.any([timeout, ...(ctx.signal ? [ctx.signal] : [])]) : ctx.signal,
       });
       if (!resp.ok) {
         const body = await resp.text().catch(() => '');
+        // the server passed the call on, or was about to: only these say it surely did not
+        if (resp.status >= 500 && resp.status !== 501 && resp.status !== 503) {
+          return mcpNoAnswer(toolName, `HTTP ${resp.status}: ${body.slice(0, 400)}`, { timing: elapsed() });
+        }
         return {
           content: redactSensitiveText(
             `MCP tool "${toolName}" unavailable (HTTP ${resp.status}): ${body.slice(0, 400)}`
@@ -1542,9 +1706,13 @@ export async function executeServiceTool(
         };
       }
       const data = (await resp.json()) as Record<string, unknown>;
-      if (typeof data.error === 'string') {
+      const errorText = mcpErrorText(data.error);
+      if (errorText !== null) {
+        if (MCP_NO_ANSWER_RX.test(errorText.trim())) {
+          return mcpNoAnswer(toolName, errorText.trim(), { timing: elapsed() });
+        }
         return {
-          content: redactSensitiveText(data.error).text,
+          content: redactSensitiveText(errorText).text,
           isError: true,
           artifactId: null,
           summary: `MCP error (${toolName})`,
@@ -1555,8 +1723,18 @@ export async function executeServiceTool(
           ? data.plain_text_response
           : JSON.stringify(data);
 
+      const answeredAt = performance.now();
+      const server = toolName.startsWith('computer_')
+        ? takeServerTiming(rawText)
+        : { text: rawText, timing: {} as Record<string, number> };
+
       // Extract image data URIs before text redaction/spill so binary images become proper attachments
-      const media = extractMcpImageParts(ctx, toolName, rawText);
+      const media = extractMcpImageParts(ctx, toolName, server.text);
+      const timing: Record<string, number> = { ...server.timing, total: answeredAt - startedAt };
+      if (typeof server.timing.server === 'number') {
+        timing.transport = Math.max(0, answeredAt - startedAt - server.timing.server);
+      }
+      if (media.parts.length > 0) timing.store = performance.now() - answeredAt;
 
       // Ingest full upstream MCP output from proxy.cjs durable spill store if present
       const ingested = ingestProxyArtifactIfPresent(ctx, toolName, media.text);
@@ -1566,6 +1744,7 @@ export async function executeServiceTool(
           ...(media.parts.length > 0 ? { parts: media.parts } : {}),
           isError: false,
           artifactId: ingested.artifactId,
+          timing,
           summary: `MCP ${toolName} ok (ingested durable artifact ${ingested.artifactId})`,
         };
       }
@@ -1576,17 +1755,18 @@ export async function executeServiceTool(
         ...(media.parts.length > 0 ? { parts: media.parts } : {}),
         isError: false,
         artifactId: stored.artifactId,
+        timing,
         summary: `MCP ${toolName} ok`,
       };
     } catch (err) {
-      return {
-        content: redactSensitiveText(
-          `MCP tool "${toolName}" unavailable: ${err instanceof Error ? err.message : String(err)}`
-        ).text,
-        isError: true,
-        artifactId: null,
-        summary: `MCP unavailable (${toolName})`,
-      };
+      const cause = (err as { cause?: { code?: string } })?.cause?.code;
+      const reason = timeout?.aborted
+        ? `no answer within ${Math.round((timeoutMs ?? 0) / 1000)} s`
+        : `${err instanceof Error ? err.message : String(err)}${cause ? ` (${cause})` : ''}`;
+      return mcpNoAnswer(toolName, reason, {
+        neverSent: cause === 'ECONNREFUSED' || cause === 'ENOTFOUND' || cause === 'UND_ERR_CONNECT_TIMEOUT',
+        timing: elapsed(),
+      });
     }
   }
 
@@ -1597,6 +1777,13 @@ export async function executeServiceTool(
     summary: `Unknown tool (${toolName})`,
   };
 }
+
+// Part of the definition and not of the system prompt, so that a resumed run reads it too.
+const SHELL_DESCRIPTION =
+  'Run a shell command in the workspace root directory.' +
+  (process.platform === 'win32'
+    ? ' It runs in cmd.exe. To look at files use read_file, grep_search and file_glob_search, which need no approval. For a regex or a folder listing use findstr or dir here. Do not use PowerShell to read or search: most such commands stop the run until the user approves them.'
+    : '');
 
 export const BUILTIN_TOOL_DEFINITIONS: ToolDefinition[] = [
   {
@@ -1634,7 +1821,8 @@ export const BUILTIN_TOOL_DEFINITIONS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'grep_search',
-      description: 'Search text files inside the workspace for a substring.',
+      description:
+        'Search text files inside the workspace for plain text. Ignores case. No regex: "a|b" is looked for as written, so search each word on its own.',
       parameters: {
         type: 'object',
         properties: {
@@ -1682,7 +1870,7 @@ export const BUILTIN_TOOL_DEFINITIONS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'exec_shell_command',
-      description: 'Run a shell command in the workspace root directory.',
+      description: SHELL_DESCRIPTION,
       parameters: {
         type: 'object',
         properties: {

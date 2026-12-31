@@ -362,7 +362,7 @@ class AppTests(unittest.TestCase):
             with self.assertRaises(ToolError) as cm:
                 self._launch(bad, [app("Notepad")])
             self.assertIn(cm.exception.code, ("app_not_found", "invalid_argument"), bad)
-        self.assertEqual(set(self._tool("launch_app").input_schema["properties"]), {"app", "new_instance", "focus", "timeout"})
+        self.assertEqual(set(self._tool("launch_app").input_schema["properties"]), {"app", "new_instance", "focus", "timeout", "observe_after"})
 
     @staticmethod
     def _tool(name):
@@ -573,7 +573,9 @@ class SkillTests(unittest.TestCase):
 
     def test_skill_matches_the_server(self):
         here = pathlib.Path(__file__).resolve().parent
-        root = next(p for p in (here / "skill", here.parent / "skills" / "computer-use") if p.is_dir())
+        root = next((p for p in (here / "skill", here.parent / "skills" / "computer-use") if p.is_dir()), None)
+        if root is None:
+            self.skipTest("needs the local computer-use skill")
         texts = {p.name: p.read_text(encoding="utf-8") for p in [root / "SKILL.md", *sorted((root / "references").glob("*.md"))]}
         self.assertEqual(8, len(texts))
         self.assertLess(len(texts["SKILL.md"]) / 4, 1500)  # about four characters per token
@@ -582,6 +584,7 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(set(), set(re.findall(r"computer_([a-z_]+)", everything)) - tools)
         rows = re.findall(r"^\| (`[^|]+) \|", texts["recovery.md"], re.M)
         codes = {c for row in rows for c in re.findall(r"`([a-z_]+)`", row)} - {"error"}
+        codes -= {"look_first"}  # answered by the Agent Service, not by this server
         self.assertEqual(set(cu_errors.NEXT_STEP) - {"invalid_argument"}, codes)
         rows = re.findall(r"^\| (`[^|]+) \|", texts["input.md"], re.M)
         self.assertEqual(set(), {c for row in rows for c in re.findall(r"`([a-z_]+)`", row)} - set(uia_actions.ACTIONS))

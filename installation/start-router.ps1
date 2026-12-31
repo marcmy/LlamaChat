@@ -26,9 +26,9 @@ $serverArgs = @(
   "--host", "127.0.0.1", "--port", "$Port",
   "--models-preset", $presetIni,
   "--models-max", "1",
-  "--no-mmproj-offload",
+  "--mmproj-offload", "--mmproj-stream",
   "--image-min-tokens", "1024",
-  "--image-max-tokens", "4096",
+  "--image-max-tokens", "2048",
   "-np", "1",
   "-c", "131072",
   "-b", "2048", "-ub", "1024",
@@ -39,7 +39,7 @@ $serverArgs = @(
   "--moe-cache-fit",
   "--moe-cache-cpu-share", "0.95",
   "-lm", "auto",
-  "-fitt", "768",
+  "-fitt", "640",
   "--cache-ram", "2048",
   "--no-reasoning-preserve",
   "-bs",
@@ -73,7 +73,9 @@ if (Test-Path (Join-Path $customUi "index.html")) {
 $torState = $null
 if (-not $NoTor -and (Test-Path "$PSScriptRoot\ensure-tor.ps1")) {
   . "$PSScriptRoot\ensure-tor.ps1" -Action Lib
+  . "$PSScriptRoot\process-guard.ps1"
   $torState = Start-LocalTor
+  Set-LauncherOwned $torState 'tor.exe' '*\tor-runtime\torrc*'
 }
 
 $routerPort = $Port
@@ -81,7 +83,9 @@ $routerUrl  = "http://127.0.0.1:$routerPort"
 $agentState = $null
 if (-not $NoAgentService -and (Test-Path "$PSScriptRoot\agent-service.ps1")) {
   . "$PSScriptRoot\agent-service.ps1" -Action Lib
+  . "$PSScriptRoot\process-guard.ps1"
   $agentState = Start-LocalAgentService -Port $AgentPort -LlamaUrl $routerUrl -DataDir $AgentDataDir
+  Set-LauncherOwned $agentState 'node.exe' "*\agent-service\src\index.ts*--port $AgentPort *"
 }
 
 try {
