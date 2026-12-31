@@ -1010,7 +1010,10 @@ std::filesystem::path fs_get_cache_directory() {
 }
 
 static std::filesystem::path fs_get_config_root() {
-    std::filesystem::path config_directory;
+    std::filesystem::path config_directory = common_get_env("LLAMA_CONFIG_HOME");
+    if (!config_directory.empty()) {
+        return config_directory;
+    }
 #if defined(_WIN32)
     config_directory = common_get_env("APPDATA");
     if (config_directory.empty()) {

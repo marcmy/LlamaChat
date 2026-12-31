@@ -6,6 +6,7 @@ param(
   [switch]$NoAgentService
 )
 $ErrorActionPreference = 'Stop'
+$chatPort = $Port   # agent-service.ps1, loaded below, has a $Port of its own
 $root   = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $exe    = Join-Path $PSScriptRoot 'llama-server.exe'
 $models = Join-Path $root 'models'
@@ -27,14 +28,19 @@ foreach ($p in @($Port, $AgentPort)) {
 # settings of other llama.cpp installations must not reach into this one
 Get-ChildItem Env: | Where-Object { $_.Name -like 'LLAMA_ARG_*' } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 $env:LLAMA_CACHE = $cache
+$env:LLAMA_HOME  = Join-Path $data 'llama'
+$env:LLAMA_CONFIG_HOME = $data
 
 # What is left unset (layers on the graphics card, context size) is fitted to the PC when a model is loaded.
 $serverArgs = @(
-  '--host', '127.0.0.1', '--port', "$Port",
+  '--host', '127.0.0.1', '--port', "$chatPort",
   '--models-dir', $models,
   '--models-max', '1',
+  '--cors-origins', 'localhost',  # only this page may use the server, not other websites
+  '--tools', 'all',               # file and command tools, each with its approval in the page
   '-np', '1',
   '--fit-ctx', '16384',
+  '--ui-config-file', (Join-Path $PSScriptRoot 'page-defaults.json'),  # model search and download on
   '--path', (Join-Path $PSScriptRoot 'custom-ui')
 )
 # Your own settings per model, see README.txt
@@ -48,11 +54,11 @@ try {
     . (Join-Path $PSScriptRoot 'agent-service.ps1') -Action Lib
     . (Join-Path $PSScriptRoot 'process-guard.ps1')
     $env:AGENT_STOP_KEY = '0'  # nothing in this package controls the desktop
-    $agent = Start-LocalAgentService -Port $AgentPort -LlamaUrl "http://127.0.0.1:$Port" -DataDir (Join-Path $data 'agent')
+    $agent = Start-LocalAgentService -Port $AgentPort -LlamaUrl "http://127.0.0.1:$chatPort" -DataDir (Join-Path $data 'agent')
     Set-LauncherOwned $agent 'node.exe' "*\agent-service\src\index.ts*--port $AgentPort *"
   }
   if (-not $NoBrowser) {
-    $opener = Start-Job -ArgumentList $Port -ScriptBlock {
+    $opener = Start-Job -ArgumentList $chatPort -ScriptBlock {
       param($Port)
       for ($i = 0; $i -lt 120; $i++) {
         try {
@@ -64,7 +70,7 @@ try {
     }
   }
   Write-Host ''
-  Write-Host "LlamaChat is at http://127.0.0.1:$Port - keep this window open while you use it, close it to stop." -ForegroundColor Green
+  Write-Host "LlamaChat is at http://127.0.0.1:$chatPort - keep this window open while you use it, close it to stop." -ForegroundColor Green
   Write-Host ''
   $ErrorActionPreference = 'Continue'
   & $exe @serverArgs

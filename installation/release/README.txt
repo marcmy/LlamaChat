@@ -12,8 +12,8 @@ Start
      Closing it stops LlamaChat.
 
 Get a model
-  No model is included. Open the model picker in the page, search for one and
-  download it. A model file a little smaller than your graphics card's memory is
+  No model is included. Click "Get a model" under the message box, search for
+  one on Hugging Face and download it. A model file a little smaller than your graphics card's memory is
   fastest; larger ones also use normal memory and are slower.
   Or put a .gguf file into the "models" folder and start LlamaChat again.
 

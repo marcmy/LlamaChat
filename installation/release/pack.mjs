@@ -1,5 +1,5 @@
 // Puts the Windows package together: node pack.mjs --engine <bin of the engine build> --cuda <bin of the CUDA build>
-//   --node-license <file> --out <folder> [--version x]. Build the page and ui/lib/harness first.
+//   --libomp <libomp.dll of that compiler> --cuda-kit <CUDA toolkit> --node-license <file> --out <folder> [--version x]. Build the page and ui/lib/harness first.
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
@@ -29,7 +29,8 @@ const pick = (dir, test) => readdirSync(dir).filter((n) => test.test(n)).map((n)
 const into = (dir, files) => files.forEach((f) => copy(f, path.join(dir, path.basename(f))));
 
 // engine: only the server and what it loads
-into(app, pick(engine, /^(llama-server\.exe|llama-server-impl\.dll|llama-common\.dll|llama\.dll|mtmd\.dll|ggml(-base)?\.dll|ggml-cpu-.*\.dll|libomp.*\.dll)$/));
+into(app, pick(engine, /^(llama-server\.exe|llama-server-impl\.dll|llama-common\.dll|llama\.dll|mtmd\.dll|ggml(-base)?\.dll|ggml-cpu-.*\.dll)$/));
+copy(arg('libomp'), path.join(app, 'libomp.dll'));
 into(app, pick(cuda, /^ggml-cuda\.dll$/));
 into(app, pick(path.join(cudaKit, 'bin', 'x64'), /^(cudart64|cublas64|cublasLt64)_\d+\.dll$/));
 const redist = readdirSync(vs).filter((d) => /^\d+\.\d+\.\d+$/.test(d)).sort().map((d) => path.join(vs, d, 'x64')).filter(existsSync).at(-1);
@@ -50,7 +51,7 @@ for (const entry of readdirSync(path.join(INSTALL, 'agent-service/src'), { recur
 }
 into(path.join(app, 'agent-service'), pick(path.join(INSTALL, 'agent-service'), /^(package\.json|SECURITY\.md)$/));
 writeFileSync(path.join(top, 'app/ui/lib/harness/package.json'), '{ "type": "module" }\n');
-into(app, ['agent-service.ps1', 'process-guard.ps1', 'release/start.ps1'].map((n) => path.join(INSTALL, n)));
+into(app, ['agent-service.ps1', 'process-guard.ps1', 'release/start.ps1', 'release/page-defaults.json'].map((n) => path.join(INSTALL, n)));
 copy(process.execPath, path.join(app, 'node', 'node.exe'));
 into(top, ['LlamaChat.cmd', 'README.txt'].map((n) => path.join(INSTALL, 'release', n)));
 

@@ -332,6 +332,13 @@
 		>
 			<MODEL_ICON class="size-icon-sm shrink-0" />
 		</span>
+	{:else if uiStore.isDiscoverEnabled}
+		<!-- a fresh installation has no model, and the first thing it needs is one -->
+		<button class={triggerClass} onclick={() => uiStore.openModelsDiscover()} type="button">
+			<MODEL_ICON class="size-icon-sm shrink-0" />
+
+			Get a model
+		</button>
 	{:else}
 		<span class="text-caption text-muted-foreground">No models yet.</span>
 	{/if}
