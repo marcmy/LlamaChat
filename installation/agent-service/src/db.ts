@@ -731,7 +731,10 @@ export class AgentDatabase {
           cmpResolved.startsWith(cmpData.endsWith(sep) ? cmpData : cmpData + sep) ||
           cmpData.startsWith(cmpResolved.endsWith(sep) ? cmpResolved : cmpResolved + sep)
         ) {
-          throw new Error(`Refusing Agent Service data directory boundary as workspace: ${resolved}`);
+          throw new Error(
+            `Refusing Agent Service data directory boundary as workspace: ${resolved} holds the agent's own data. ` +
+              'Pick another folder with "Set working directory" under the message box.'
+          );
         }
       } catch (err) {
         if (err instanceof Error && err.message.startsWith('Refusing Agent Service')) {

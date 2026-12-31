@@ -22,12 +22,13 @@ What you need
   driver from version 580 on. Without one it runs on the processor, slowly.
 
 Agent mode
-  In Agent mode the model works with files in a folder you choose. It can read
-  and change files there and asks before it runs most commands. Models make
+  First pick a folder with "Set working directory" under the message box, then
+  choose Agent. The model reads files there on its own, and asks before it
+  changes one or runs a command that could change something. Models make
   mistakes: pick a folder with a copy of your files and read what you approve.
 
 Where things are
-  data    agent history, logs and models downloaded in the page
+  data    settings, agent history, logs and models downloaded in the page
   models  model files you put there yourself
   Your chats are kept in your browser.
   To update, unzip a newer version over this folder. To remove LlamaChat,

@@ -47,12 +47,12 @@ $serverArgs = @(
 $preset = Join-Path $root 'models.ini'
 if (Test-Path $preset) { $serverArgs += @('--models-preset', $preset) }
 
+. (Join-Path $PSScriptRoot 'process-guard.ps1')
 $agent = $null
 $opener = $null
 try {
   if (-not $NoAgentService) {
     . (Join-Path $PSScriptRoot 'agent-service.ps1') -Action Lib
-    . (Join-Path $PSScriptRoot 'process-guard.ps1')
     $env:AGENT_STOP_KEY = '0'  # nothing in this package controls the desktop
     $agent = Start-LocalAgentService -Port $AgentPort -LlamaUrl "http://127.0.0.1:$chatPort" -DataDir (Join-Path $data 'agent')
     Set-LauncherOwned $agent 'node.exe' "*\agent-service\src\index.ts*--port $AgentPort *"
@@ -72,10 +72,14 @@ try {
   Write-Host ''
   Write-Host "LlamaChat is at http://127.0.0.1:$chatPort - keep this window open while you use it, close it to stop." -ForegroundColor Green
   Write-Host ''
-  $ErrorActionPreference = 'Continue'
-  & $exe @serverArgs
-  $code = $LASTEXITCODE
+  $quoted = $serverArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
+  $server = Start-Process -FilePath $exe -ArgumentList $quoted -NoNewWindow -PassThru
+  $null = $server.Handle  # without it the exit code is lost
+  if (-not (Add-ToLauncherJob $server)) { Write-Warning 'llama-server may keep running if this window is killed.' }
+  while (-not $server.WaitForExit(500)) { }
+  $code = $server.ExitCode
 } finally {
+  if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
   if ($opener) { Remove-Job $opener -Force }
   if ($agent) { Stop-LocalAgentService -AgentState $agent }
 }
